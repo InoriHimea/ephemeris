@@ -18,7 +18,7 @@ apps/*/macos/Flutter/ephemeral/
 
 # Plugin Build Artifacts & Packaged Bundles
 dist/
-*.agpkg
+*.epkg
 
 # Runtime Local Databases, Logs & Audit Snapshots (Never commit user data)
 data/runtime/

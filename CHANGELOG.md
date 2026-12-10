@@ -13,6 +13,22 @@
 
 ---
 
+## [spec-v1.1.0] - 2026-12-10（全链路深度对齐定稿 + 三大底层接口规格书）
+
+### 架构定稿与新增规范（Deep-Aligned Baseline）
+- **前后台解耦守护进程架构（`ADR-009`）**：确立 `ephemerisd` 守护进程 + `Flutter Desktop` 控制台 + `ephemeris-cli` 分离架构；支持随 UI 自动拉起、最小化托盘与**关闭 GUI 后守护进程继续按内置 Cron 后台巡检**；视频预览采用 OS 共享内存 RGBA 环形缓冲按需直通 `FlutterDesktopTextureRegistrar`。
+- **V1 真多开并发与共享推理池（`ADR-010`）**：确立 `(session_id, account_profile_id, game_id)` 全链路隔离与共享 ONNX 推理池，支持多模拟器实例并行清理不同账号/不同游戏。
+- **通用跨游戏账本与 `.epkg` 插件契约（`ADR-011`）**：`core-ledger` 采用游戏无关的通用资产 Schema；插件包更名为 `.epkg`，官方插件 M1–M2 走同契约 Rust Trait，M3 启用 `wasmtime` 动态热加载。
+- **两级安全自动化执行模型（`ADR-012`）**：确立「低阶全自动（喂种火/普通再临/1~3★升宝/搓 Lv.50/55 锁定小丸子/3★满破与分流）+ 高阶看板高亮待办与显式按钮二次确认（4★/5★升宝/满破/溢出变还、圣杯等稀缺高阶材料）」；礼物箱领取与友情池抽卡划归 V2 插件。
+- **跨平台研发 CI 与双通道特征更新（`ADR-013`）**：新增 `Driver::MockReplay` 离线帧回放驱动支撑 Linux 回归测试，确立 GitHub Actions Windows 自动打包与「Releases/镜像 CDN（含代理）+ 本地 `asset-builder`」双通道更新。
+- **开源双协议与信任策略（`ADR-014`）**：确立核心 `AGPL-3.0` + 插件 SDK `MIT / Apache-2.0` 双协议，以及正式插件 Ed25519 验签 + 开发者模式未签名调试开关。
+- **新增三大底层工程规格书（`docs/specs/`）**：
+  - `docs/specs/ledger-schema.md`：SQLite WAL 通用多账号账本、待办队列、`Quota Token` 状态机与 500 条滚动审计表 DDL；
+  - `docs/specs/ipc-and-plugin-abi.md`：`ephemerisd` Named Pipe/UDS IPC 协议、共享内存纹理环、`.epkg` 规范与 `EphemerisPlugin` / Wasm Host ABI；
+  - `docs/specs/vision-fgo-cn.md`：FGO 国服 `1920×1080` 逻辑坐标锚点、网格切分、特征索引二进制格式、拖拽降级几何规则与 `MockReplay` 规范。
+
+---
+
 ## [spec-v1.0.1] - 2026-12-10（正式立项命名 `Ephemeris` 与独立仓库定型）
 
 ### 变更与立项定名（Project Identity & Repository Layout）
