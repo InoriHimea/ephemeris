@@ -1,9 +1,10 @@
-# 手游自动化工具架构设计规格书（V1 正式定稿基线版）
+# Ephemeris（星历）架构设计规格书（V1 正式定稿基线版）
 
-- **当前版本**：`spec-v1.0.0`（V1 正式定稿基线 / Finalized Baseline）
+- **项目名称**：**Ephemeris（星历）** — 跨游戏日常清理维护与资产安全自动化平台
+- **当前版本**：`spec-v1.0.1`（V1 正式定稿基线 + 正式立项命名与独立仓库定型）
 - **状态**：已评审定稿（Approved Baseline — 待进入 M1 代码开发）
 - **目标平台**：Windows 10/11 (x64) 原生桌面客户端（连接 MuMu 12 / 雷电 9 / Android 手机直连）
-- **首发适配**：《Fate/Grand Order》（FGO）国服（简中 B 服 / 官服 UI）
+- **首发适配**：《Fate/Grand Order》（FGO）国服（简中 B 服 / 官服 UI），架构原生面向多游戏插件化扩展
 
 ## 文档版本修订履历（Revision History）
 
@@ -11,7 +12,8 @@
 | :--- | :--- | :--- | :--- |
 | **`spec-v0.1.0`** | 2026-12-10 | 初始草案 | 提出纯外部非侵入式 UI 自动化原则、五层模块化架构、`Wasm + Pipeline JSON` 双层插件规范（`.agpkg`）、FGO 中心无遮挡特征识别、四层静态安全护栏（一刀切禁售 `≥4★`）及静态 CDN 先行服务端架构。 |
 | **`spec-v0.2.0`** | 2026-12-10 | 二轮演进 | 锁定**桌面端原生客户端（方案 A）**与 **100% Rust 核心引擎**；输出市面 6 大桌面 Native GUI 横向评测（`ADR-002`）；锁定 **FGO 国服首发**并引入“千里眼”未来 1 年活动加成礼装自动保护；合并“低星搓丸子 + 高星重复卖卡”需求，将安全机制重构为**“双仓盘点建账 + `Quota Token` 配额令牌 + 确认弹窗缩略图 1:1 复核”**动态闭环。 |
-| **`spec-v1.0.0`** | 2026-12-10 | **V1 定稿** | 正式拍板 GUI 为 **`Flutter Desktop + flutter_rust_bridge v2`**；确立 **“按卡分类施策、Fail-Closed 默认安全绝不越界”** 最高宪法（补全 9 大类卡牌红线表与**拖拽途经保护卡自动降级逐张单点**机制）；正式定稿 **Windows + MuMu 12 + 雷电 9 + Android 手机 Scrcpy 免安装高速直连** 三通道 `core-hal` 规格。 |
+| **`spec-v1.0.0`** | 2026-12-10 | V1 定稿 | 正式拍板 GUI 为 **`Flutter Desktop + flutter_rust_bridge v2`**；确立 **“按卡分类施策、Fail-Closed 默认安全绝不越界”** 最高宪法（补全 9 大类卡牌红线表与**拖拽途经保护卡自动降级逐张单点**机制）；正式定稿 **Windows + MuMu 12 + 雷电 9 + Android 手机 Scrcpy 免安装高速直连** 三通道 `core-hal` 规格。 |
+| **`spec-v1.0.1`** | 2026-12-10 | **立项定名** | 正式定名为 **`Ephemeris（星历）`**（`ADR-008`），确立跨游戏日常清理与长期维护平台定位，迁入独立子目录仓库 `ephemeris/`。 |
 
 ---
 
@@ -168,19 +170,19 @@ FGO 仓库卡牌四角与底部存在大量动态 UI 遮挡（左上角锁定 `�
 
 ### 7.1 仓库目标工程结构
 ```text
-fgo-auto-studio/
+ephemeris/
 ├── docs/
 │   └── architecture/           # 架构规格书 (design-spec.md) 与架构决策记录 (adr-decisions.md)
-├── crates/                     # Rust 核心引擎 Workspace
+├── crates/                     # Rust 通用核心引擎 Workspace（与具体游戏完全解耦）
 │   ├── core-hal/               # 设备驱动层：mumu12_ipc / ldplayer9_wgc / android_scrcpy + 16:9 视口校准
 │   ├── core-vision/            # 视觉推理层：动态网格切分、中心无遮挡特征检索、四角 ROI 与 ONNX 轻量 OCR
-│   ├── core-ledger/            # 资产安全层：SQLite 双仓账本、千里眼保护过滤、Fail-Closed 护栏与 Quota Token
-│   ├── core-engine/            # 状态机引擎：任务编排、国服 B 服弹窗看门狗、拖拽安全降级、确认框二次复核
+│   ├── core-ledger/            # 资产安全层：SQLite 通用仓库账本、保护策略过滤、Fail-Closed 护栏与 Quota Token
+│   ├── core-engine/            # 状态机引擎：任务编排、通用异常看门狗、拖拽安全降级、确认框二次复核
 │   ├── core-plugin-host/       # 插件宿主层：wasmtime 沙箱 + Pipeline JSON 解析执行器
 │   └── core-bridge/            # FFI 桥接层：flutter_rust_bridge v2 接口与 Windows GPU 纹理注册器
 ├── apps/
-│   └── windows-client/         # Flutter Desktop 客户端（设备台、双仓图鉴看板、动态插件表单、审计回放）
-├── plugins/                    # 官方插件源码（独立构建打包为 .agpkg）
+│   └── windows-client/         # Flutter Desktop 客户端（设备台、多游戏资产看板、动态插件表单、审计回放）
+├── plugins/                    # 官方插件源码（独立构建打包为 .agpkg，首期交付 FGO 国服插件族，后续横向扩展多款游戏）
 │   ├── game-fgo-cn/            # FGO 国服底座（简中导航图、B服登录/悬浮球处理、宝具等级视图切换）
 │   ├── fgo-inventory-scanner/  # 插件 1：现行所持 + 灵基保管室双仓全量只读盘点
 │   ├── fgo-card-enhancer/      # 插件 2：从者精准喂种火 + 礼装自动满破上锁 + 低星搓丸子
