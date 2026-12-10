@@ -1,0 +1,44 @@
+# ==============================================================================
+# FGO Auto Studio - Git Ignore Rules
+# ==============================================================================
+
+# Rust / Cargo
+/target/
+**/target/
+**/*.rs.bk
+
+# Flutter Desktop
+apps/*/.dart_tool/
+apps/*/build/
+apps/*/.flutter-plugins
+apps/*/.flutter-plugins-dependencies
+apps/*/windows/flutter/ephemeral/
+apps/*/linux/flutter/ephemeral/
+apps/*/macos/Flutter/ephemeral/
+
+# Plugin Build Artifacts & Packaged Bundles
+dist/
+*.agpkg
+
+# Runtime Local Databases, Logs & Audit Snapshots (Never commit user data)
+data/runtime/
+logs/
+audit_snapshots/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Downloaded / Generated Heavy CV & ONNX Models (Managed via Asset Builder / CDN)
+assets/generated/
+models/*.onnx
+
+# OS & Editor Metadata
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+*.swp
+*.swo
+*~
