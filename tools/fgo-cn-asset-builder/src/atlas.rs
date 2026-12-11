@@ -58,22 +58,57 @@ pub struct AtlasServant {
 impl AtlasServant {
     /// Extracts the primary stage-1 card face portrait URL from either `basic_servant` or `nice_servant`.
     pub fn face_url(&self) -> Option<String> {
-        if let Some(ref u) = self.face {
-            if !u.trim().is_empty() {
-                return Some(u.clone());
+        self.all_face_urls().into_iter().next().map(|(_, u)| u)
+    }
+
+    /// Extracts all distinct card face portrait URLs across ascension stages (`1..4`) and spiritron
+    /// costumes (`extraAssets.faces.ascension` + `extraAssets.faces.costume`), deduplicated by URL.
+    pub fn all_face_urls(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push_url = |tag: String, url: &str| {
+            let trimmed = url.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                out.push((tag, trimmed.to_owned()));
             }
-        }
-        let asc = self.extra_assets.get("faces")?.get("ascension")?;
-        for stage in ["1", "2", "3", "4", "0"] {
-            if let Some(u) = asc.get(stage).and_then(|v| v.as_str()) {
-                if !u.trim().is_empty() {
-                    return Some(u.to_owned());
+        };
+
+        if let Some(asc) = self
+            .extra_assets
+            .get("faces")
+            .and_then(|f| f.get("ascension"))
+            .and_then(|v| v.as_object())
+        {
+            for stage in ["1", "2", "3", "4", "0"] {
+                if let Some(u) = asc.get(stage).and_then(|v| v.as_str()) {
+                    push_url(format!("asc{stage}"), u);
+                }
+            }
+            for (k, v) in asc {
+                if let Some(u) = v.as_str() {
+                    push_url(format!("asc{k}"), u);
                 }
             }
         }
-        asc.as_object()?
-            .values()
-            .find_map(|v| v.as_str().map(str::to_owned))
+
+        if let Some(cos) = self
+            .extra_assets
+            .get("faces")
+            .and_then(|f| f.get("costume"))
+            .and_then(|v| v.as_object())
+        {
+            for (k, v) in cos {
+                if let Some(u) = v.as_str() {
+                    push_url(format!("cos{k}"), u);
+                }
+            }
+        }
+
+        if let Some(ref u) = self.face {
+            push_url("base".into(), u);
+        }
+
+        out
     }
 }
 
@@ -180,6 +215,12 @@ pub fn normalize_cn_servants(servants: &[AtlasServant], pack_version: &str) -> V
                 0
             });
 
+        let face_urls_json: Vec<serde_json::Value> = svt
+            .all_face_urls()
+            .into_iter()
+            .map(|(tag, url)| json!({ "tag": tag, "url": url }))
+            .collect();
+
         out.push(CatalogEntry {
             game_id: FGO_CN_GAME_ID.into(),
             asset_id: format!("svt:{}", svt.id),
@@ -196,6 +237,7 @@ pub fn normalize_cn_servants(servants: &[AtlasServant], pack_version: &str) -> V
                 "burn_rare_prism": burn_rare_prism,
                 "burn_mana_prism": svt.sell_mana,
                 "face_url": svt.face_url(),
+                "face_urls": face_urls_json,
                 "clairvoyance_events": [],
             }),
             pack_version: pack_version.to_owned(),

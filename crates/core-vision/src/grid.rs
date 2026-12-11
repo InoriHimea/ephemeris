@@ -7,12 +7,13 @@ use crate::features::{VisionError, CARD_NORM_HEIGHT, CARD_NORM_WIDTH};
 use ephemeris_plugin_sdk::LogicalRect;
 use serde::{Deserialize, Serialize};
 
-/// Canonical FGO CN warehouse grid viewport on `1920x1080` (`vision-fgo-cn.md` §2.1).
-pub const FGO_GRID_VIEWPORT: LogicalRect = LogicalRect::new(76.0, 224.0, 1696.0, 770.0);
+/// Canonical FGO CN warehouse grid viewport on `1920x1080` calibrated against live FGO CN frames
+/// (clears left sidebar buttons at `x < 110` and right scrollbar at `x > 1796`, 6-col pitch = 281px).
+pub const FGO_GRID_VIEWPORT: LogicalRect = LogicalRect::new(110.0, 277.0, 1686.0, 778.0);
 /// Maximum allowed vertical clipping ratio before a partial row is discarded (`12%`).
 pub const MAX_ROW_CLIP_RATIO: f32 = 0.12;
-/// Nominal card aspect ratio (`height / width = 140 / 128`).
-pub const CARD_ASPECT_H_OVER_W: f32 = 140.0 / 128.0;
+/// Nominal slot aspect ratio (`pitch_h / pitch_w = 300 / 281 ≈ 1.068`).
+pub const CARD_ASPECT_H_OVER_W: f32 = 300.0 / 281.0;
 
 /// Segmented grid cell with its logical bounding box and normalized `128x140` RGBA patch.
 #[derive(Debug, Clone)]
@@ -87,24 +88,37 @@ impl GridSegmenter {
             }
         }
 
-        // 2. Score candidate column counts C ∈ {5, 6, 7, 8} by periodic boundary alignment
-        let mut best_cols = 7usize;
+        // 2. Score candidate column counts C ∈ {5, 6, 7, 8} by periodic card-border alignment
+        //    Supports both zero-gap synthetic grids and real FGO CN grids (inter-card gap ~14% of pitch).
+        let mut best_cols = 6usize;
         let mut best_score = f32::NEG_INFINITY;
         for cols in 5..=8usize {
             let pitch = vw as f32 / cols as f32;
+            let search_half = ((pitch * 0.085).round() as usize).max(3);
             let mut boundary_energy = 0.0f32;
             let mut interior_energy = 0.0f32;
             for c in 1..cols {
                 let bx = (c as f32 * pitch).round() as usize;
-                let lo = bx.saturating_sub(3);
-                let hi = (bx + 3).min(proj_x.len() - 1);
-                let peak = proj_x[lo..=hi].iter().copied().fold(0.0f32, f32::max);
-                boundary_energy += peak;
+                let lo = bx.saturating_sub(search_half);
+                let hi = (bx + search_half).min(proj_x.len() - 1);
+                // Sum peak left-card right edge and right-card left edge inside the gap neighborhood
+                let left_peak = proj_x[lo..=bx.min(proj_x.len() - 1)]
+                    .iter()
+                    .copied()
+                    .fold(0.0f32, f32::max);
+                let right_peak = proj_x[bx.min(proj_x.len() - 1)..=hi]
+                    .iter()
+                    .copied()
+                    .fold(0.0f32, f32::max);
+                boundary_energy += 0.5 * (left_peak + right_peak);
 
                 let mid = ((c as f32 - 0.5) * pitch).round() as usize;
-                interior_energy += proj_x[mid.min(proj_x.len() - 1)];
+                let m_lo = mid.saturating_sub(4);
+                let m_hi = (mid + 4).min(proj_x.len() - 1);
+                let mid_avg = proj_x[m_lo..=m_hi].iter().sum::<f32>() / (m_hi - m_lo + 1) as f32;
+                interior_energy += mid_avg;
             }
-            let score = (boundary_energy - 0.35 * interior_energy) / (cols - 1) as f32;
+            let score = (boundary_energy - 0.45 * interior_energy) / (cols - 1) as f32;
             if score > best_score {
                 best_score = score;
                 best_cols = cols;
@@ -129,15 +143,23 @@ impl GridSegmenter {
             }
         }
 
-        // 4. Extract and normalize every complete (row, col) cell to 128x140
+        // 4. Estimate symmetric inter-card border inset inside each slot using Sobel edge peaks
+        let (inset_l, inset_r) = estimate_slot_x_insets(&proj_x, best_cols, cell_w);
+
+        // 5. Extract and normalize every complete (row, col) card frame to 128x140
         let mut cells = Vec::with_capacity(complete_rows.len() * best_cols);
         let mut idx = 0usize;
         for (r, &(ry0, ry1)) in complete_rows.iter().enumerate() {
             let row_h = (ry1 - ry0) as f32;
+            let (inset_t, inset_b) = estimate_slot_y_insets(&proj_y, ry0, ry1);
             for c in 0..best_cols {
-                let cx = viewport.x + c as f32 * cell_w;
-                let cy = viewport.y + ry0 as f32;
-                let bounds = LogicalRect::new(cx, cy, cell_w, row_h);
+                let slot_x = viewport.x + c as f32 * cell_w;
+                let slot_y = viewport.y + ry0 as f32;
+                let card_x = slot_x + inset_l;
+                let card_y = slot_y + inset_t;
+                let card_w = (cell_w - inset_l - inset_r).max(16.0);
+                let card_h = (row_h - inset_t - inset_b).max(16.0);
+                let bounds = LogicalRect::new(card_x, card_y, card_w, card_h);
                 let patch = crop_and_resize_rgba(
                     rgba,
                     frame_w,
@@ -210,6 +232,57 @@ fn detect_row_spans(proj_y: &[f32], nominal_row_h: f32) -> Vec<(usize, usize)> {
         y = next;
     }
     spans
+}
+
+fn estimate_slot_x_insets(proj_x: &[f32], cols: usize, cell_w: f32) -> (f32, f32) {
+    let max_inset = ((cell_w * 0.095).round() as usize).max(1);
+    let mut left_hist = vec![0.0f32; max_inset + 1];
+    let mut right_hist = vec![0.0f32; max_inset + 1];
+    for c in 0..cols {
+        let x0 = (c as f32 * cell_w).round() as usize;
+        let x1 = (((c + 1) as f32 * cell_w).round() as usize).min(proj_x.len().saturating_sub(1));
+        for d in 0..=max_inset {
+            if x0 + d < proj_x.len() {
+                left_hist[d] += proj_x[x0 + d];
+            }
+            if x1 >= d && x1 - d < proj_x.len() {
+                right_hist[d] += proj_x[x1 - d];
+            }
+        }
+    }
+    let best_l = left_hist
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| i as f32)
+        .unwrap_or(0.0);
+    let best_r = right_hist
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| i as f32)
+        .unwrap_or(0.0);
+    (best_l, best_r)
+}
+
+fn estimate_slot_y_insets(proj_y: &[f32], ry0: usize, ry1: usize) -> (f32, f32) {
+    let h = ry1.saturating_sub(ry0);
+    let max_inset = ((h as f32 * 0.085).round() as usize).max(1);
+    let mut best_t = 0usize;
+    let mut best_t_val = f32::NEG_INFINITY;
+    let mut best_b = 0usize;
+    let mut best_b_val = f32::NEG_INFINITY;
+    for d in 0..=max_inset {
+        if ry0 + d < proj_y.len() && proj_y[ry0 + d] > best_t_val {
+            best_t_val = proj_y[ry0 + d];
+            best_t = d;
+        }
+        if ry1 > d && ry1 - 1 - d < proj_y.len() && proj_y[ry1 - 1 - d] > best_b_val {
+            best_b_val = proj_y[ry1 - 1 - d];
+            best_b = d;
+        }
+    }
+    (best_t as f32, best_b as f32)
 }
 
 #[inline]

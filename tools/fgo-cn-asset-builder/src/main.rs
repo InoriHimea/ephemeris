@@ -168,23 +168,38 @@ async fn download_face_icons(
     let ok_count = Arc::new(AtomicUsize::new(0));
     let mut handles = Vec::new();
 
+    let mut download_jobs: Vec<(std::path::PathBuf, String)> = Vec::new();
     for entry in catalog {
         let sanitized = entry.asset_id.replace(':', "_");
-        let dest = icons_dir.join(format!("{sanitized}.png"));
-        if dest.is_file() {
-            ok_count.fetch_add(1, Ordering::Relaxed);
-            continue;
+        if let Some(arr) = entry.meta_json.get("face_urls").and_then(|v| v.as_array()) {
+            if !arr.is_empty() {
+                for item in arr {
+                    let tag = item["tag"].as_str().unwrap_or("base");
+                    if let Some(url) = item["url"].as_str().filter(|s| !s.is_empty()) {
+                        download_jobs.push((
+                            icons_dir.join(format!("{sanitized}_{tag}.png")),
+                            url.to_owned(),
+                        ));
+                    }
+                }
+                continue;
+            }
         }
-        let Some(url) = entry
+        if let Some(url) = entry
             .meta_json
             .get("face_url")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-        else {
-            continue;
-        };
+        {
+            download_jobs.push((icons_dir.join(format!("{sanitized}.png")), url.to_owned()));
+        }
+    }
 
+    for (dest, url) in download_jobs {
+        if dest.is_file() {
+            ok_count.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         let permit = sem.clone().acquire_owned().await;
         let Ok(permit) = permit else {
             break;

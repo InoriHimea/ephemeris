@@ -5,10 +5,10 @@ set -euo pipefail
 # Usage:
 #   ./tools/upload-gdrive.sh [source_dir] [remote_path]
 # Example:
-#   ./tools/upload-gdrive.sh dist gdrive:Ephemeris/releases/v1.0.0-rc.3
+#   ./tools/upload-gdrive.sh dist gdrive:Ephemeris/releases/v1.0.0-rc.4
 
 SRC_DIR="${1:-dist}"
-REMOTE_DEST="${2:-gdrive:Ephemeris/releases/v1.0.0-rc.3}"
+REMOTE_DEST="${2:-gdrive:Ephemeris/releases/v1.0.0-rc.4}"
 
 if ! command -v rclone >/dev/null 2>&1; then
   echo "Error: rclone is not installed." >&2

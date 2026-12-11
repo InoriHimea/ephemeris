@@ -58,25 +58,30 @@ pub fn build_ephpack(
 
     let mut records = Vec::new();
     for (idx, entry) in catalog.iter().enumerate() {
-        let icon_rgba = icons_dir.and_then(|dir| load_icon_rgba(dir, &entry.asset_id));
-        let (phash, vec) = match icon_rgba {
-            Some((rgba, w, h)) => (
-                compute_center_dhash64(&rgba, w, h)?,
-                extract_center_embedding_128(&rgba, w, h)?,
-            ),
-            None => {
-                // Deterministic synthetic placeholder vector when offline without icon PNGs
-                let hash = sha256_u64(entry.asset_id.as_bytes());
-                let mut v = [0.0f32; 128];
-                v[idx % 128] = 1.0;
-                (hash, v)
+        let icons = icons_dir
+            .map(|dir| load_all_icon_rgbas(dir, &entry.asset_id))
+            .unwrap_or_default();
+        if icons.is_empty() {
+            // Deterministic synthetic placeholder vector when offline without icon PNGs
+            let hash = sha256_u64(entry.asset_id.as_bytes());
+            let mut v = [0.0f32; 128];
+            v[idx % 128] = 1.0;
+            records.push(FeatureRecord {
+                asset_id_idx: idx as u32,
+                phash: hash,
+                vec: v,
+            });
+        } else {
+            for (rgba, w, h) in icons {
+                let phash = compute_center_dhash64(&rgba, w, h)?;
+                let vec = extract_center_embedding_128(&rgba, w, h)?;
+                records.push(FeatureRecord {
+                    asset_id_idx: idx as u32,
+                    phash,
+                    vec,
+                });
             }
-        };
-        records.push(FeatureRecord {
-            asset_id_idx: idx as u32,
-            phash,
-            vec,
-        });
+        }
     }
 
     let catalog_bytes = serde_json::to_vec_pretty(catalog)?;
@@ -178,20 +183,43 @@ pub fn unpack_ephpack(path: &Path) -> Result<UnpackedEphpack> {
     })
 }
 
-fn load_icon_rgba(dir: &Path, asset_id: &str) -> Option<(Vec<u8>, u32, u32)> {
+fn load_all_icon_rgbas(dir: &Path, asset_id: &str) -> Vec<(Vec<u8>, u32, u32)> {
     let sanitized = asset_id.replace(':', "_");
     let numeric = asset_id.split(':').nth(1).unwrap_or(asset_id);
-    for cand in [
-        dir.join(format!("{sanitized}.png")),
-        dir.join(format!("{numeric}.png")),
-    ] {
-        if cand.is_file() {
-            if let Ok(frame) = decode_png_to_rgba(&cand, 0) {
-                return Some((frame.data, frame.width, frame.height));
+    let prefix = format!("{sanitized}_");
+
+    let mut matched_paths = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if name.starts_with(&prefix) && name.ends_with(".png") {
+                    matched_paths.push(p);
+                }
             }
         }
     }
-    None
+    matched_paths.sort();
+
+    if matched_paths.is_empty() {
+        for cand in [
+            dir.join(format!("{sanitized}.png")),
+            dir.join(format!("{numeric}.png")),
+        ] {
+            if cand.is_file() {
+                matched_paths.push(cand);
+                break;
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(matched_paths.len());
+    for p in matched_paths {
+        if let Ok(frame) = decode_png_to_rgba(&p, 0) {
+            out.push((frame.data, frame.width, frame.height));
+        }
+    }
+    out
 }
 
 fn append_tar_bytes<W: std::io::Write>(

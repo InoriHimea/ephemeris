@@ -221,6 +221,7 @@ pub async fn inspect_frame_or_device(params: &VisionInspectParams) -> Result<Vis
 
     for cell in &segmented.cells {
         let roi = inspect_card_rois(&cell.normalized_128x140)?;
+        let edge_lock_detected = detect_left_edge_padlock(&norm, cell.bounds);
         let (asset_id, display_name, confidence, margin, is_unknown, force_locked) =
             if let Some(ref pack) = loaded_pack {
                 let phash = compute_center_dhash64(
@@ -253,7 +254,7 @@ pub async fn inspect_frame_or_device(params: &VisionInspectParams) -> Result<Vis
                 (UNKNOWN_ASSET_ID.to_owned(), None, 0.0, 0.0, true, true)
             };
 
-        let is_locked = roi.is_locked || force_locked;
+        let is_locked = roi.is_locked || edge_lock_detected || force_locked;
         if is_unknown {
             unknown_count += 1;
         } else {
@@ -324,6 +325,31 @@ pub async fn inspect_frame_or_device(params: &VisionInspectParams) -> Result<Vis
         overlay_output_path: overlay_saved,
         cells,
     })
+}
+
+/// Detects the crisp white padlock (`🔒`) sitting along the mid-left edge of a real FGO CN card
+/// (`x ∈ [card.x - 9%..card.x + 7%]`, `y ∈ [card.y + 35%..card.y + 56%]`).
+fn detect_left_edge_padlock(frame: &RgbaFrame, card: LogicalRect) -> bool {
+    let x0 = (card.x - card.width * 0.09).max(0.0).round() as u32;
+    let x1 = ((card.x + card.width * 0.07).round() as u32).min(frame.width);
+    let y0 = (card.y + card.height * 0.35).max(0.0).round() as u32;
+    let y1 = ((card.y + card.height * 0.56).round() as u32).min(frame.height);
+    if x1 <= x0 || y1 <= y0 {
+        return false;
+    }
+    let mut bright_white = 0u32;
+    let mut total = 0u32;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if let Some(px) = frame.pixel(x, y) {
+                if px[0] > 210 && px[1] > 210 && px[2] > 210 {
+                    bright_white += 1;
+                }
+                total += 1;
+            }
+        }
+    }
+    total > 0 && (bright_white as f32 / total as f32) >= 0.055
 }
 
 /// Draws an axis-aligned rectangle outline onto an RGBA frame for visual debugging.
