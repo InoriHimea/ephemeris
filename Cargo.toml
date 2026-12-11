@@ -1,0 +1,80 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ephemeris-plugin-sdk",
+    "crates/core-hal",
+    "crates/core-vision",
+    "crates/core-ledger",
+    "crates/core-engine",
+    "crates/core-plugin-host",
+    "crates/core-ipc",
+    "crates/ephemerisd",
+    "crates/ephemeris-cli",
+    "crates/core-bridge",
+    "plugins/game-fgo-cn",
+    "plugins/fgo-inventory-scanner",
+    "plugins/fgo-card-enhancer",
+    "plugins/fgo-card-seller",
+    "tools/fgo-cn-asset-builder",
+    "examples/sample-plugin",
+]
+
+[workspace.package]
+version = "1.0.0-rc.2"
+edition = "2021"
+rust-version = "1.82"
+authors = ["Ephemeris Contributors"]
+repository = "https://github.com/ephemeris-project/ephemeris"
+license = "AGPL-3.0-only"
+
+[workspace.dependencies]
+ephemeris-plugin-sdk = { path = "crates/ephemeris-plugin-sdk" }
+core-hal = { path = "crates/core-hal" }
+core-vision = { path = "crates/core-vision" }
+core-ledger = { path = "crates/core-ledger" }
+core-plugin-host = { path = "crates/core-plugin-host" }
+core-ipc = { path = "crates/core-ipc" }
+
+anyhow = "1"
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+clap = { version = "4", features = ["derive"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+half = "2"
+libc = "0.2"
+png = "0.17"
+qrcode = { version = "0.14", default-features = false }
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+wasmtime = "27"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+zstd = "0.13"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

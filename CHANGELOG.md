@@ -4,12 +4,54 @@
 
 ---
 
-## [Unreleased / 研发实施路线图规划]
+## [v1.0.0-rc.2] - 2026-12-11（内置 ADB、Wi-Fi 无线调试与扫码配对、MuMu V6 / 雷电 9 免 PATH 自动识别、Google Drive CI 分发）
 
-- **`v0.1.0-alpha` (Milestone 1)**：Windows 三通道设备底座（MuMu 12 `nemu_ipc` / 雷电 9 `WGC` / 手机直连 `Scrcpy`）+ `16:9` 视口自动剥离黑边 + Flutter Desktop GPU 纹理直传实时预览。
-- **`v0.2.0-alpha` (Milestone 2)**：国服 Atlas Academy 离线特征构建器（含千里眼未来 1 年活动加成表）+ 现行所持与灵基保管室双仓纯只读盘点验证（目标准确率 `≥ 99.9%`）。
-- **`v0.5.0-beta` (Milestone 3)**：`core-ledger` SQLite 双仓账本、`Fail-Closed` 分级护栏、`Quota Token` 配额锁、拖拽安全降级单点、确认框缩略图 1:1 复核熔断器及 `wasmtime` 插件动态表单。
-- **`v1.0.0` (Milestone 4)**：从者精准喂种火、低星礼装自动搓丸子（CE Bomb）、高低星重复卡牌安全变还完整闭环及静态 CDN 特征包热更新上线。
+### 新增与优化
+- **Android 设备直连全面升级（`core-hal` / `core-ipc` / `ephemerisd` / `ephemeris-cli`）**：
+  - 优先直连本机 ADB 服务端口 `127.0.0.1:5037`（`host:devices-l` 协议），免依赖系统 `PATH` 且不重启/冲突第三方工具（如 BBChannel）的 ADB 服务；
+  - Windows 发布包与 CI（`.github/workflows/ci-windows-build.yml`）自动内置 Google 官方 `platform-tools/adb.exe` 与 `AdbWinApi.dll` / `AdbWinUsbApi.dll`，实现零配置开箱即用；
+  - 新增全套 Wi-Fi 无线 ADB 命令：`ephemeris-cli adb qr-pair`（终端白底黑块二维码 + mDNS 自动配对与连接，0 手输 IP/端口/配对码）、`adb scan`（局域网 mDNS 扫描）、`adb pair`、`adb connect`、`adb disconnect`、`adb tcpip`（自动跳过模拟器精准选实体 USB 手机并自动连 Wi-Fi）；
+  - `devices` 支持自动回连已配对的局域网 Android 11+ 无线调试设备，清晰标注 `[USB]` / `[Wi-Fi]` / `[Emulator-ADB]` 及 `unauthorized` / `offline` 状态提示。
+- **Windows 模拟器免 PATH 自动发现与 MuMu V6 兼容**：
+  - `MuMu12Enumerator` 兼容 MuMu 12 / V5 / V6（`nx_main`、`nx_device\12.0\shell\sdk\external_renderer_ipc.dll`、字符串 `"index"`、UTF-8 BOM 与 `is_android_started`），并支持 Windows 注册表与 C–H 盘常见安装目录自动探测；
+  - `LdPlayer9Enumerator` 支持 Windows 注册表与常见安装目录自动探测；
+  - 已在 Windows 实机验证 **Android USB/Wi-Fi 手机 + MuMu V6.8.21 设备枚举 + `start --dry-run` + `status` + `panic-stop` 冒烟闭环**。
+- **构建产物 Google Drive 自动分发（CI + 本地脚本）**：
+  - `.github/workflows/ci-windows-build.yml` 与 `asset-fgo-cn-daily.yml` 集成基于 `rclone` 的可选 Google Drive 自动上传（通过仓库 Secret `GDRIVE_RCLONE_CONF` 启用，未配置自动跳过）；
+  - 新增本地一键上传脚本 `tools/upload-gdrive.sh` 并在 `.gitignore` 中忽略 `rclone.conf`。
+
+---
+
+## [v1.0.0-rc.1] - 2026-12-11（全系统 M1–M4 核心代码、安全护栏、Wasm 沙箱、FGO 插件与 Flutter 控制台完工）
+
+### 工程落地摘要（Phase 0 + M1 ~ M4 Core Complete）
+- **Phase 0（基建与 CI）**：完成 Rocky Linux 10.3 Rust 工具链部署、核心 `AGPL-3.0` + 插件 SDK `MIT / Apache-2.0` 双协议声明、16 个 Workspace crate 骨架及 3 条 GitHub Actions 流水线（Linux 核心测试/Wasm 校验、Windows x64 自动打包、每日 FGO 国服 `.ephpack` 构建发布）。
+- **Milestone 1（守护进程底座、四通道 HAL 与控制台壳层）**：
+  - 实现 `ephemeris-plugin-sdk`（`wasm32-unknown-unknown` 零依赖兼容、物理不暴露 `unlock_asset` 等危险接口）；
+  - 实现 `core-hal` 异步 `DeviceDriver`/`DeviceEnumerator`、`16:9`/`20:9`/`21:9`/`4:3` 视口自动标定器、`Driver::MockReplay` 离线回放驱动，以及 `Driver::MuMu12`、`Driver::LDPlayer9`、`Driver::AndroidDirect`（ADB + Scrcpy `INJECT_TOUCH_EVENT`）驱动模块；
+  - 实现 `core-ipc`（`u32 LE` JSON-RPC 2.0，Windows Named Pipe + Linux UDS `0600`）与 `EPHRGBA1` 三重缓冲 OS 共享内存纹理环（无订阅者零拷贝）；
+  - 实现 `ephemerisd` 多开并发 `SessionManager`、`ephemeris-cli`、`core-bridge`（零拷贝纹理描述符 + 自动拉起/分离 + Windows `F12` 全局热键）与 `apps/windows-client` Flutter Desktop 控制台。
+- **Milestone 2（国服特征管道、SQLite WAL 账本与共享视觉引擎）**：
+  - 实现 `tools/fgo-cn-asset-builder`（Atlas Academy CN 清洗、硬保护标注、JP 未来 12 个月千里眼 EX 交叉比对、`EPHF01` 二进制索引与 `zstd tar` `.ephpack` 打包）及 `ephemerisd` 双通道特征包更新器（支持 HTTP/SOCKS5 代理 + SHA-256 校验）；
+  - 实现 `core-ledger` SQLite WAL Schema v1（全部 9 张表）、账号隔离仓储、双仓新鲜度前置锁（缺失/过期配额恒为 `0`）；
+  - 实现 `core-vision` 进程级共享推理池、动态 5~8 列 Sobel 网格切分（丢弃裁剪 `>12%` 半截行）、中心 45% 两阶段检索（Fail-Closed `S1 < 0.995` 或 `S1 - S2 < 0.015` 强制 `__unknown__` + `is_locked = true`）、四角与底部 OCR 检测及定距消惯性滚动去重；
+  - 实现 `plugins/game-fgo-cn`（简中导航图 + B 服悬浮球/重试/SDK 看门狗）与 `plugins/fgo-inventory-scanner` 纯只读双仓盘点器。
+- **Milestone 3（五道安全护栏、Cron/通知与 `.epkg` Wasmtime 沙箱）**：
+  - 实现 `pending_high_tier_actions` 生命周期（重扫自动失效旧待办）、15 分钟 TTL `Quota Token` 原子核销/归零拒点/批量撤销、`audit_logs` 500 条滚动清理（同步删磁盘截图）；
+  - 实现 `core-engine` **Drag-to-Tap Fallback** 几何安检、**Two-Stage Commit** 确认框 1:1 缩略图独立复核与 `MockReplay` 安全对抗测试套件；
+  - 实现 `ephemerisd` 5 位 Cron 定时调度（`Asia/Shanghai`）与 Windows Toast / Bark / 飞书 / 企微 / Telegram Webhook 推送；
+  - 实现 `core-plugin-host` 确定性 `.epkg` ZIP 打包、Ed25519 数字签名校验、开发者模式开关与 `wasmtime` 内存/Fuel 沙箱运行时。
+- **Milestone 4（FGO 国服初版全业务闭环、Dry-Run 压测与文档）**：
+  - 实现 `plugins/fgo-card-enhancer`（防溢出精准喂种火精算 + 普通再临、`1★~3★` 自动升宝、`1★~2★` 自动上锁搓 `Lv.50/55` 小丸子、`3★` 礼装满破分流与高星二级待办）；
+  - 实现 `plugins/fgo-card-seller`（一级低星清仓 + 二级 `4★/5★` 溢出规划，自动剔除 0 金方活动赠送从者、千里眼礼装与非白名单 `5★` 礼装）；
+  - 通过 4 通道并发（`16:9` / `20:9` / `21:9`）Dry-Run 压力测试，并补齐用户手册（`docs/user-guide.md`）、插件开发指南（`docs/plugin-dev-guide.md`）与社区插件模板（`examples/sample-plugin`）。
+
+---
+
+## [Unreleased / 实机验收与 V2 演进]
+
+- **待本地 Windows 实机验证**：MuMu 12 / 雷电 9 / Android 真机联调验收（`T1-15`）、真实国服截图识别率验收（`T2-15`）及小批量实机压测后正式打标 `v1.0.0`（`T4-08`）。
+- **V2 远期扩展**：礼物箱条件领取、友情池连续抽卡流水线、无限池自动抽箱与第二款手游 `.epkg` 插件生态验证。
 
 ---
 

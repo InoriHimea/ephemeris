@@ -1,0 +1,17 @@
+[package]
+name = "fgo-card-enhancer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "MIT OR Apache-2.0"
+description = "FGO CN card enhancer plugin: EXP feeding, ascension, NP upgrade, and CE bomb crafting"
+
+[lints]
+workspace = true
+
+[dependencies]
+ephemeris-plugin-sdk.workspace = true
+serde.workspace = true
+serde_json.workspace = true

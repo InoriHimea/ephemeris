@@ -1,0 +1,827 @@
+//! `ephemerisd` JSON-RPC 2.0 server, device discovery, and global event broadcast (`T1-11`).
+
+use crate::cron::CronSpec;
+use crate::notify::{send_windows_toast, NotificationMessage, NotifySeverity};
+use crate::session::{SessionError, SessionManager};
+use core_hal::{
+    adb_connect_wireless, adb_disconnect_wireless, adb_enable_tcpip, adb_list_mdns_services,
+    adb_mdns_check, adb_pair_wireless, AndroidDirectEnumerator, CompositeEnumerator,
+    LdPlayer9Enumerator, MuMu12Enumerator,
+};
+use core_ipc::{
+    error_codes, read_frame, write_frame, AdbActionResult, AdbConnectParams, AdbDisconnectParams,
+    AdbPairParams, AdbTcpipParams, AssetsSyncParams, AssetsSyncResult, DaemonPingResult,
+    DaemonShutdownParams, IpcEndpoint, IpcListener, IpcStream, PanicStopAllParams,
+    PanicStopAllResult, PanicStopEvent, PreviewSubscribeParams, RpcNotification, RpcRequest,
+    RpcResponse, SessionIdParams, SessionStartParams, PROTOCOL_VERSION,
+};
+use core_ledger::{now_epoch_ms, CronSchedule, LedgerStore, OperationKind, PendingActionStatus};
+use core_plugin_host::{load_epkg_file, LoadedEpkg, PluginTrustPolicy};
+use ephemeris_plugin_sdk::{AccountProfileId, ActionId, SessionId};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::sync::{broadcast, watch, Mutex};
+
+/// Runtime configuration for `EphemerisDaemon`.
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    pub endpoint: IpcEndpoint,
+    pub dev_mode: bool,
+    pub preview_width: u32,
+    pub preview_height: u32,
+    pub data_dir: Option<PathBuf>,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: IpcEndpoint::default_user_endpoint(),
+            dev_mode: false,
+            preview_width: 1920,
+            preview_height: 1080,
+            data_dir: None,
+        }
+    }
+}
+
+struct SharedState {
+    started_at: Instant,
+    dev_mode: bool,
+    sessions: Mutex<SessionManager>,
+    ledger: LedgerStore,
+    installed_plugins: Mutex<HashMap<String, LoadedEpkg>>,
+    enumerator: CompositeEnumerator,
+    events_tx: broadcast::Sender<RpcNotification>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+/// Headless Ephemeris daemon process server.
+pub struct EphemerisDaemon {
+    config: DaemonConfig,
+    state: Arc<SharedState>,
+    shutdown_rx: watch::Receiver<bool>,
+}
+
+impl EphemerisDaemon {
+    pub fn new(config: DaemonConfig) -> Self {
+        let mut enumerator = CompositeEnumerator::new();
+        enumerator.register(MuMu12Enumerator);
+        enumerator.register(LdPlayer9Enumerator::default());
+        enumerator.register(AndroidDirectEnumerator::default());
+
+        let ledger = match &config.data_dir {
+            Some(dir) => LedgerStore::open(dir.join("ephemeris.db"), dir)
+                .unwrap_or_else(|_| LedgerStore::open_in_memory(dir).expect("in-memory ledger")),
+            None => LedgerStore::open_in_memory(std::env::temp_dir()).expect("in-memory ledger"),
+        };
+
+        let (events_tx, _) = broadcast::channel(256);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let state = Arc::new(SharedState {
+            started_at: Instant::now(),
+            dev_mode: config.dev_mode,
+            sessions: Mutex::new(SessionManager::new(
+                config.preview_width,
+                config.preview_height,
+            )),
+            ledger,
+            installed_plugins: Mutex::new(HashMap::new()),
+            enumerator,
+            events_tx,
+            shutdown_tx,
+        });
+
+        Self {
+            config,
+            state,
+            shutdown_rx,
+        }
+    }
+
+    /// Returns a handle allowing tests or OS signal handlers to trigger shutdown.
+    pub fn shutdown_trigger(&self) -> watch::Sender<bool> {
+        self.state.shutdown_tx.clone()
+    }
+
+    /// Binds the IPC endpoint and serves clients until `daemon.shutdown` or external signal.
+    pub async fn run(mut self) -> anyhow::Result<()> {
+        let mut listener = IpcListener::bind(&self.config.endpoint)?;
+        tracing::info!(
+            endpoint = %self.config.endpoint.display_string(),
+            dev_mode = self.config.dev_mode,
+            "ephemerisd listening"
+        );
+
+        loop {
+            tokio::select! {
+                changed = self.shutdown_rx.changed() => {
+                    if changed.is_err() || *self.shutdown_rx.borrow() {
+                        tracing::info!("ephemerisd shutting down cleanly");
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok(stream) => {
+                            let state = Arc::clone(&self.state);
+                            let shutdown_rx = self.shutdown_rx.clone();
+                            tokio::spawn(async move {
+                                if let Err(err) = handle_client(stream, state, shutdown_rx).await {
+                                    tracing::debug!(error = %err, "IPC client disconnected");
+                                }
+                            });
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "IPC accept error");
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+async fn handle_client(
+    stream: IpcStream,
+    state: Arc<SharedState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let mut events_rx = state.events_tx.subscribe();
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<serde_json::Value>(64);
+
+    // Dedicated writer task: serializes both RPC responses and pushed notifications
+    // without ever cancelling `read_frame` mid-stream.
+    let writer_handle = tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            if write_frame(&mut writer, &msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // Forward daemon broadcast notifications to this client's outbound queue.
+    let out_tx_events = out_tx.clone();
+    let mut shutdown_rx_events = shutdown_rx.clone();
+    let forward_handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                changed = shutdown_rx_events.changed() => {
+                    if changed.is_err() || *shutdown_rx_events.borrow() {
+                        break;
+                    }
+                }
+                event = events_rx.recv() => {
+                    match event {
+                        Ok(notif) => {
+                            if let Ok(val) = serde_json::to_value(&notif) {
+                                if out_tx_events.send(val).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::debug!(skipped, "client lagged behind broadcast notifications");
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
+
+    // Dedicated reader loop: never cancelled by outbound notifications.
+    loop {
+        let req = tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            res = read_frame::<_, RpcRequest>(&mut reader) => res,
+        };
+
+        match req {
+            Ok(request) => {
+                let is_shutdown = request.method == "daemon.shutdown";
+                let response = dispatch_rpc(&state, request).await;
+                let ok_shutdown = is_shutdown && response.error.is_none();
+                if let Ok(val) = serde_json::to_value(&response) {
+                    if out_tx.send(val).await.is_err() {
+                        break;
+                    }
+                }
+                if ok_shutdown {
+                    // Signal shutdown only after enqueueing the response frame.
+                    let _ = state.shutdown_tx.send(true);
+                    break;
+                }
+            }
+            Err(core_ipc::IpcError::ConnectionClosed) => break,
+            Err(err) => {
+                forward_handle.abort();
+                drop(out_tx);
+                let _ = writer_handle.await;
+                return Err(err.into());
+            }
+        }
+    }
+
+    forward_handle.abort();
+    drop(out_tx);
+    let _ = writer_handle.await;
+    Ok(())
+}
+
+async fn dispatch_rpc(state: &SharedState, req: RpcRequest) -> RpcResponse {
+    let id = req.id.clone();
+    match req.method.as_str() {
+        "daemon.ping" => {
+            let result = DaemonPingResult {
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                protocol_ver: PROTOCOL_VERSION,
+                pid: std::process::id(),
+                uptime_ms: state.started_at.elapsed().as_millis() as u64,
+                dev_mode: state.dev_mode,
+            };
+            RpcResponse::ok(id, serde_json::to_value(result).unwrap_or(Value::Null))
+        }
+        "daemon.shutdown" => {
+            let params: DaemonShutdownParams =
+                serde_json::from_value(req.params).unwrap_or(DaemonShutdownParams { force: false });
+            let has_write = state.sessions.lock().await.has_active_write_session();
+            if has_write && !params.force {
+                return RpcResponse::err(
+                    id,
+                    error_codes::ACTIVE_WRITE_SESSION,
+                    "cannot shutdown while an active write session is running; pass force=true to override",
+                    None,
+                );
+            }
+            RpcResponse::ok(id, json!({ "shutting_down": true }))
+        }
+        "device.discover" => {
+            let devices = state.enumerator.discover_all().await;
+            RpcResponse::ok(id, serde_json::to_value(devices).unwrap_or(json!([])))
+        }
+        "device.adb_pair" => match serde_json::from_value::<AdbPairParams>(req.params) {
+            Ok(params) => match adb_pair_wireless(None, &params.address, &params.code).await {
+                Ok(message) => {
+                    let res = AdbActionResult {
+                        ok: true,
+                        message,
+                        suggested_address: None,
+                    };
+                    RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                }
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                }
+            },
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "device.adb_connect" => match serde_json::from_value::<AdbConnectParams>(req.params) {
+            Ok(params) => match adb_connect_wireless(None, &params.address).await {
+                Ok(message) => {
+                    let res = AdbActionResult {
+                        ok: true,
+                        message,
+                        suggested_address: Some(params.address),
+                    };
+                    RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                }
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                }
+            },
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "device.adb_disconnect" => {
+            let params: AdbDisconnectParams =
+                serde_json::from_value(req.params).unwrap_or(AdbDisconnectParams { address: None });
+            match adb_disconnect_wireless(None, params.address.as_deref()).await {
+                Ok(message) => {
+                    let res = AdbActionResult {
+                        ok: true,
+                        message,
+                        suggested_address: None,
+                    };
+                    RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                }
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                }
+            }
+        }
+        "device.adb_tcpip" => {
+            let params: AdbTcpipParams =
+                serde_json::from_value(req.params).unwrap_or(AdbTcpipParams {
+                    serial: None,
+                    port: 5555,
+                });
+            match adb_enable_tcpip(None, params.serial.as_deref(), params.port).await {
+                Ok(tcpip) => {
+                    let res = AdbActionResult {
+                        ok: true,
+                        message: tcpip.message,
+                        suggested_address: tcpip.suggested_address,
+                    };
+                    RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                }
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                }
+            }
+        }
+        "device.adb_mdns" => match adb_list_mdns_services(None).await {
+            Ok(services) => {
+                RpcResponse::ok(id, serde_json::to_value(services).unwrap_or(json!([])))
+            }
+            Err(err) => RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None),
+        },
+        "device.adb_mdns_check" => match adb_mdns_check(None).await {
+            Ok(message) => {
+                let res = AdbActionResult {
+                    ok: true,
+                    message,
+                    suggested_address: None,
+                };
+                RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+            }
+            Err(err) => RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None),
+        },
+        "session.start" => match serde_json::from_value::<SessionStartParams>(req.params) {
+            Ok(params) => {
+                let mut mgr = state.sessions.lock().await;
+                match mgr.start_session(params) {
+                    Ok(summary) => {
+                        let val = serde_json::to_value(&summary).unwrap_or(Value::Null);
+                        let _ = state.events_tx.send(RpcNotification::new(
+                            "event.session_state_changed",
+                            val.clone(),
+                        ));
+                        RpcResponse::ok(id, val)
+                    }
+                    Err(SessionError::DeviceBusy(uri)) => RpcResponse::err(
+                        id,
+                        error_codes::DEVICE_BUSY,
+                        format!("device {uri} is already owned by another active session"),
+                        None,
+                    ),
+                    Err(err) => {
+                        RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                    }
+                }
+            }
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "session.pause" => {
+            handle_session_transition(state, id, req.params, |mgr, sid| mgr.pause_session(sid))
+                .await
+        }
+        "session.resume" => {
+            handle_session_transition(state, id, req.params, |mgr, sid| mgr.resume_session(sid))
+                .await
+        }
+        "session.stop" => {
+            handle_session_transition(state, id, req.params, |mgr, sid| mgr.stop_session(sid)).await
+        }
+        "session.panic_stop_all" => {
+            let params: PanicStopAllParams =
+                serde_json::from_value(req.params).unwrap_or(PanicStopAllParams {
+                    reason: "manual_panic_stop".into(),
+                });
+            let stopped = state.sessions.lock().await.panic_stop_all(&params.reason);
+            for sid in &stopped {
+                let _ = state.ledger.revoke_session_tokens(sid);
+            }
+            send_windows_toast(&NotificationMessage {
+                title: "全局急停已触发".into(),
+                body: format!(
+                    "原因：{}（已中止 {} 个并发会话）",
+                    params.reason,
+                    stopped.len()
+                ),
+                severity: NotifySeverity::PanicStop,
+            });
+            let event = PanicStopEvent {
+                reason: params.reason.clone(),
+                affected_sessions: stopped.clone(),
+                audit_screenshot: None,
+            };
+            let _ = state.events_tx.send(RpcNotification::new(
+                "event.panic_stop",
+                serde_json::to_value(&event).unwrap_or(Value::Null),
+            ));
+            let res = PanicStopAllResult {
+                stopped_sessions: stopped,
+                reason: params.reason,
+            };
+            RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+        }
+        "session.list" => {
+            let list = state.sessions.lock().await.list_sessions();
+            RpcResponse::ok(id, serde_json::to_value(list).unwrap_or(json!([])))
+        }
+        "preview.subscribe" => match serde_json::from_value::<PreviewSubscribeParams>(req.params) {
+            Ok(params) => {
+                let mut mgr = state.sessions.lock().await;
+                match mgr.preview_subscribe(&params.session_id) {
+                    Ok(res) => {
+                        RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                    }
+                    Err(SessionError::NotFound(s)) => RpcResponse::err(
+                        id,
+                        error_codes::SESSION_NOT_FOUND,
+                        format!("session {s} not found"),
+                        None,
+                    ),
+                    Err(err) => {
+                        RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                    }
+                }
+            }
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "preview.unsubscribe" => match serde_json::from_value::<SessionIdParams>(req.params) {
+            Ok(params) => {
+                let mut mgr = state.sessions.lock().await;
+                match mgr.preview_unsubscribe(&params.session_id) {
+                    Ok(remaining) => {
+                        RpcResponse::ok(id, json!({ "remaining_subscribers": remaining }))
+                    }
+                    Err(SessionError::NotFound(s)) => RpcResponse::err(
+                        id,
+                        error_codes::SESSION_NOT_FOUND,
+                        format!("session {s} not found"),
+                        None,
+                    ),
+                    Err(err) => {
+                        RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                    }
+                }
+            }
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "preview.unsubscribe_all" => {
+            let detached = state.sessions.lock().await.preview_unsubscribe_all();
+            RpcResponse::ok(id, json!({ "detached_sessions": detached }))
+        }
+        "ledger.list_pending_actions" => {
+            let acc_id = req
+                .params
+                .get("account_profile_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            match state.ledger.list_pending_actions(
+                &AccountProfileId::new(acc_id),
+                Some(PendingActionStatus::PendingUserReview),
+            ) {
+                Ok(list) => RpcResponse::ok(id, serde_json::to_value(list).unwrap_or(json!([]))),
+                Err(e) => RpcResponse::err(id, error_codes::INTERNAL_ERROR, e.to_string(), None),
+            }
+        }
+        "ledger.approve_action" => {
+            let Some(action_id) = req.params.get("action_id").and_then(|v| v.as_str()) else {
+                return RpcResponse::err(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "missing action_id",
+                    None,
+                );
+            };
+            let session_id = req
+                .params
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("manual-ui-session");
+            match state.ledger.approve_pending_action(
+                &ActionId::new(action_id),
+                &SessionId::new(session_id),
+                OperationKind::Burn,
+                now_epoch_ms(),
+            ) {
+                Ok((action, token)) => {
+                    RpcResponse::ok(id, json!({ "action": action, "quota_token": token }))
+                }
+                Err(e) => RpcResponse::err(id, error_codes::INTERNAL_ERROR, e.to_string(), None),
+            }
+        }
+        "ledger.reject_action" => {
+            let Some(action_id) = req.params.get("action_id").and_then(|v| v.as_str()) else {
+                return RpcResponse::err(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "missing action_id",
+                    None,
+                );
+            };
+            match state
+                .ledger
+                .reject_pending_action(&ActionId::new(action_id), now_epoch_ms())
+            {
+                Ok(()) => RpcResponse::ok(id, json!({ "rejected": true })),
+                Err(e) => RpcResponse::err(id, error_codes::INTERNAL_ERROR, e.to_string(), None),
+            }
+        }
+        "plugin.list" => {
+            let plugins = state.installed_plugins.lock().await;
+            let list: Vec<Value> = plugins
+                .values()
+                .map(|p| {
+                    json!({
+                        "manifest": p.manifest,
+                        "config_schema": p.config_schema,
+                        "is_unsigned_dev": p.is_unsigned_dev,
+                        "content_digest_hex": p.content_digest_hex,
+                    })
+                })
+                .collect();
+            RpcResponse::ok(id, json!(list))
+        }
+        "plugin.install" => {
+            let Some(epkg_path) = req.params.get("epkg_path").and_then(|v| v.as_str()) else {
+                return RpcResponse::err(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "missing epkg_path",
+                    None,
+                );
+            };
+            let policy = if state.dev_mode {
+                PluginTrustPolicy::developer_mode(vec![])
+            } else {
+                PluginTrustPolicy::strict(vec![])
+            };
+            match load_epkg_file(std::path::Path::new(epkg_path), &policy) {
+                Ok(loaded) => {
+                    let pid = loaded.manifest.plugin_id.clone();
+                    let unsigned = loaded.is_unsigned_dev;
+                    state
+                        .installed_plugins
+                        .lock()
+                        .await
+                        .insert(pid.clone(), loaded);
+                    RpcResponse::ok(id, json!({ "plugin_id": pid, "is_unsigned_dev": unsigned }))
+                }
+                Err(e) => RpcResponse::err(id, error_codes::INVALID_PARAMS, e.to_string(), None),
+            }
+        }
+        "cron.upsert" => match serde_json::from_value::<CronSchedule>(req.params) {
+            Ok(mut sched) => {
+                if let Err(e) = CronSpec::parse(&sched.cron_expr) {
+                    return RpcResponse::err(id, error_codes::INVALID_PARAMS, e, None);
+                }
+                if let Ok(spec) = CronSpec::parse(&sched.cron_expr) {
+                    if let Ok(next) = spec.next_run_epoch_ms(chrono::Utc::now(), &sched.timezone) {
+                        sched.next_run_at = next;
+                    }
+                }
+                match state.ledger.upsert_cron_schedule(&sched) {
+                    Ok(()) => {
+                        RpcResponse::ok(id, serde_json::to_value(sched).unwrap_or(Value::Null))
+                    }
+                    Err(e) => {
+                        RpcResponse::err(id, error_codes::INTERNAL_ERROR, e.to_string(), None)
+                    }
+                }
+            }
+            Err(e) => RpcResponse::err(id, error_codes::INVALID_PARAMS, e.to_string(), None),
+        },
+        "cron.list" => match state.ledger.list_enabled_cron_schedules() {
+            Ok(list) => RpcResponse::ok(id, serde_json::to_value(list).unwrap_or(json!([]))),
+            Err(e) => RpcResponse::err(id, error_codes::INTERNAL_ERROR, e.to_string(), None),
+        },
+        "assets.sync" => match serde_json::from_value::<AssetsSyncParams>(req.params) {
+            Ok(params) => {
+                let res = AssetsSyncResult {
+                    game_id: params.game_id,
+                    mode: params.mode,
+                    status: "queued".into(),
+                    message:
+                        "Dual-channel asset updater ready (CDN + SHA-256 / local builder fallback)"
+                            .into(),
+                };
+                RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+            }
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        other => RpcResponse::err(
+            id,
+            error_codes::METHOD_NOT_FOUND,
+            format!("unknown RPC method: {other}"),
+            None,
+        ),
+    }
+}
+
+async fn handle_session_transition<F>(
+    state: &SharedState,
+    id: Value,
+    params: Value,
+    op: F,
+) -> RpcResponse
+where
+    F: FnOnce(
+        &mut SessionManager,
+        &ephemeris_plugin_sdk::SessionId,
+    ) -> Result<core_ipc::SessionSummary, SessionError>,
+{
+    match serde_json::from_value::<SessionIdParams>(params) {
+        Ok(p) => {
+            let mut mgr = state.sessions.lock().await;
+            match op(&mut mgr, &p.session_id) {
+                Ok(summary) => {
+                    let val = serde_json::to_value(&summary).unwrap_or(Value::Null);
+                    let _ = state.events_tx.send(RpcNotification::new(
+                        "event.session_state_changed",
+                        val.clone(),
+                    ));
+                    RpcResponse::ok(id, val)
+                }
+                Err(SessionError::NotFound(s)) => RpcResponse::err(
+                    id,
+                    error_codes::SESSION_NOT_FOUND,
+                    format!("session {s} not found"),
+                    None,
+                ),
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                }
+            }
+        }
+        Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_ipc::{
+        IpcClient, PreviewSubscribeResult, SessionState, SessionSummary, ShmRingReader,
+    };
+    use ephemeris_plugin_sdk::AccountProfileId;
+    use std::time::Duration;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_end_to_end_concurrency_preview_and_panic_stop() {
+        let sock = std::path::PathBuf::from(format!("/tmp/eph-d-{}/d.sock", std::process::id()));
+        let endpoint = IpcEndpoint::UnixSocket(sock);
+
+        let daemon = EphemerisDaemon::new(DaemonConfig {
+            endpoint: endpoint.clone(),
+            dev_mode: true,
+            preview_width: 128,
+            preview_height: 72,
+            data_dir: None,
+        });
+        let shutdown = daemon.shutdown_trigger();
+        let server_handle = tokio::spawn(async move { daemon.run().await.unwrap() });
+
+        // Wait briefly for listener bind (bounded retries so a bind error never hangs)
+        let mut client = {
+            let mut connected = None;
+            for _ in 0..50 {
+                match IpcClient::connect(&endpoint).await {
+                    Ok(c) => {
+                        connected = Some(c);
+                        break;
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            }
+            connected.expect("failed to connect to ephemerisd test listener within 1s")
+        };
+        let mut observer = IpcClient::connect(&endpoint).await.unwrap();
+
+        // 1. daemon.ping
+        let ping: DaemonPingResult = client.call("daemon.ping", &json!({})).await.unwrap();
+        assert_eq!(ping.protocol_ver, PROTOCOL_VERSION);
+        assert!(ping.dev_mode);
+
+        // 2. Start session on mumu12://0 (write session)
+        let s1: SessionSummary = client
+            .call(
+                "session.start",
+                &SessionStartParams {
+                    account_profile_id: AccountProfileId::new("acc-main"),
+                    game_id: "game-fgo-cn".into(),
+                    device_uri: "mumu12://0".into(),
+                    is_write_session: true,
+                    task_chain: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(s1.state, SessionState::Running);
+
+        // 3. Same-device mutual exclusion must reject a second session on mumu12://0
+        let dup_err = client
+            .call::<_, SessionSummary>(
+                "session.start",
+                &SessionStartParams {
+                    account_profile_id: AccountProfileId::new("acc-alt"),
+                    game_id: "game-fgo-cn".into(),
+                    device_uri: "mumu12://0".into(),
+                    is_write_session: false,
+                    task_chain: vec![],
+                },
+            )
+            .await;
+        assert!(matches!(
+            dup_err,
+            Err(core_ipc::IpcError::RemoteRpc {
+                code: error_codes::DEVICE_BUSY,
+                ..
+            })
+        ));
+
+        // 4. Different device mumu12://1 succeeds concurrently
+        let s2: SessionSummary = client
+            .call(
+                "session.start",
+                &SessionStartParams {
+                    account_profile_id: AccountProfileId::new("acc-alt"),
+                    game_id: "game-fgo-cn".into(),
+                    device_uri: "mumu12://1".into(),
+                    is_write_session: false,
+                    task_chain: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(s2.state, SessionState::Running);
+
+        // 5. Subscribe to preview SHM ring & verify reader opens EPHRGBA1 cleanly
+        let preview: PreviewSubscribeResult = client
+            .call(
+                "preview.subscribe",
+                &PreviewSubscribeParams {
+                    session_id: s1.session_id.clone(),
+                    target_fps: 30,
+                    with_roi_overlay: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview.width, 128);
+        assert_eq!(preview.height, 72);
+        let reader = ShmRingReader::open(&preview.shm_name, preview.width, preview.height).unwrap();
+        assert_eq!(reader.info().slot_count, 3);
+        drop(reader);
+
+        // 6. Non-forced shutdown must be rejected while s1 is an active write session
+        let rej = client
+            .call::<_, Value>("daemon.shutdown", &DaemonShutdownParams { force: false })
+            .await;
+        assert!(matches!(
+            rej,
+            Err(core_ipc::IpcError::RemoteRpc {
+                code: error_codes::ACTIVE_WRITE_SESSION,
+                ..
+            })
+        ));
+
+        // 7. Global panic stop halts both concurrent sessions and broadcasts event.panic_stop
+        let panic_res: PanicStopAllResult = client
+            .call(
+                "session.panic_stop_all",
+                &PanicStopAllParams {
+                    reason: "F12_pressed".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(panic_res.stopped_sessions.len(), 2);
+
+        // Observer receives event.panic_stop notification
+        let mut saw_panic = false;
+        for _ in 0..8 {
+            let notif = tokio::time::timeout(Duration::from_secs(2), observer.next_notification())
+                .await
+                .unwrap()
+                .unwrap();
+            if notif.method == "event.panic_stop" {
+                saw_panic = true;
+                break;
+            }
+        }
+        assert!(saw_panic, "observer must receive global event.panic_stop");
+
+        // 8. Now that write sessions are stopped, non-forced shutdown succeeds cleanly
+        let _: Value = client
+            .call("daemon.shutdown", &DaemonShutdownParams { force: false })
+            .await
+            .unwrap();
+        let _ = shutdown.send(true);
+        server_handle.await.unwrap();
+    }
+}

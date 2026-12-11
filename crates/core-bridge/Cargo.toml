@@ -1,0 +1,24 @@
+[package]
+name = "core-bridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+description = "Thin Flutter Desktop FFI bridge connecting to ephemerisd IPC, OS shared memory RGBA textures, and F12 global panic hotkey"
+
+[lints]
+workspace = true
+
+[dependencies]
+core-ipc.workspace = true
+ephemeris-plugin-sdk.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

@@ -1,0 +1,121 @@
+name: Asset - FGO CN Daily Feature Pack
+
+on:
+  schedule:
+    # Daily at 04:00 Asia/Shanghai (20:00 UTC)
+    - cron: "0 20 * * *"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish generated .ephpack to GitHub Releases"
+        required: false
+        default: false
+        type: boolean
+      upload_gdrive:
+        description: "Upload generated .ephpack to Google Drive (requires GDRIVE_RCLONE_CONF secret)"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-fgo-cn-pack:
+    name: Build & Publish FGO CN .ephpack
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build fgo-cn-asset-builder
+        run: cargo build --release -p fgo-cn-asset-builder
+
+      - name: Run FGO CN feature pack builder
+        id: build_pack
+        run: |
+          PACK_DATE=$(date -u +%Y%m%d)
+          PACK_DIR="dist/assets"
+          PACK_FILE="${PACK_DIR}/fgo-cn-${PACK_DATE}.ephpack"
+          mkdir -p "${PACK_DIR}"
+          ./target/release/fgo-cn-asset-builder --output "${PACK_FILE}"
+          if [ -f "${PACK_FILE}" ]; then
+            sha256sum "${PACK_FILE}" > "${PACK_FILE}.sha256"
+            echo "pack_exists=true" >> "$GITHUB_OUTPUT"
+            echo "pack_tag=assets-fgo-cn-${PACK_DATE}" >> "$GITHUB_OUTPUT"
+            echo "pack_file=${PACK_FILE}" >> "$GITHUB_OUTPUT"
+          else
+            echo "pack_exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload generated feature pack artifact
+        if: steps.build_pack.outputs.pack_exists == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fgo-cn-ephpack
+          path: dist/assets/
+          retention-days: 7
+
+      - name: Publish to GitHub Releases
+        if: >
+          steps.build_pack.outputs.pack_exists == 'true' &&
+          (github.event_name == 'schedule' || inputs.publish_release == true)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.build_pack.outputs.pack_tag }}
+          name: "FGO CN Asset Pack (${{ steps.build_pack.outputs.pack_tag }})"
+          body: "Automated daily FGO CN catalog, JP clairvoyance table, and visual feature pack."
+          files: |
+            ${{ steps.build_pack.outputs.pack_file }}
+            ${{ steps.build_pack.outputs.pack_file }}.sha256
+
+      - name: Upload FGO CN feature pack to Google Drive (via rclone)
+        if: >
+          steps.build_pack.outputs.pack_exists == 'true' &&
+          (github.event_name == 'schedule' || inputs.upload_gdrive == true)
+        env:
+          GDRIVE_RCLONE_CONF: ${{ secrets.GDRIVE_RCLONE_CONF }}
+          GDRIVE_ASSETS_DIR: ${{ vars.GDRIVE_ASSETS_DIR }}
+          PACK_FILE: ${{ steps.build_pack.outputs.pack_file }}
+          PACK_TAG: ${{ steps.build_pack.outputs.pack_tag }}
+        run: |
+          if [ -z "${GDRIVE_RCLONE_CONF}" ]; then
+            echo "GDRIVE_RCLONE_CONF secret is not configured; skipping Google Drive upload."
+            exit 0
+          fi
+
+          curl -fsSL https://downloads.rclone.org/rclone-current-linux-amd64.zip -o "${RUNNER_TEMP}/rclone.zip"
+          unzip -q -o "${RUNNER_TEMP}/rclone.zip" -d "${RUNNER_TEMP}/rclone"
+          RCLONE_BIN=$(find "${RUNNER_TEMP}/rclone" -type f -name rclone | head -n 1)
+          chmod +x "${RCLONE_BIN}"
+
+          CONF_PATH="${RUNNER_TEMP}/rclone.conf"
+          trap 'rm -f "${CONF_PATH}"' EXIT
+          printf '%s\n' "${GDRIVE_RCLONE_CONF}" > "${CONF_PATH}"
+          chmod 600 "${CONF_PATH}"
+
+          REMOTE_NAME=$("${RCLONE_BIN}" listremotes --config "${CONF_PATH}" | head -n 1 | tr -d '\r' | sed 's/:$//')
+          if [ -z "${REMOTE_NAME}" ]; then
+            echo "No valid remote found in GDRIVE_RCLONE_CONF" >&2
+            exit 1
+          fi
+
+          BASE_DIR="${GDRIVE_ASSETS_DIR:-Ephemeris/assets/fgo-cn}"
+          BASE_DIR="${BASE_DIR#/}"
+          BASE_DIR="${BASE_DIR%/}"
+          DEST="${REMOTE_NAME}:${BASE_DIR}/${PACK_TAG}"
+
+          "${RCLONE_BIN}" copy "${PACK_FILE}" "${DEST}" --config "${CONF_PATH}" --retries 3 --low-level-retries 10 --stats-one-line
+          "${RCLONE_BIN}" copy "${PACK_FILE}.sha256" "${DEST}" --config "${CONF_PATH}" --retries 3 --low-level-retries 10 --stats-one-line
+
+          {
+            echo "### Google Drive Asset Pack Upload"
+            echo "- Destination: \`${DEST}\`"
+            echo "- Files: \`$(basename "${PACK_FILE}")\`, \`$(basename "${PACK_FILE}.sha256")\`"
+          } >> "${GITHUB_STEP_SUMMARY}"

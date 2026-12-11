@@ -1,0 +1,754 @@
+//! MuMu Player 12 driver (`Driver::MuMu12`, `T1-06`).
+//!
+//! Uses `external_renderer_ipc.dll` (`nemu_ipc`) shared-memory capture (`< 8ms`)
+//! and background touch injection on Windows; gracefully reports unavailable on Linux.
+
+use crate::driver::{
+    DeviceDriver, DeviceEnumerator, DeviceInfo, DriverCapabilities, DriverKind, HalError,
+    PolylineDragOptions, RgbaFrame, SwipeOptions,
+};
+use crate::viewport::ViewportCalibrator;
+use async_trait::async_trait;
+use ephemeris_plugin_sdk::{LogicalPoint, PhysicalSize, ViewportTransform};
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// Configuration for connecting to a MuMu Player 12 instance.
+#[derive(Debug, Clone)]
+pub struct MuMu12Config {
+    pub install_dir: PathBuf,
+    pub instance_index: u32,
+    pub display_id: i32,
+}
+
+impl MuMu12Config {
+    /// Parses a canonical URI of the form `"mumu12://<instance_index>"`.
+    pub fn from_uri(uri: &str, install_dir: PathBuf) -> Result<Self, HalError> {
+        let idx_str = uri
+            .strip_prefix("mumu12://")
+            .ok_or_else(|| HalError::InvalidConfig(format!("invalid mumu12 URI: {uri}")))?;
+        let instance_index: u32 = idx_str
+            .parse()
+            .map_err(|_| HalError::InvalidConfig(format!("invalid mumu12 index: {idx_str}")))?;
+        Ok(Self {
+            install_dir,
+            instance_index,
+            display_id: 0,
+        })
+    }
+
+    pub fn dll_path(&self) -> PathBuf {
+        for candidate in [
+            self.install_dir
+                .join("nx_device")
+                .join("12.0")
+                .join("shell")
+                .join("sdk")
+                .join("external_renderer_ipc.dll"),
+            self.install_dir
+                .join("nx_main")
+                .join("sdk")
+                .join("external_renderer_ipc.dll"),
+            self.install_dir
+                .join("shell")
+                .join("sdk")
+                .join("external_renderer_ipc.dll"),
+        ] {
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        self.install_dir
+            .join("shell")
+            .join("sdk")
+            .join("external_renderer_ipc.dll")
+    }
+}
+
+/// MuMu 12 IPC driver handle.
+pub struct MuMu12Driver {
+    config: MuMu12Config,
+    viewport: ViewportTransform,
+    #[cfg(target_os = "windows")]
+    ipc_handle: Option<windows_impl::NemuSession>,
+}
+
+impl MuMu12Driver {
+    /// Connects to a MuMu 12 instance via `external_renderer_ipc.dll` on Windows.
+    pub fn connect(config: MuMu12Config) -> Result<Self, HalError> {
+        #[cfg(target_os = "windows")]
+        {
+            let ipc = windows_impl::NemuSession::open(&config)?;
+            let (viewport, _) =
+                ViewportCalibrator::from_resolution(PhysicalSize::new(ipc.width, ipc.height))?;
+            Ok(Self {
+                config,
+                viewport,
+                ipc_handle: Some(ipc),
+            })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = config;
+            Err(HalError::DriverUnavailable(
+                "MuMu 12 nemu_ipc driver is only available on Windows".into(),
+            ))
+        }
+    }
+
+    /// Creates a metadata-only `DeviceInfo` entry for an enumerated MuMu 12 instance.
+    pub fn build_device_info(
+        instance_index: u32,
+        width: u32,
+        height: u32,
+        is_running: bool,
+    ) -> DeviceInfo {
+        let (viewport, _) = ViewportCalibrator::from_resolution(PhysicalSize::new(
+            width.max(1280),
+            height.max(720),
+        ))
+        .unwrap_or((
+            ViewportTransform::identity_1080p(),
+            crate::viewport::ViewportLayout::Native16By9,
+        ));
+        DeviceInfo {
+            device_uri: format!("mumu12://{instance_index}"),
+            driver: DriverKind::Mumu12,
+            display_name: format!("MuMu 12 #{instance_index}"),
+            physical_size: PhysicalSize::new(viewport.physical_width, viewport.physical_height),
+            viewport,
+            is_running,
+            capabilities: DriverCapabilities {
+                supports_background_capture: true,
+                supports_minimized_capture: true,
+                supports_polyline_drag: true,
+                estimated_capture_latency_ms: 8,
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl DeviceDriver for MuMu12Driver {
+    async fn capture_rgba_frame(&self) -> Result<RgbaFrame, HalError> {
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(ref session) = self.ipc_handle {
+                return session.capture_rgba();
+            }
+        }
+        Err(HalError::DriverUnavailable(
+            "MuMu 12 IPC session is not connected".into(),
+        ))
+    }
+
+    async fn tap(&self, point: LogicalPoint, hold: Duration) -> Result<(), HalError> {
+        #[cfg(target_os = "windows")]
+        {
+            let phys = self.viewport.logical_to_physical(point);
+            if let Some(ref session) = self.ipc_handle {
+                session.touch_down(phys.x as i32, phys.y as i32)?;
+                tokio::time::sleep(hold).await;
+                session.touch_up()?;
+                return Ok(());
+            }
+        }
+        let _ = (point, hold);
+        Err(HalError::DriverUnavailable(
+            "MuMu 12 IPC session is not connected".into(),
+        ))
+    }
+
+    async fn swipe(
+        &self,
+        start: LogicalPoint,
+        end: LogicalPoint,
+        options: SwipeOptions,
+    ) -> Result<(), HalError> {
+        #[cfg(target_os = "windows")]
+        {
+            let p0 = self.viewport.logical_to_physical(start);
+            let p1 = self.viewport.logical_to_physical(end);
+            if let Some(ref session) = self.ipc_handle {
+                let steps = options.steps.max(2);
+                let step_sleep = Duration::from_millis((options.duration_ms / steps as u64).max(4));
+                session.touch_down(p0.x as i32, p0.y as i32)?;
+                for i in 1..=steps {
+                    let t = i as f32 / steps as f32;
+                    let x = (p0.x as f32 + (p1.x as f32 - p0.x as f32) * t).round() as i32;
+                    let y = (p0.y as f32 + (p1.y as f32 - p0.y as f32) * t).round() as i32;
+                    tokio::time::sleep(step_sleep).await;
+                    session.touch_down(x, y)?;
+                }
+                if options.end_hold_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(options.end_hold_ms)).await;
+                }
+                session.touch_up()?;
+                return Ok(());
+            }
+        }
+        let _ = (start, end, options);
+        Err(HalError::DriverUnavailable(
+            "MuMu 12 IPC session is not connected".into(),
+        ))
+    }
+
+    async fn long_press_drag_polyline(
+        &self,
+        waypoints: &[LogicalPoint],
+        options: PolylineDragOptions,
+    ) -> Result<(), HalError> {
+        if waypoints.len() < 2 {
+            return Err(HalError::InputFailed(
+                "long_press_drag_polyline requires at least 2 waypoints".into(),
+            ));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(ref session) = self.ipc_handle {
+                let first = self.viewport.logical_to_physical(waypoints[0]);
+                session.touch_down(first.x as i32, first.y as i32)?;
+                tokio::time::sleep(Duration::from_millis(options.initial_hold_ms)).await;
+                for window in waypoints.windows(2) {
+                    let a = self.viewport.logical_to_physical(window[0]);
+                    let b = self.viewport.logical_to_physical(window[1]);
+                    let steps = 8u32;
+                    let dt =
+                        Duration::from_millis((options.segment_duration_ms / steps as u64).max(4));
+                    for i in 1..=steps {
+                        let t = i as f32 / steps as f32;
+                        let x = (a.x as f32 + (b.x as f32 - a.x as f32) * t).round() as i32;
+                        let y = (a.y as f32 + (b.y as f32 - a.y as f32) * t).round() as i32;
+                        tokio::time::sleep(dt).await;
+                        session.touch_down(x, y)?;
+                    }
+                }
+                if options.end_hold_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(options.end_hold_ms)).await;
+                }
+                session.touch_up()?;
+                return Ok(());
+            }
+        }
+        let _ = options;
+        Err(HalError::DriverUnavailable(
+            "MuMu 12 IPC session is not connected".into(),
+        ))
+    }
+
+    fn device_info(&self) -> DeviceInfo {
+        Self::build_device_info(
+            self.config.instance_index,
+            self.viewport.physical_width,
+            self.viewport.physical_height,
+            true,
+        )
+    }
+}
+
+/// Parsed JSON output entry from `MuMuManager.exe info -v all`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MuMuInstanceInfo {
+    pub index: u32,
+    pub name: String,
+    pub is_running: bool,
+    pub adb_port: u16,
+    pub width: u32,
+    pub height: u32,
+}
+
+fn json_to_u64(v: &serde_json::Value) -> Option<u64> {
+    v.as_u64()
+        .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+fn json_to_bool(v: &serde_json::Value) -> Option<bool> {
+    if let Some(b) = v.as_bool() {
+        return Some(b);
+    }
+    if let Some(n) = v.as_i64() {
+        return Some(n != 0);
+    }
+    if let Some(s) = v.as_str() {
+        return match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "start_finished" | "running" => Some(true),
+            "false" | "0" | "stopped" => Some(false),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Parses stdout from `MuMuManager.exe info -v all` (supports MuMu 12 v3/v4/v5/v6 formats:
+/// single object, keyed map `{"0": {...}}`, or array, with integer or string `"index"`).
+pub fn parse_mumu_manager_info(stdout: &str) -> Vec<MuMuInstanceInfo> {
+    let cleaned = stdout.trim().trim_start_matches('\u{FEFF}');
+    let json_slice = match cleaned.find(['{', '[']) {
+        Some(pos) => &cleaned[pos..],
+        None => return Vec::new(),
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(json_slice) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let parse_obj = |obj: &serde_json::Map<String, serde_json::Value>,
+                     fallback_key: Option<&str>|
+     -> Option<MuMuInstanceInfo> {
+        let index = obj
+            .get("index")
+            .and_then(json_to_u64)
+            .or_else(|| fallback_key.and_then(|k| k.trim().parse::<u64>().ok()))?
+            as u32;
+        let name = obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("MuMu 12")
+            .to_owned();
+        let is_running = [
+            obj.get("is_android_started"),
+            obj.get("is_process_started"),
+            obj.get("player_state"),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|v| json_to_bool(v).unwrap_or(false));
+        let adb_port = obj
+            .get("adb_port")
+            .and_then(json_to_u64)
+            .unwrap_or(16384 + (index as u64) * 32) as u16;
+        let width = obj
+            .get("resolution_width")
+            .or_else(|| obj.get("width"))
+            .and_then(json_to_u64)
+            .unwrap_or(1920) as u32;
+        let height = obj
+            .get("resolution_height")
+            .or_else(|| obj.get("height"))
+            .and_then(json_to_u64)
+            .unwrap_or(1080) as u32;
+        Some(MuMuInstanceInfo {
+            index,
+            name,
+            is_running,
+            adb_port,
+            width,
+            height,
+        })
+    };
+
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            if let Some(sub) = item.as_object() {
+                if let Some(parsed) = parse_obj(sub, None) {
+                    out.push(parsed);
+                }
+            }
+        }
+    } else if let Some(map) = val.as_object() {
+        if map.contains_key("index") || map.contains_key("adb_port") {
+            if let Some(item) = parse_obj(map, None) {
+                out.push(item);
+            }
+        } else {
+            for (k, v) in map {
+                if let Some(sub) = v.as_object() {
+                    if let Some(item) = parse_obj(sub, Some(k)) {
+                        out.push(item);
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by_key(|i| i.index);
+    out
+}
+
+/// Enumerator discovering running MuMu 12 instances (via `MuMuManager.exe info -v all` on Windows).
+#[derive(Debug, Default)]
+pub struct MuMu12Enumerator;
+
+#[cfg(target_os = "windows")]
+fn query_windows_reg_install_dirs(keys: &[&str], value_names: &[&str]) -> Vec<std::path::PathBuf> {
+    use std::os::windows::process::CommandExt;
+    use std::path::PathBuf;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut dirs = Vec::new();
+    for key in keys {
+        for val_name in value_names {
+            if let Ok(output) = std::process::Command::new("reg.exe")
+                .args(["query", key, "/v", val_name])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                if output.status.success() {
+                    let text = String::from_utf8_lossy(&output.stdout);
+                    for line in text.lines() {
+                        if let Some(idx) = line.find("REG_SZ") {
+                            let raw = line[idx + 6..].trim().trim_matches('"');
+                            if !raw.is_empty() {
+                                let p = PathBuf::from(raw);
+                                if let Some(dir) = if p.is_file() {
+                                    p.parent().map(PathBuf::from)
+                                } else {
+                                    Some(p)
+                                } {
+                                    if !dirs.contains(&dir) {
+                                        dirs.push(dir);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    dirs
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_mumu_manager_candidates() -> Vec<std::path::PathBuf> {
+    use std::path::PathBuf;
+
+    let mut out = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    };
+
+    for env_key in ["EPHEMERIS_MUMU_MANAGER_PATH", "MUMU_MANAGER_PATH"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                push_unique(PathBuf::from(trimmed));
+            }
+        }
+    }
+
+    push_unique(PathBuf::from("MuMuManager.exe"));
+
+    // Query Windows Registry for custom installation locations (MuMu 12 v3/v4/v5)
+    let reg_dirs = query_windows_reg_install_dirs(
+        &[
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MuMuPlayer-12.0",
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MuMu Player 12",
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MuMuPlayerGlobal-12.0",
+            r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\MuMuPlayer-12.0",
+            r"HKCU\Software\Netease\MuMuPlayer-12.0",
+        ],
+        &["InstallLocation", "DisplayIcon", "UninstallString"],
+    );
+    for base in reg_dirs {
+        for rel in [
+            "MuMuManager.exe",
+            r"shell\MuMuManager.exe",
+            r"nx_main\MuMuManager.exe",
+            r"..\shell\MuMuManager.exe",
+            r"..\nx_main\MuMuManager.exe",
+        ] {
+            let candidate = base.join(rel);
+            if candidate.is_file() {
+                push_unique(candidate);
+            }
+        }
+    }
+
+    let rel_paths = [
+        r"Program Files\Netease\MuMuPlayer-12.0\shell\MuMuManager.exe",
+        r"Program Files\Netease\MuMuPlayer-12.0\nx_main\MuMuManager.exe",
+        r"Program Files\Netease\MuMu Player 12\shell\MuMuManager.exe",
+        r"Program Files\Netease\MuMu Player 12\nx_main\MuMuManager.exe",
+        r"Program Files\Netease\MuMuPlayerGlobal-12.0\shell\MuMuManager.exe",
+        r"Program Files\Netease\MuMuPlayerGlobal-12.0\nx_main\MuMuManager.exe",
+        r"Program Files\Netease\MuMu\nx_main\MuMuManager.exe",
+        r"Program Files (x86)\Netease\MuMuPlayer-12.0\shell\MuMuManager.exe",
+        r"Netease\MuMuPlayer-12.0\shell\MuMuManager.exe",
+        r"Netease\MuMuPlayer-12.0\nx_main\MuMuManager.exe",
+        r"Netease\MuMu Player 12\shell\MuMuManager.exe",
+        r"Netease\MuMu Player 12\nx_main\MuMuManager.exe",
+        r"Netease\MuMu\nx_main\MuMuManager.exe",
+        r"MuMuPlayer-12.0\shell\MuMuManager.exe",
+        r"MuMuPlayer-12.0\nx_main\MuMuManager.exe",
+        r"MuMu Player 12\shell\MuMuManager.exe",
+        r"MuMu Player 12\nx_main\MuMuManager.exe",
+        r"MuMu\nx_main\MuMuManager.exe",
+    ];
+    for drive in ['C', 'D', 'E', 'F', 'G', 'H'] {
+        for rel in &rel_paths {
+            let candidate = PathBuf::from(format!("{drive}:\\{rel}"));
+            if candidate.is_file() {
+                push_unique(candidate);
+            }
+        }
+    }
+    out
+}
+
+#[async_trait]
+impl DeviceEnumerator for MuMu12Enumerator {
+    async fn discover(&self) -> Result<Vec<DeviceInfo>, HalError> {
+        #[cfg(not(target_os = "windows"))]
+        {
+            Ok(Vec::new())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let mut last_err = None;
+            for candidate in resolve_mumu_manager_candidates() {
+                let mut cmd = tokio::process::Command::new(&candidate);
+                cmd.args(["info", "-v", "all"])
+                    .creation_flags(CREATE_NO_WINDOW);
+                match tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output()).await {
+                    Ok(Ok(output)) if output.status.success() => {
+                        let stdout = String::from_utf8_lossy(&output.stdout);
+                        return Ok(parse_mumu_manager_info(&stdout)
+                            .into_iter()
+                            .map(|m| {
+                                MuMu12Driver::build_device_info(
+                                    m.index,
+                                    m.width,
+                                    m.height,
+                                    m.is_running,
+                                )
+                            })
+                            .collect());
+                    }
+                    Ok(Ok(output)) => {
+                        last_err = Some(format!(
+                            "{} exited with {}",
+                            candidate.display(),
+                            output.status
+                        ));
+                    }
+                    Ok(Err(e)) => {
+                        last_err = Some(format!("{}: {e}", candidate.display()));
+                    }
+                    Err(_) => {
+                        last_err = Some(format!("{} timed out", candidate.display()));
+                    }
+                }
+            }
+            Err(HalError::DriverUnavailable(format!(
+                "MuMuManager.exe unavailable ({})",
+                last_err.unwrap_or_else(|| "not found".into())
+            )))
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows_impl {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    type FnConnect = unsafe extern "C" fn(*const u16, i32) -> i32;
+    type FnDisconnect = unsafe extern "C" fn(i32);
+    type FnCaptureDisplay = unsafe extern "C" fn(i32, u32, i32, *mut i32, *mut i32, *mut u8) -> i32;
+    type FnTouchDown = unsafe extern "C" fn(i32, i32, i32, i32) -> i32;
+    type FnTouchUp = unsafe extern "C" fn(i32, i32) -> i32;
+
+    pub struct NemuSession {
+        module: HMODULE,
+        handle: i32,
+        display_id: i32,
+        pub width: u32,
+        pub height: u32,
+        fn_disconnect: FnDisconnect,
+        fn_capture: FnCaptureDisplay,
+        fn_touch_down: FnTouchDown,
+        fn_touch_up: FnTouchUp,
+    }
+
+    // SAFETY: MuMu external_renderer_ipc handle is thread-safe per instance or serialized by caller.
+    unsafe impl Send for NemuSession {}
+    unsafe impl Sync for NemuSession {}
+
+    impl NemuSession {
+        pub fn open(config: &MuMu12Config) -> Result<Self, HalError> {
+            let dll_path = config.dll_path();
+            if !dll_path.is_file() {
+                return Err(HalError::DriverUnavailable(format!(
+                    "MuMu 12 IPC DLL not found at {}",
+                    dll_path.display()
+                )));
+            }
+            let wide_dll: Vec<u16> = OsStr::new(&dll_path)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let wide_dir: Vec<u16> = OsStr::new(&config.install_dir)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+
+            // SAFETY: Standard Win32 LoadLibraryW & GetProcAddress on verified DLL path.
+            unsafe {
+                let module = LoadLibraryW(wide_dll.as_ptr());
+                if module.is_null() {
+                    return Err(HalError::DriverUnavailable(
+                        "LoadLibraryW failed for external_renderer_ipc.dll".into(),
+                    ));
+                }
+
+                let load_sym = |name: &[u8]| -> Result<*const std::ffi::c_void, HalError> {
+                    let ptr = GetProcAddress(module, name.as_ptr());
+                    match ptr {
+                        Some(p) => Ok(p as *const std::ffi::c_void),
+                        None => Err(HalError::DriverUnavailable(format!(
+                            "missing symbol {} in external_renderer_ipc.dll",
+                            String::from_utf8_lossy(name)
+                        ))),
+                    }
+                };
+
+                let fn_connect: FnConnect = std::mem::transmute(load_sym(b"nemu_connect\0")?);
+                let fn_disconnect: FnDisconnect =
+                    std::mem::transmute(load_sym(b"nemu_disconnect\0")?);
+                let fn_capture: FnCaptureDisplay =
+                    std::mem::transmute(load_sym(b"nemu_capture_display\0")?);
+                let fn_touch_down: FnTouchDown =
+                    std::mem::transmute(load_sym(b"nemu_input_event_touch_down\0")?);
+                let fn_touch_up: FnTouchUp =
+                    std::mem::transmute(load_sym(b"nemu_input_event_touch_up\0")?);
+
+                let handle = fn_connect(wide_dir.as_ptr(), config.instance_index as i32);
+                if handle == 0 {
+                    FreeLibrary(module);
+                    return Err(HalError::DeviceNotFound(format!(
+                        "nemu_connect failed for instance {}",
+                        config.instance_index
+                    )));
+                }
+
+                let mut width = 0i32;
+                let mut height = 0i32;
+                let rc = fn_capture(
+                    handle,
+                    config.display_id as u32,
+                    0,
+                    &mut width,
+                    &mut height,
+                    std::ptr::null_mut(),
+                );
+                if rc != 0 || width <= 0 || height <= 0 {
+                    fn_disconnect(handle);
+                    FreeLibrary(module);
+                    return Err(HalError::CaptureFailed(
+                        "failed to query MuMu 12 display dimensions".into(),
+                    ));
+                }
+
+                Ok(Self {
+                    module,
+                    handle,
+                    display_id: config.display_id,
+                    width: width as u32,
+                    height: height as u32,
+                    fn_disconnect,
+                    fn_capture,
+                    fn_touch_down,
+                    fn_touch_up,
+                })
+            }
+        }
+
+        pub fn capture_rgba(&self) -> Result<RgbaFrame, HalError> {
+            let mut width = self.width as i32;
+            let mut height = self.height as i32;
+            let len = (self.width as usize) * (self.height as usize) * 4;
+            let mut buf = vec![0u8; len];
+            // SAFETY: buffer is allocated to exact RGBA size queried from nemu_capture_display.
+            let rc = unsafe {
+                (self.fn_capture)(
+                    self.handle,
+                    self.display_id as u32,
+                    len as i32,
+                    &mut width,
+                    &mut height,
+                    buf.as_mut_ptr(),
+                )
+            };
+            if rc != 0 {
+                return Err(HalError::CaptureFailed(format!(
+                    "nemu_capture_display returned error code {rc}"
+                )));
+            }
+            // MuMu returns bottom-up RGBA; flip vertically to top-down RGBA8888.
+            let row_bytes = (self.width as usize) * 4;
+            let mut top_down = vec![0u8; len];
+            for y in 0..(self.height as usize) {
+                let src_row = (self.height as usize - 1 - y) * row_bytes;
+                let dst_row = y * row_bytes;
+                top_down[dst_row..dst_row + row_bytes]
+                    .copy_from_slice(&buf[src_row..src_row + row_bytes]);
+            }
+            RgbaFrame::new(self.width, self.height, top_down, 0)
+        }
+
+        pub fn touch_down(&self, x: i32, y: i32) -> Result<(), HalError> {
+            let rc = unsafe { (self.fn_touch_down)(self.handle, self.display_id, x, y) };
+            if rc != 0 {
+                return Err(HalError::InputFailed(format!(
+                    "nemu_input_event_touch_down failed: {rc}"
+                )));
+            }
+            Ok(())
+        }
+
+        pub fn touch_up(&self) -> Result<(), HalError> {
+            let rc = unsafe { (self.fn_touch_up)(self.handle, self.display_id) };
+            if rc != 0 {
+                return Err(HalError::InputFailed(format!(
+                    "nemu_input_event_touch_up failed: {rc}"
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for NemuSession {
+        fn drop(&mut self) {
+            unsafe {
+                (self.fn_disconnect)(self.handle);
+                FreeLibrary(self.module);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_mumu12_uri_and_manager_json() {
+        let cfg =
+            MuMu12Config::from_uri("mumu12://2", PathBuf::from("C:/Program Files/MuMu")).unwrap();
+        assert_eq!(cfg.instance_index, 2);
+        assert!(cfg.dll_path().ends_with("external_renderer_ipc.dll"));
+
+        let sample = r#"{
+            "0": {"index": 0, "name": "MuMu-Main", "is_process_started": true, "adb_port": 16384, "resolution_width": 1920, "resolution_height": 1080},
+            "1": {"index": 1, "name": "MuMu-Alt", "is_process_started": false, "adb_port": 16416, "resolution_width": 1280, "resolution_height": 720}
+        }"#;
+        let list = parse_mumu_manager_info(sample);
+        assert_eq!(list.len(), 2);
+        assert!(list[0].is_running);
+        assert_eq!(list[1].adb_port, 16416);
+
+        // Real MuMu 12 v5/v6 nx_main JSON (string "index", is_android_started, single object + UTF-8 BOM)
+        let v6_sample = "\u{FEFF}{\"adb_host_ip\":\"127.0.0.1\",\"adb_port\":16384,\"index\":\"0\",\"is_android_started\":true,\"is_process_started\":true,\"name\":\"MuMu安卓设备\",\"player_state\":\"start_finished\"}";
+        let v6_list = parse_mumu_manager_info(v6_sample);
+        assert_eq!(v6_list.len(), 1);
+        assert_eq!(v6_list[0].index, 0);
+        assert!(v6_list[0].is_running);
+        assert_eq!(v6_list[0].adb_port, 16384);
+    }
+}

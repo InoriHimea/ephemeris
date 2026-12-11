@@ -1,0 +1,22 @@
+//! Ephemeris local IPC control plane and OS shared memory RGBA texture ring (`core-ipc`).
+
+pub mod protocol;
+pub mod shm_ring;
+pub mod transport;
+
+pub use protocol::{
+    error_codes, read_frame, write_frame, AdbActionResult, AdbConnectParams, AdbDisconnectParams,
+    AdbPairParams, AdbTcpipParams, AssetsSyncParams, AssetsSyncResult, DaemonPingResult,
+    DaemonShutdownParams, FrameReadyEvent, IpcError, PanicStopAllParams, PanicStopAllResult,
+    PanicStopEvent, PluginTaskSpec, PreviewSubscribeParams, PreviewSubscribeResult, RpcErrorObject,
+    RpcNotification, RpcRequest, RpcResponse, RpcWireMessage, SessionIdParams, SessionStartParams,
+    SessionState, SessionSummary, JSONRPC_VERSION, MAX_IPC_FRAME_BYTES, PROTOCOL_VERSION,
+};
+pub use shm_ring::{
+    compute_ring_bytes, format_shm_name, SharedMemoryHeader, ShmRingInfo, ShmRingReader,
+    ShmRingWriter, SHM_HEADER_SIZE, SHM_MAGIC, SHM_SLOT_COUNT,
+};
+pub use transport::{
+    read_rpc_request, write_rpc_notification, write_rpc_response, IpcClient, IpcEndpoint,
+    IpcListener, IpcStream,
+};

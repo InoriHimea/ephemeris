@@ -1,0 +1,17 @@
+[package]
+name = "ephemeris-plugin-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "MIT OR Apache-2.0"
+description = "Cross-game plugin SDK and Fail-Closed ABI contracts for Ephemeris"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

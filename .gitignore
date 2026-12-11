@@ -34,6 +34,9 @@ audit_snapshots/
 assets/generated/
 models/*.onnx
 
+# Local rclone / upload credentials (never commit)
+rclone.conf
+
 # OS & Editor Metadata
 .DS_Store
 Thumbs.db

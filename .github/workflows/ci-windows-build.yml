@@ -1,0 +1,178 @@
+name: CI - Windows x64 Build & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish downloadable ZIP + SHA256 to GitHub Releases"
+        required: false
+        default: false
+        type: boolean
+      upload_gdrive:
+        description: "Upload downloadable ZIP + SHA256 to Google Drive (requires GDRIVE_RCLONE_CONF secret)"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-build:
+    name: Build Windows x64 Daemon, CLI, Asset Builder & Flutter GUI
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Windows Clippy & workspace tests
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Build release Rust executables (ephemerisd, ephemeris-cli, fgo-cn-asset-builder)
+        run: cargo build --release -p ephemerisd -p ephemeris-cli -p fgo-cn-asset-builder
+
+      - name: Stage Rust release binaries & docs
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/windows-x64/docs | Out-Null
+          New-Item -ItemType Directory -Force -Path dist/windows-x64/platform-tools | Out-Null
+          Copy-Item target/release/ephemerisd.exe dist/windows-x64/
+          Copy-Item target/release/ephemeris-cli.exe dist/windows-x64/
+          Copy-Item target/release/fgo-cn-asset-builder.exe dist/windows-x64/
+          Copy-Item LICENSE dist/windows-x64/
+          Copy-Item docs/user-guide.md dist/windows-x64/docs/
+
+      - name: Bundle official Android Platform-Tools (adb.exe + USB DLLs)
+        shell: pwsh
+        run: |
+          $ptZip = Join-Path $env:RUNNER_TEMP "platform-tools-windows.zip"
+          $ptDir = Join-Path $env:RUNNER_TEMP "platform-tools-extract"
+          Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile $ptZip
+          Expand-Archive -Path $ptZip -DestinationPath $ptDir -Force
+          foreach ($f in @("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll", "NOTICE.txt", "source.properties")) {
+            $src = Join-Path $ptDir "platform-tools\$f"
+            if (Test-Path $src) {
+              Copy-Item $src dist/windows-x64/platform-tools/ -Force
+            }
+          }
+
+      - name: Check for Flutter Desktop client
+        id: flutter_check
+        shell: pwsh
+        run: |
+          $hasFlutter = Test-Path "apps/windows-client/pubspec.yaml"
+          "has_flutter=$hasFlutter" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Setup Flutter (when windows-client exists)
+        if: steps.flutter_check.outputs.has_flutter == 'True'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Build Flutter Desktop Windows x64 GUI bundle
+        if: steps.flutter_check.outputs.has_flutter == 'True'
+        working-directory: apps/windows-client
+        shell: pwsh
+        run: |
+          flutter config --enable-windows-desktop
+          if (-not (Test-Path "windows/CMakeLists.txt")) {
+            flutter create --platforms=windows --project-name=ephemeris_windows_client .
+          }
+          flutter pub get
+          flutter build windows --release
+          Copy-Item -Recurse -Force build/windows/x64/runner/Release/* ../../dist/windows-x64/
+
+      - name: Package downloadable ZIP archive & SHA-256 checksum
+        shell: pwsh
+        run: |
+          $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0,7))" }
+          $zipPath = "dist/ephemeris-$ver-windows-x64.zip"
+          Compress-Archive -Path dist/windows-x64/* -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+          "$hash  ephemeris-$ver-windows-x64.zip" | Out-File -Encoding ascii "$zipPath.sha256"
+          "zip_path=$zipPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "sha_path=$zipPath.sha256" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+        id: pkg
+
+      - name: Upload Windows x64 Downloadable Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ephemeris-windows-x64
+          path: |
+            ${{ steps.pkg.outputs.zip_path }}
+            ${{ steps.pkg.outputs.sha_path }}
+          retention-days: 30
+
+      - name: Publish downloadable GitHub Release (on v* tag or manual trigger)
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            ${{ steps.pkg.outputs.zip_path }}
+            ${{ steps.pkg.outputs.sha_path }}
+
+      - name: Upload Windows x64 artifact to Google Drive (via rclone)
+        if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.upload_gdrive == true)
+        shell: pwsh
+        env:
+          GDRIVE_RCLONE_CONF: ${{ secrets.GDRIVE_RCLONE_CONF }}
+          GDRIVE_TARGET_DIR: ${{ vars.GDRIVE_TARGET_DIR }}
+          ZIP_PATH: ${{ steps.pkg.outputs.zip_path }}
+          SHA_PATH: ${{ steps.pkg.outputs.sha_path }}
+          ARTIFACT_VER: ${{ steps.pkg.outputs.version }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:GDRIVE_RCLONE_CONF)) {
+            Write-Host "GDRIVE_RCLONE_CONF secret is not configured; skipping Google Drive upload."
+            exit 0
+          }
+
+          $rcloneZip = Join-Path $env:RUNNER_TEMP "rclone.zip"
+          $rcloneDir = Join-Path $env:RUNNER_TEMP "rclone"
+          Invoke-WebRequest -Uri "https://downloads.rclone.org/rclone-current-windows-amd64.zip" -OutFile $rcloneZip
+          Expand-Archive -Path $rcloneZip -DestinationPath $rcloneDir -Force
+          $rcloneExe = (Get-ChildItem -Path $rcloneDir -Filter "rclone.exe" -Recurse | Select-Object -First 1).FullName
+
+          $confPath = Join-Path $env:RUNNER_TEMP "rclone.conf"
+          try {
+            [System.IO.File]::WriteAllText($confPath, $env:GDRIVE_RCLONE_CONF, (New-Object System.Text.UTF8Encoding($false)))
+            $remoteName = (& $rcloneExe listremotes --config $confPath | Select-Object -First 1).Trim().TrimEnd(':')
+            if ([string]::IsNullOrWhiteSpace($remoteName)) {
+              throw "No valid remote found in GDRIVE_RCLONE_CONF"
+            }
+
+            $baseDir = if ([string]::IsNullOrWhiteSpace($env:GDRIVE_TARGET_DIR)) { "Ephemeris/releases" } else { $env:GDRIVE_TARGET_DIR.Trim('/') }
+            $dest = "${remoteName}:${baseDir}/${env:ARTIFACT_VER}"
+
+            & $rcloneExe copy $env:ZIP_PATH $dest --config $confPath --retries 3 --low-level-retries 10 --stats-one-line
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $rcloneExe copy $env:SHA_PATH $dest --config $confPath --retries 3 --low-level-retries 10 --stats-one-line
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            @(
+              "### Google Drive Artifact Upload"
+              "- Destination: ``$dest``"
+              "- Files: ``$(Split-Path $env:ZIP_PATH -Leaf)``, ``$(Split-Path $env:SHA_PATH -Leaf)``"
+            ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          } finally {
+            if (Test-Path $confPath) { Remove-Item -Force $confPath }
+          }

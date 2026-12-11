@@ -1,0 +1,26 @@
+//! Shared ONNX Runtime inference pool, dynamic 5..8 column grid segmentation,
+//! Fail-Closed two-stage retrieval, corner ROI inspection, and inertia-free scroll deduplication.
+
+pub mod features;
+pub mod grid;
+pub mod pool;
+pub mod roi;
+pub mod scroll;
+
+pub use features::{
+    compute_center_dhash64, cosine_similarity, decode_features_bin, encode_features_bin,
+    extract_center_embedding_128, normalize_l2, FeatureIndex, FeatureRecord, MatchDecision,
+    VisionError, CARD_NORM_HEIGHT, CARD_NORM_WIDTH, FEATURE_BIN_MAGIC, FEATURE_DIM,
+    MIN_SIMILARITY_MARGIN, MIN_SIMILARITY_THRESHOLD,
+};
+pub use grid::{
+    GridLayout, GridSegmenter, SegmentedCell, SegmentedGrid, FGO_GRID_VIEWPORT, MAX_ROW_CLIP_RATIO,
+};
+pub use pool::{InferencePoolConfig, SharedInferencePool};
+pub use roi::{
+    inspect_card_rois, parse_bottom_ocr_text, CardRoiState, LOCK_DETECTION_BIAS_THRESHOLD,
+};
+pub use scroll::{
+    frame_diff_ratio, is_frame_settled, row_lcs_similarity, CellRowSignature, ScrollDeduplicator,
+    SCROLL_END_HOLD_MS, STATIC_FRAME_MAX_DIFF_RATIO,
+};

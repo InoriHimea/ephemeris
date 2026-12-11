@@ -1,0 +1,32 @@
+[package]
+name = "ephemerisd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+description = "Ephemeris headless background daemon managing concurrent sessions, IPC, preview SHM rings, Cron, notifications, and emergency panic-stop"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+clap.workspace = true
+core-hal.workspace = true
+core-ipc.workspace = true
+core-ledger.workspace = true
+core-plugin-host.workspace = true
+ephemeris-plugin-sdk.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

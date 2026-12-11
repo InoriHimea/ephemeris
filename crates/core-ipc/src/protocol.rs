@@ -1,0 +1,357 @@
+//! Length-prefixed JSON-RPC 2.0 protocol definitions and DTOs (`T1-09`, `ipc-and-plugin-abi.md`).
+
+use ephemeris_plugin_sdk::{AccountProfileId, RoiOverlayBox, SessionId};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+/// Wire protocol version.
+pub const PROTOCOL_VERSION: u32 = 1;
+/// Maximum allowed JSON-RPC frame payload length (`16 MiB` per `ipc-and-plugin-abi.md` §1.1).
+pub const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// JSON-RPC 2.0 version tag.
+pub const JSONRPC_VERSION: &str = "2.0";
+
+/// Standard and Ephemeris-specific JSON-RPC error codes.
+pub mod error_codes {
+    pub const PARSE_ERROR: i32 = -32700;
+    pub const INVALID_REQUEST: i32 = -32600;
+    pub const METHOD_NOT_FOUND: i32 = -32601;
+    pub const INVALID_PARAMS: i32 = -32602;
+    pub const INTERNAL_ERROR: i32 = -32603;
+    pub const DEVICE_BUSY: i32 = -32001;
+    pub const SESSION_NOT_FOUND: i32 = -32002;
+    pub const ACTIVE_WRITE_SESSION: i32 = -32003;
+}
+
+/// Errors emitted by the IPC framing or transport layer.
+#[derive(Debug, Error)]
+pub enum IpcError {
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("json serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("frame size {0} exceeds maximum allowed {MAX_IPC_FRAME_BYTES} bytes")]
+    FrameTooLarge(usize),
+    #[error("remote rpc error ({code}): {message}")]
+    RemoteRpc {
+        code: i32,
+        message: String,
+        data: Option<Value>,
+    },
+    #[error("connection closed unexpectedly")]
+    ConnectionClosed,
+    #[error("protocol violation: {0}")]
+    Protocol(String),
+    #[error("shared memory error: {0}")]
+    SharedMemory(String),
+}
+
+/// JSON-RPC 2.0 request envelope.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RpcRequest {
+    pub jsonrpc: String,
+    pub id: Value,
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+}
+
+impl RpcRequest {
+    pub fn new(id: impl Into<Value>, method: impl Into<String>, params: Value) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION.to_owned(),
+            id: id.into(),
+            method: method.into(),
+            params,
+        }
+    }
+}
+
+/// JSON-RPC 2.0 error object.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RpcErrorObject {
+    pub code: i32,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+}
+
+/// JSON-RPC 2.0 response envelope.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RpcResponse {
+    pub jsonrpc: String,
+    pub id: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<RpcErrorObject>,
+}
+
+impl RpcResponse {
+    pub fn ok(id: Value, result: Value) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION.to_owned(),
+            id,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    pub fn err(id: Value, code: i32, message: impl Into<String>, data: Option<Value>) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION.to_owned(),
+            id,
+            result: None,
+            error: Some(RpcErrorObject {
+                code,
+                message: message.into(),
+                data,
+            }),
+        }
+    }
+}
+
+/// JSON-RPC 2.0 server-pushed notification (no `id`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RpcNotification {
+    pub jsonrpc: String,
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+}
+
+impl RpcNotification {
+    pub fn new(method: impl Into<String>, params: Value) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION.to_owned(),
+            method: method.into(),
+            params,
+        }
+    }
+}
+
+/// Inbound/outbound JSON-RPC wire message classification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RpcWireMessage {
+    Response(RpcResponse),
+    Request(RpcRequest),
+    Notification(RpcNotification),
+}
+
+/// Writes a 4-byte little-endian length-prefixed JSON payload to an async writer.
+pub async fn write_frame<W, T>(writer: &mut W, payload: &T) -> Result<(), IpcError>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    let bytes = serde_json::to_vec(payload)?;
+    if bytes.len() > MAX_IPC_FRAME_BYTES {
+        return Err(IpcError::FrameTooLarge(bytes.len()));
+    }
+    let len_le = (bytes.len() as u32).to_le_bytes();
+    writer.write_all(&len_le).await?;
+    writer.write_all(&bytes).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Reads a 4-byte little-endian length-prefixed JSON payload from an async reader.
+pub async fn read_frame<R, T>(reader: &mut R) -> Result<T, IpcError>
+where
+    R: AsyncRead + Unpin,
+    T: for<'de> Deserialize<'de>,
+{
+    let mut len_buf = [0u8; 4];
+    match reader.read_exact(&mut len_buf).await {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(IpcError::ConnectionClosed);
+        }
+        Err(err) => return Err(IpcError::Io(err)),
+    }
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_IPC_FRAME_BYTES {
+        return Err(IpcError::FrameTooLarge(len));
+    }
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload).await?;
+    Ok(serde_json::from_slice(&payload)?)
+}
+
+// ============================================================================
+// Control-Plane RPC DTOs (ipc-and-plugin-abi.md §1.2 & §1.3)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonPingResult {
+    pub version: String,
+    pub protocol_ver: u32,
+    pub pid: u32,
+    pub uptime_ms: u64,
+    pub dev_mode: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonShutdownParams {
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginTaskSpec {
+    pub plugin_id: String,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub config_override: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionStartParams {
+    pub account_profile_id: AccountProfileId,
+    pub game_id: String,
+    pub device_uri: String,
+    #[serde(default)]
+    pub is_write_session: bool,
+    #[serde(default)]
+    pub task_chain: Vec<PluginTaskSpec>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SessionState {
+    Running,
+    Paused,
+    Stopped,
+    PanicStopped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub session_id: SessionId,
+    pub account_profile_id: AccountProfileId,
+    pub game_id: String,
+    pub device_uri: String,
+    pub state: SessionState,
+    pub is_write_session: bool,
+    pub current_step: String,
+    pub progress_pct: u8,
+    pub preview_subscribers: usize,
+    pub started_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionIdParams {
+    pub session_id: SessionId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanicStopAllParams {
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanicStopAllResult {
+    pub stopped_sessions: Vec<SessionId>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewSubscribeParams {
+    pub session_id: SessionId,
+    #[serde(default = "default_target_fps")]
+    pub target_fps: u32,
+    #[serde(default = "default_true")]
+    pub with_roi_overlay: bool,
+}
+
+fn default_target_fps() -> u32 {
+    30
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewSubscribeResult {
+    pub shm_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub slot_count: u32,
+    pub stride: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetsSyncParams {
+    pub game_id: String,
+    pub mode: String,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetsSyncResult {
+    pub game_id: String,
+    pub mode: String,
+    pub status: String,
+    pub message: String,
+}
+
+/// Notification payload for `event.frame_ready`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrameReadyEvent {
+    pub session_id: SessionId,
+    pub slot_index: u32,
+    pub frame_seq: u64,
+    #[serde(default)]
+    pub roi_boxes: Vec<RoiOverlayBox>,
+}
+
+/// Notification payload for `event.panic_stop`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanicStopEvent {
+    pub reason: String,
+    pub affected_sessions: Vec<SessionId>,
+    pub audit_screenshot: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdbPairParams {
+    pub address: String,
+    pub code: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdbConnectParams {
+    pub address: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdbDisconnectParams {
+    #[serde(default)]
+    pub address: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdbTcpipParams {
+    #[serde(default)]
+    pub serial: Option<String>,
+    #[serde(default = "default_adb_tcpip_port")]
+    pub port: u16,
+}
+
+fn default_adb_tcpip_port() -> u16 {
+    5555
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdbActionResult {
+    pub ok: bool,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_address: Option<String>,
+}

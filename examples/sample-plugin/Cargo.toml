@@ -1,0 +1,13 @@
+[package]
+name = "ephemeris-sample-plugin"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Minimal MIT/Apache-2.0 plugin template demonstrating EphemerisPlugin SDK usage"
+
+[lints]
+workspace = true
+
+[dependencies]
+ephemeris-plugin-sdk = { path = "../../crates/ephemeris-plugin-sdk" }
+serde_json = "1"

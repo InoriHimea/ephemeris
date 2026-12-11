@@ -1,0 +1,22 @@
+[package]
+name = "core-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+description = "Multi-instance session orchestration engine, Drag-to-Tap Fallback guard, and Two-Stage Commit confirmation verifier"
+
+[lints]
+workspace = true
+
+[dependencies]
+core-hal.workspace = true
+core-ledger.workspace = true
+ephemeris-plugin-sdk.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

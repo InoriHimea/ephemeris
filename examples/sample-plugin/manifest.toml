@@ -1,0 +1,21 @@
+schema_version = 1
+plugin_id = "sample-daily-check"
+name = "示例：只读日常巡检插件"
+version = "0.1.0"
+kind = "feature"
+game_id = "game-example"
+min_core_version = "0.5.0"
+requires = []
+author = "Community Developer"
+license = "MIT OR Apache-2.0"
+
+[runtime]
+entry_wasm = "logic.wasm"
+memory_limit_mb = 32
+fuel_per_tick = 1_000_000
+
+[permissions]
+vision_read = true
+ledger_read = true
+ledger_submit_pending = false
+hal_guarded_input = false
