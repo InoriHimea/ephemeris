@@ -4,9 +4,9 @@
 use clap::{Parser, Subcommand};
 use core_ipc::{
     AdbActionResult, AdbConnectParams, AdbDisconnectParams, AdbPairParams, AdbTcpipParams,
-    AssetsSyncParams, AssetsSyncResult, DaemonPingResult, IpcClient, IpcEndpoint,
-    PanicStopAllParams, PanicStopAllResult, PluginTaskSpec, SessionIdParams, SessionStartParams,
-    SessionSummary,
+    AssetsSyncParams, AssetsSyncResult, DaemonPingResult, DeviceCaptureParams, DeviceCaptureResult,
+    IpcClient, IpcEndpoint, PanicStopAllParams, PanicStopAllResult, PluginTaskSpec,
+    SessionIdParams, SessionStartParams, SessionSummary, VisionInspectParams, VisionInspectResult,
 };
 use ephemeris_plugin_sdk::{AccountProfileId, SessionId};
 use serde_json::{json, Value};
@@ -68,6 +68,38 @@ enum Commands {
         #[command(subcommand)]
         action: AdbAction,
     },
+    /// Capture a live screenshot PNG from a connected emulator or Android phone and measure latency.
+    Capture {
+        /// Target device URI (e.g. `mumu12://0`, `adb://192.168.1.42:5555`).
+        #[arg(long)]
+        device: String,
+        /// Output PNG file path.
+        #[arg(long, default_value = "live-capture.png")]
+        out: String,
+        /// Crop & normalize the output PNG to canonical 1920x1080 16:9 viewport.
+        #[arg(long, default_value_t = false)]
+        normalize_1080p: bool,
+    },
+    /// Run core-vision grid segmentation, ROI state detection, and .ephpack matching on a live device or PNG.
+    Inspect {
+        /// Target device URI (captures a live frame when `--image` is omitted).
+        #[arg(long)]
+        device: Option<String>,
+        /// Optional local PNG screenshot path (skips live capture when provided).
+        #[arg(long)]
+        image: Option<String>,
+        /// Optional `.ephpack` feature pack path (auto-discovers `assets/fgo-cn-latest.ephpack` if omitted).
+        #[arg(long)]
+        pack: Option<String>,
+        /// Optional output path for a debug overlay PNG with colored grid & card boxes.
+        #[arg(long)]
+        out_overlay: Option<String>,
+    },
+    /// Verify SHA-256 integrity and print catalog/feature stats of a local `.ephpack` file (offline).
+    PackInfo {
+        /// Path to the `.ephpack` file.
+        path: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -124,6 +156,12 @@ enum AssetsAction {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+
+    // Local offline commands that do not require ephemerisd to be running
+    if let Commands::PackInfo { path } = &cli.command {
+        return run_local_pack_info(path, cli.json);
+    }
+
     let endpoint = match cli.endpoint {
         Some(raw) => IpcEndpoint::from_str_path(&raw),
         None => IpcEndpoint::default_user_endpoint(),
@@ -353,8 +391,194 @@ async fn main() -> anyhow::Result<()> {
                 run_adb_qr_pair(&mut client, timeout_secs, cli.json).await?;
             }
         },
+        Commands::Capture {
+            device,
+            out,
+            normalize_1080p,
+        } => {
+            let res: DeviceCaptureResult = client
+                .call(
+                    "device.capture",
+                    &DeviceCaptureParams {
+                        device_uri: device,
+                        output_path: out,
+                        normalize_1080p,
+                    },
+                )
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "Captured {} via {} ({}x{}, layout={}, latency={}ms) -> {}",
+                    res.device_uri,
+                    res.transport,
+                    res.width,
+                    res.height,
+                    res.layout,
+                    res.capture_ms,
+                    res.output_path
+                );
+            }
+        }
+        Commands::Inspect {
+            device,
+            image,
+            pack,
+            out_overlay,
+        } => {
+            let res: VisionInspectResult = client
+                .call(
+                    "vision.inspect",
+                    &VisionInspectParams {
+                        device_uri: device,
+                        image_path: image,
+                        pack_path: pack,
+                        overlay_output_path: out_overlay,
+                    },
+                )
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "Inspect source={} via {} ({}x{}, layout={})",
+                    res.source, res.transport, res.width, res.height, res.layout
+                );
+                println!(
+                    "Timing: capture={}ms, vision={}ms | Grid: {} cols x {} rows (dropped_partial_rows={})",
+                    res.capture_ms, res.vision_ms, res.cols, res.rows, res.dropped_partial_rows
+                );
+                println!(
+                    "Pack: {} | Matched={} Unknown(Fail-Closed)={} Locked={}",
+                    res.pack_loaded.as_deref().unwrap_or("none"),
+                    res.matched_count,
+                    res.unknown_count,
+                    res.locked_count
+                );
+                if let Some(ov) = &res.overlay_output_path {
+                    println!("Debug overlay PNG saved -> {ov}");
+                }
+                for c in res.cells.iter().take(28) {
+                    let label = c.display_name.as_deref().unwrap_or(c.asset_id.as_str());
+                    println!(
+                        "  [{:>2}] (r{},c{}) {:<24} sim={:.4} margin={:.4} lock={} mlb={} gold={}",
+                        c.cell_index,
+                        c.row,
+                        c.col,
+                        label,
+                        c.confidence,
+                        c.margin,
+                        c.is_locked,
+                        c.is_mlb,
+                        c.gold_star_detected
+                    );
+                }
+                if res.cells.len() > 28 {
+                    println!(
+                        "  ... ({} more cells; pass --json to dump all)",
+                        res.cells.len() - 28
+                    );
+                }
+            }
+        }
+        Commands::PackInfo { .. } => unreachable!("handled before daemon connect"),
     }
 
+    Ok(())
+}
+
+fn run_local_pack_info(path: &str, json_mode: bool) -> anyhow::Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+    use std::io::Read;
+
+    let file = std::fs::File::open(path)?;
+    let decoder = zstd::Decoder::new(file)?;
+    let mut archive = tar::Archive::new(decoder);
+    let mut raw_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let rel = entry.path()?.to_string_lossy().replace('\\', "/");
+        let mut buf = Vec::new();
+        entry.read_to_end(&mut buf)?;
+        raw_files.insert(rel, buf);
+    }
+
+    let manifest: Value = serde_json::from_slice(
+        raw_files
+            .get("pack_manifest.json")
+            .ok_or_else(|| anyhow::anyhow!("missing pack_manifest.json"))?,
+    )?;
+
+    let mut verified_files = 0usize;
+    if let Some(sha_map) = manifest["sha256_files"].as_object() {
+        for (name, expected_val) in sha_map {
+            let expected = expected_val.as_str().unwrap_or("");
+            let bytes = raw_files
+                .get(name)
+                .ok_or_else(|| anyhow::anyhow!("missing file {name}"))?;
+            let mut hasher = Sha256::new();
+            hasher.update(bytes);
+            let digest = hasher.finalize();
+            let actual: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            if actual != expected {
+                anyhow::bail!("SHA-256 mismatch for {name}: expected {expected}, got {actual}");
+            }
+            verified_files += 1;
+        }
+    }
+
+    let catalog: Vec<Value> = serde_json::from_slice(
+        raw_files
+            .get("catalog.json")
+            .ok_or_else(|| anyhow::anyhow!("missing catalog.json"))?,
+    )?;
+    let servants = catalog
+        .iter()
+        .filter(|c| c["asset_category"] == "servant")
+        .count();
+    let ces = catalog
+        .iter()
+        .filter(|c| c["asset_category"] == "craft_essence")
+        .count();
+    let hard_protected = catalog
+        .iter()
+        .filter(|c| c["hard_protected"].as_bool().unwrap_or(false))
+        .count();
+
+    let summary = json!({
+        "path": path,
+        "pack_version": manifest["pack_version"],
+        "game_id": manifest["game_id"],
+        "built_at_utc": manifest["built_at_utc"],
+        "verified_files": verified_files,
+        "catalog_count": catalog.len(),
+        "servants": servants,
+        "craft_essences": ces,
+        "hard_protected": hard_protected,
+        "feature_count": manifest["feature_count"],
+    });
+
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+    } else {
+        println!(
+            "Pack OK: {} ({}) | built_at={}",
+            summary["pack_version"].as_str().unwrap_or(""),
+            summary["game_id"].as_str().unwrap_or(""),
+            summary["built_at_utc"].as_str().unwrap_or("")
+        );
+        println!(
+            "SHA-256 verified files: {} | Catalog: {} total ({} servants, {} CEs, {} hard-protected) | Features: {}",
+            verified_files,
+            catalog.len(),
+            servants,
+            ces,
+            hard_protected,
+            summary["feature_count"]
+        );
+    }
     Ok(())
 }
 
@@ -586,6 +810,25 @@ mod tests {
         .is_ok());
         assert!(Cli::try_parse_from(["ephemeris-cli", "adb", "scan"]).is_ok());
         assert!(Cli::try_parse_from(["ephemeris-cli", "adb", "qr-pair"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "ephemeris-cli",
+            "capture",
+            "--device",
+            "mumu12://0",
+            "--out",
+            "frame.png"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "ephemeris-cli",
+            "inspect",
+            "--device",
+            "mumu12://0",
+            "--out-overlay",
+            "overlay.png"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from(["ephemeris-cli", "pack-info", "fgo-cn.ephpack"]).is_ok());
         let qr = render_qr_for_dark_terminal(&build_adb_qr_payload("ADB_WIFI_test", "abc1234567"))
             .unwrap();
         // Top row is quiet zone -> must be white foreground blocks ('█') on dark terminals

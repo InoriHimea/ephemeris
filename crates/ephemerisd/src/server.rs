@@ -1,6 +1,7 @@
 //! `ephemerisd` JSON-RPC 2.0 server, device discovery, and global event broadcast (`T1-11`).
 
 use crate::cron::CronSpec;
+use crate::live_runner::{capture_device_to_png, inspect_frame_or_device};
 use crate::notify::{send_windows_toast, NotificationMessage, NotifySeverity};
 use crate::session::{SessionError, SessionManager};
 use core_hal::{
@@ -11,11 +12,14 @@ use core_hal::{
 use core_ipc::{
     error_codes, read_frame, write_frame, AdbActionResult, AdbConnectParams, AdbDisconnectParams,
     AdbPairParams, AdbTcpipParams, AssetsSyncParams, AssetsSyncResult, DaemonPingResult,
-    DaemonShutdownParams, IpcEndpoint, IpcListener, IpcStream, PanicStopAllParams,
-    PanicStopAllResult, PanicStopEvent, PreviewSubscribeParams, RpcNotification, RpcRequest,
-    RpcResponse, SessionIdParams, SessionStartParams, PROTOCOL_VERSION,
+    DaemonShutdownParams, DeviceCaptureParams, IpcEndpoint, IpcListener, IpcStream,
+    PanicStopAllParams, PanicStopAllResult, PanicStopEvent, PreviewSubscribeParams,
+    RpcNotification, RpcRequest, RpcResponse, SessionIdParams, SessionStartParams, SessionSummary,
+    VisionInspectParams, PROTOCOL_VERSION,
 };
-use core_ledger::{now_epoch_ms, CronSchedule, LedgerStore, OperationKind, PendingActionStatus};
+use core_ledger::{
+    now_epoch_ms, AuditEventType, CronSchedule, LedgerStore, OperationKind, PendingActionStatus,
+};
 use core_plugin_host::{load_epkg_file, LoadedEpkg, PluginTrustPolicy};
 use ephemeris_plugin_sdk::{AccountProfileId, ActionId, SessionId};
 use serde_json::{json, Value};
@@ -240,7 +244,7 @@ async fn handle_client(
     Ok(())
 }
 
-async fn dispatch_rpc(state: &SharedState, req: RpcRequest) -> RpcResponse {
+async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse {
     let id = req.id.clone();
     match req.method.as_str() {
         "daemon.ping" => {
@@ -357,16 +361,51 @@ async fn dispatch_rpc(state: &SharedState, req: RpcRequest) -> RpcResponse {
             }
             Err(err) => RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None),
         },
+        "device.capture" => match serde_json::from_value::<DeviceCaptureParams>(req.params) {
+            Ok(params) => match capture_device_to_png(&params).await {
+                Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null)),
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                }
+            },
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "vision.inspect" => match serde_json::from_value::<VisionInspectParams>(req.params) {
+            Ok(params) => match inspect_frame_or_device(&params).await {
+                Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null)),
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                }
+            },
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
         "session.start" => match serde_json::from_value::<SessionStartParams>(req.params) {
             Ok(params) => {
-                let mut mgr = state.sessions.lock().await;
-                match mgr.start_session(params) {
-                    Ok(summary) => {
+                let start_res = {
+                    let mut mgr = state.sessions.lock().await;
+                    match mgr.start_session(params.clone()) {
+                        Ok(summary) => {
+                            let cancel_rx = mgr.subscribe_cancel(&summary.session_id);
+                            Ok((summary, cancel_rx))
+                        }
+                        Err(e) => Err(e),
+                    }
+                };
+                match start_res {
+                    Ok((summary, cancel_rx)) => {
                         let val = serde_json::to_value(&summary).unwrap_or(Value::Null);
                         let _ = state.events_tx.send(RpcNotification::new(
                             "event.session_state_changed",
                             val.clone(),
                         ));
+                        if let Some(rx) = cancel_rx {
+                            tokio::spawn(run_live_session_worker(
+                                Arc::clone(state),
+                                summary,
+                                params,
+                                rx,
+                            ));
+                        }
                         RpcResponse::ok(id, val)
                     }
                     Err(SessionError::DeviceBusy(uri)) => RpcResponse::err(
@@ -658,6 +697,116 @@ where
             }
         }
         Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+    }
+}
+
+/// Live background worker spawned on `session.start`:
+/// opens the target hardware driver, captures a real frame, runs `core-vision` grid segmentation
+/// & Fail-Closed `.ephpack` matching, saves a Dry-Run audit overlay PNG, and records a ledger audit entry.
+async fn run_live_session_worker(
+    state: Arc<SharedState>,
+    summary: SessionSummary,
+    params: SessionStartParams,
+    cancel_rx: watch::Receiver<bool>,
+) {
+    let sid = summary.session_id.clone();
+    let plugin_id = params
+        .task_chain
+        .first()
+        .map(|t| t.plugin_id.clone())
+        .unwrap_or_else(|| "fgo-inventory-scanner".to_owned());
+    let is_dry_run = params.task_chain.first().map(|t| t.dry_run).unwrap_or(true);
+
+    let update_and_emit = |state: &Arc<SharedState>, sid: &SessionId, step: String, pct: u8| {
+        let state = Arc::clone(state);
+        let sid = sid.clone();
+        async move {
+            let updated = state.sessions.lock().await.update_progress(&sid, step, pct);
+            if let Some(s) = updated {
+                let _ = state.events_tx.send(RpcNotification::new(
+                    "event.session_state_changed",
+                    serde_json::to_value(&s).unwrap_or(Value::Null),
+                ));
+            }
+        }
+    };
+
+    if *cancel_rx.borrow() {
+        return;
+    }
+    update_and_emit(&state, &sid, format!("attaching:{}", params.device_uri), 15).await;
+
+    let audit_rel = format!(
+        "audit_snapshots/{}/{}_live_scan.png",
+        params.account_profile_id.as_str(),
+        now_epoch_ms()
+    );
+    let audit_abs = state.ledger.data_root().join(&audit_rel);
+
+    let inspect_params = VisionInspectParams {
+        device_uri: Some(params.device_uri.clone()),
+        image_path: None,
+        pack_path: None,
+        overlay_output_path: Some(audit_abs.to_string_lossy().into_owned()),
+    };
+
+    let res = tokio::select! {
+        r = inspect_frame_or_device(&inspect_params) => Some(r),
+        _ = async {
+            let mut rx = cancel_rx.clone();
+            let _ = rx.changed().await;
+        } => None,
+    };
+
+    if *cancel_rx.borrow() {
+        return;
+    }
+
+    match res {
+        Some(Ok(report)) => {
+            let mode = if is_dry_run { "dry_run" } else { "live" };
+            let step = format!(
+                "scanned:{mode} [{} {}x{} grid={}x{} cells={} matched={} locked={}]",
+                report.transport,
+                report.width,
+                report.height,
+                report.cols,
+                report.rows,
+                report.cells.len(),
+                report.matched_count,
+                report.locked_count
+            );
+            let _ = state.ledger.record_audit_log(
+                &params.account_profile_id,
+                &sid,
+                &plugin_id,
+                AuditEventType::ScanCompleted,
+                &step,
+                &json!({ "device_uri": params.device_uri, "dry_run": is_dry_run }),
+                &json!({
+                    "transport": report.transport,
+                    "cols": report.cols,
+                    "rows": report.rows,
+                    "cells": report.cells.len(),
+                    "matched": report.matched_count,
+                    "unknown": report.unknown_count,
+                    "locked": report.locked_count,
+                    "capture_ms": report.capture_ms,
+                    "vision_ms": report.vision_ms,
+                }),
+                report
+                    .overlay_output_path
+                    .as_ref()
+                    .map(|_| audit_rel.as_str()),
+                now_epoch_ms(),
+            );
+            update_and_emit(&state, &sid, step, 100).await;
+        }
+        Some(Err(err)) => {
+            tracing::debug!(session_id = %sid, error = %err, "live device worker entered standby");
+            update_and_emit(&state, &sid, format!("standby:{}", plugin_id), 0).await;
+        }
+        None => {}
     }
 }
 

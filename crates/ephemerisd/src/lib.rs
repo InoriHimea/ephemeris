@@ -2,12 +2,17 @@
 
 pub mod assets_updater;
 pub mod cron;
+pub mod live_runner;
 pub mod notify;
 pub mod server;
 pub mod session;
 
 pub use assets_updater::{download_and_verify_pack, verify_file_sha256, AssetUpdateRequest};
 pub use cron::CronSpec;
+pub use live_runner::{
+    auto_discover_default_ephpack, capture_device_to_png, inspect_frame_or_device,
+    LoadedFeaturePack,
+};
 pub use notify::{
     build_webhook_payload, send_webhook_with_retry, send_windows_toast, NotificationMessage,
     NotifySeverity, WebhookChannel,

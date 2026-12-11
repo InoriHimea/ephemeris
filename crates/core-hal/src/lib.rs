@@ -21,13 +21,14 @@ pub use android_direct::{
     AndroidDirectDriver, AndroidDirectEnumerator,
 };
 pub use driver::{
-    CompositeEnumerator, DeviceDriver, DeviceEnumerator, DeviceInfo, DriverCapabilities,
-    DriverKind, HalError, PolylineDragOptions, RgbaFrame, SwipeOptions,
+    open_live_driver, CompositeEnumerator, DeviceDriver, DeviceEnumerator, DeviceInfo,
+    DriverCapabilities, DriverKind, HalError, OpenedLiveDriver, PolylineDragOptions, RgbaFrame,
+    SwipeOptions,
 };
 pub use ldplayer9::{parse_ldconsole_list2, LdInstanceRow, LdPlayer9Driver, LdPlayer9Enumerator};
 pub use mock_replay::{
-    decode_png_to_rgba, encode_rgba_to_png, MockReplayDriver, MockReplayEnumerator, RecordedInput,
-    ReplayScenarioConfig,
+    decode_png_bytes_to_rgba, decode_png_to_rgba, encode_rgba_to_png, MockReplayDriver,
+    MockReplayEnumerator, RecordedInput, ReplayScenarioConfig,
 };
 pub use mumu12::{
     parse_mumu_manager_info, MuMu12Config, MuMu12Driver, MuMu12Enumerator, MuMuInstanceInfo,

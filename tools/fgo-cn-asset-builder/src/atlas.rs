@@ -7,11 +7,28 @@ use std::collections::HashSet;
 
 pub const FGO_CN_GAME_ID: &str = "game-fgo-cn";
 
-/// Known Friend Point gacha rare servants that MUST be hard-protected against auto-burn/auto-NP.
-/// (Angra Mainyu, Artoria Pendragon [Lily], Habetrot, Mary Anning, Oda Nobukatsu)
-pub const FP_RARE_SERVANT_IDS: &[u32] = &[1100500, 100600, 404200, 305100, 204200];
+/// Known Friend Point gacha rare / story-unique servants that MUST be hard-protected against auto-burn/auto-NP.
+/// Verified against Atlas Academy CN `nice_servant.json`:
+/// - `1100100`: 安哥拉曼纽 (Angra Mainyu, 0★)
+/// - `100300`: 阿尔托莉雅·潘德拉贡〔Lily〕 (Artoria Lily, 4★)
+/// - `404200`: 哈贝特洛特 (Habetrot, 4★)
+/// - `304900`: 玛丽·安宁 (Mary Anning, 1★)
+/// - `204100`: 织田信胜 (Oda Nobukatsu, 1★)
+/// - `2300700` / `2300800`: 岸波白野 (Kishinami Hakuno, 4★)
+/// - `800100`: 玛修·基列莱特 (Mash, heroine)
+pub const FP_RARE_SERVANT_IDS: &[u32] = &[
+    1100100, 100300, 404200, 304900, 204100, 2300700, 2300800, 800100,
+];
 
-/// Minimal Atlas Academy CN servant JSON subset.
+/// Coin metadata inside Atlas Academy `nice_servant.json` (`summonNum == 0` identifies 4★ welfare servants).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AtlasServantCoin {
+    #[serde(default)]
+    pub summon_num: Option<u32>,
+}
+
+/// Minimal Atlas Academy CN servant JSON subset (compatible with both `nice_servant.json` and `basic_servant.json`).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AtlasServant {
@@ -27,11 +44,37 @@ pub struct AtlasServant {
     #[serde(default)]
     pub flag: String,
     #[serde(default)]
-    pub sell_rare_pri: u32,
+    pub sell_rare_pri: Option<u32>,
     #[serde(default)]
     pub sell_mana: u32,
     #[serde(default)]
+    pub coin: Option<AtlasServantCoin>,
+    #[serde(default)]
+    pub face: Option<String>,
+    #[serde(default)]
     pub extra_assets: serde_json::Value,
+}
+
+impl AtlasServant {
+    /// Extracts the primary stage-1 card face portrait URL from either `basic_servant` or `nice_servant`.
+    pub fn face_url(&self) -> Option<String> {
+        if let Some(ref u) = self.face {
+            if !u.trim().is_empty() {
+                return Some(u.clone());
+            }
+        }
+        let asc = self.extra_assets.get("faces")?.get("ascension")?;
+        for stage in ["1", "2", "3", "4", "0"] {
+            if let Some(u) = asc.get(stage).and_then(|v| v.as_str()) {
+                if !u.trim().is_empty() {
+                    return Some(u.to_owned());
+                }
+            }
+        }
+        asc.as_object()?
+            .values()
+            .find_map(|v| v.as_str().map(str::to_owned))
+    }
 }
 
 /// Minimal Atlas Academy CN Craft Essence / EXP item JSON subset.
@@ -51,6 +94,18 @@ pub struct AtlasEquip {
     pub sell_rare_pri: u32,
     #[serde(default)]
     pub sell_mana: u32,
+    #[serde(default)]
+    pub face: Option<String>,
+}
+
+impl AtlasEquip {
+    pub fn face_url(&self) -> Option<String> {
+        self.face
+            .as_ref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
 }
 
 /// Converts raw Atlas Academy CN servants into normalized `CatalogEntry` rows with hard-protection rules.
@@ -82,23 +137,48 @@ pub fn normalize_cn_servants(servants: &[AtlasServant], pack_version: &str) -> V
             continue;
         }
 
-        let (obtain_source, hard_protected, protection_reason) = if fp_rare.contains(&svt.id) {
-            (
-                "fp_rare",
-                true,
-                Some("友情池极稀有从者（默认硬保护）".to_owned()),
-            )
-        } else if svt.rarity >= 4 && svt.sell_rare_pri == 0 {
-            (
-                "welfare",
-                true,
-                Some("活动赠送/巡灵从者（变还 0 金方，硬保护）".to_owned()),
-            )
-        } else if svt.rarity <= 3 {
-            ("fp_common", false, None)
-        } else {
-            ("gacha", false, None)
-        };
+        let is_welfare_4star = svt.rarity >= 4
+            && match (
+                svt.sell_rare_pri,
+                svt.coin.as_ref().and_then(|c| c.summon_num),
+            ) {
+                (Some(0), _) => true,
+                (Some(_), _) => false,
+                (None, Some(0)) => true,
+                (None, Some(_)) => false,
+                (None, None) => svt.rarity == 4 && svt.entity_type == "normal",
+            };
+
+        let (obtain_source, hard_protected, protection_reason) =
+            if svt.entity_type == "heroine" || fp_rare.contains(&svt.id) {
+                (
+                    "fp_rare",
+                    true,
+                    Some("友情池极稀有/女主从者（默认硬保护）".to_owned()),
+                )
+            } else if is_welfare_4star {
+                (
+                    "welfare",
+                    true,
+                    Some("活动赠送/巡灵从者（变还 0 金方，硬保护）".to_owned()),
+                )
+            } else if svt.rarity <= 3 {
+                ("fp_common", false, None)
+            } else {
+                ("gacha", false, None)
+            };
+
+        let burn_rare_prism = svt
+            .sell_rare_pri
+            .unwrap_or(if hard_protected || is_welfare_4star {
+                0
+            } else if svt.rarity >= 5 {
+                5
+            } else if svt.rarity == 4 {
+                1
+            } else {
+                0
+            });
 
         out.push(CatalogEntry {
             game_id: FGO_CN_GAME_ID.into(),
@@ -113,8 +193,9 @@ pub fn normalize_cn_servants(servants: &[AtlasServant], pack_version: &str) -> V
                 "collection_no": svt.collection_no,
                 "class_id": svt.class_name,
                 "obtain_source": obtain_source,
-                "burn_rare_prism": svt.sell_rare_pri,
+                "burn_rare_prism": burn_rare_prism,
                 "burn_mana_prism": svt.sell_mana,
+                "face_url": svt.face_url(),
                 "clairvoyance_events": [],
             }),
             pack_version: pack_version.to_owned(),
@@ -193,6 +274,7 @@ pub fn normalize_cn_equips(equips: &[AtlasEquip], pack_version: &str) -> Vec<Cat
                 "obtain_source": obtain_source,
                 "burn_rare_prism": 0,
                 "burn_mana_prism": eq.sell_mana,
+                "face_url": eq.face_url(),
                 "clairvoyance_events": [],
             }),
             pack_version: pack_version.to_owned(),

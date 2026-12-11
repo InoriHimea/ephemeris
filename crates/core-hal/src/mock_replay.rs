@@ -329,18 +329,21 @@ impl DeviceEnumerator for MockReplayEnumerator {
     }
 }
 
-/// Decodes an RGB, RGBA, Grayscale, or Grayscale+Alpha PNG file into tightly packed RGBA8888.
-pub fn decode_png_to_rgba(path: &Path, timestamp_ms: u64) -> Result<RgbaFrame, HalError> {
-    let file = File::open(path)?;
-    let mut decoder = png::Decoder::new(file);
+/// Decodes an RGB, RGBA, Grayscale, or Grayscale+Alpha PNG byte buffer into tightly packed RGBA8888.
+pub fn decode_png_bytes_to_rgba(
+    png_bytes: &[u8],
+    timestamp_ms: u64,
+) -> Result<RgbaFrame, HalError> {
+    let cursor = std::io::Cursor::new(png_bytes);
+    let mut decoder = png::Decoder::new(cursor);
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().map_err(|e| {
-        HalError::CaptureFailed(format!("PNG decode error {}: {e}", path.display()))
-    })?;
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| HalError::CaptureFailed(format!("PNG decode error: {e}")))?;
     let mut buf = vec![0u8; reader.output_buffer_size()];
     let info = reader
         .next_frame(&mut buf)
-        .map_err(|e| HalError::CaptureFailed(format!("PNG frame error {}: {e}", path.display())))?;
+        .map_err(|e| HalError::CaptureFailed(format!("PNG frame error: {e}")))?;
     let bytes = &buf[..info.buffer_size()];
 
     let rgba = match info.color_type {
@@ -374,6 +377,14 @@ pub fn decode_png_to_rgba(path: &Path, timestamp_ms: u64) -> Result<RgbaFrame, H
     };
 
     RgbaFrame::new(info.width, info.height, rgba, timestamp_ms)
+}
+
+/// Decodes a PNG file from disk into an `RgbaFrame`.
+pub fn decode_png_to_rgba(path: &Path, timestamp_ms: u64) -> Result<RgbaFrame, HalError> {
+    let raw = std::fs::read(path)
+        .map_err(|e| HalError::CaptureFailed(format!("PNG read error {}: {e}", path.display())))?;
+    decode_png_bytes_to_rgba(&raw, timestamp_ms)
+        .map_err(|e| HalError::CaptureFailed(format!("{}: {e}", path.display())))
 }
 
 /// Encodes an `RgbaFrame` to a PNG file (helpful for fixtures & audit snapshots).

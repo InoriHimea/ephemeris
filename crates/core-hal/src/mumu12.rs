@@ -487,9 +487,9 @@ fn resolve_mumu_manager_candidates() -> Vec<std::path::PathBuf> {
     out
 }
 
-#[async_trait]
-impl DeviceEnumerator for MuMu12Enumerator {
-    async fn discover(&self) -> Result<Vec<DeviceInfo>, HalError> {
+impl MuMu12Enumerator {
+    /// Returns raw MuMu instance metadata (including `adb_port`) from `MuMuManager.exe info -v all`.
+    pub async fn discover_instances(&self) -> Result<Vec<MuMuInstanceInfo>, HalError> {
         #[cfg(not(target_os = "windows"))]
         {
             Ok(Vec::new())
@@ -505,17 +505,10 @@ impl DeviceEnumerator for MuMu12Enumerator {
                 match tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output()).await {
                     Ok(Ok(output)) if output.status.success() => {
                         let stdout = String::from_utf8_lossy(&output.stdout);
-                        return Ok(parse_mumu_manager_info(&stdout)
-                            .into_iter()
-                            .map(|m| {
-                                MuMu12Driver::build_device_info(
-                                    m.index,
-                                    m.width,
-                                    m.height,
-                                    m.is_running,
-                                )
-                            })
-                            .collect());
+                        let parsed = parse_mumu_manager_info(&stdout);
+                        if !parsed.is_empty() {
+                            return Ok(parsed);
+                        }
                     }
                     Ok(Ok(output)) => {
                         last_err = Some(format!(
@@ -537,6 +530,47 @@ impl DeviceEnumerator for MuMu12Enumerator {
                 last_err.unwrap_or_else(|| "not found".into())
             )))
         }
+    }
+
+    /// Resolves the detected MuMu 12 installation root directory on Windows.
+    pub fn resolve_install_dir() -> Option<PathBuf> {
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
+        }
+        #[cfg(target_os = "windows")]
+        {
+            for cand in resolve_mumu_manager_candidates() {
+                if !cand.is_file() {
+                    continue;
+                }
+                if let Some(parent) = cand.parent() {
+                    let parent_name = parent
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if parent_name == "shell" || parent_name == "nx_main" {
+                        if let Some(root) = parent.parent() {
+                            return Some(root.to_path_buf());
+                        }
+                    }
+                    return Some(parent.to_path_buf());
+                }
+            }
+            None
+        }
+    }
+}
+
+#[async_trait]
+impl DeviceEnumerator for MuMu12Enumerator {
+    async fn discover(&self) -> Result<Vec<DeviceInfo>, HalError> {
+        let instances = self.discover_instances().await?;
+        Ok(instances
+            .into_iter()
+            .map(|m| MuMu12Driver::build_device_info(m.index, m.width, m.height, m.is_running))
+            .collect())
     }
 }
 
@@ -583,10 +617,6 @@ mod windows_impl {
                 .encode_wide()
                 .chain(std::iter::once(0))
                 .collect();
-            let wide_dir: Vec<u16> = OsStr::new(&config.install_dir)
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
 
             // SAFETY: Standard Win32 LoadLibraryW & GetProcAddress on verified DLL path.
             unsafe {
@@ -618,7 +648,24 @@ mod windows_impl {
                 let fn_touch_up: FnTouchUp =
                     std::mem::transmute(load_sym(b"nemu_input_event_touch_up\0")?);
 
-                let handle = fn_connect(wide_dir.as_ptr(), config.instance_index as i32);
+                // MuMu 12 v3/v4 expects <install_dir>, while MuMu v5/v6 (nx_device) may expect
+                // <install_dir>\nx_device\12.0 or <install_dir>. Try both cleanly.
+                let mut connect_dirs = vec![config.install_dir.clone()];
+                let nx_dev = config.install_dir.join("nx_device").join("12.0");
+                if nx_dev.is_dir() {
+                    connect_dirs.push(nx_dev);
+                }
+                let mut handle = 0;
+                for dir in &connect_dirs {
+                    let wide_dir: Vec<u16> = OsStr::new(dir)
+                        .encode_wide()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    handle = fn_connect(wide_dir.as_ptr(), config.instance_index as i32);
+                    if handle != 0 {
+                        break;
+                    }
+                }
                 if handle == 0 {
                     FreeLibrary(module);
                     return Err(HalError::DeviceNotFound(format!(

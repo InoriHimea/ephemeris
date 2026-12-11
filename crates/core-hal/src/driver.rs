@@ -259,3 +259,104 @@ impl CompositeEnumerator {
         results
     }
 }
+
+/// Live opened `DeviceDriver` paired with a human-readable transport description
+/// (e.g. `"mumu12_nemu_ipc"`, `"mumu12_adb_fallback (127.0.0.1:16384)"`, `"adb_screencap"`, `"mock_replay"`).
+pub struct OpenedLiveDriver {
+    pub driver: std::sync::Arc<dyn DeviceDriver>,
+    pub transport: String,
+}
+
+/// Opens a live `DeviceDriver` for any supported canonical `device_uri`:
+/// - `mumu12://<index>`: prefers `nemu_ipc` (`external_renderer_ipc.dll`), falls back to MuMu ADB (`127.0.0.1:<adb_port>`)
+/// - `adb://<serial>`: opens `AndroidDirectDriver` (USB or Wi-Fi ADB)
+/// - `ldplayer9://<index>`: connects via LDPlayer ADB (`emulator-<5554 + index*2>`)
+/// - `mock://<path>`: opens offline `MockReplayDriver`
+pub async fn open_live_driver(device_uri: &str) -> Result<OpenedLiveDriver, HalError> {
+    use std::sync::Arc;
+
+    if let Some(idx_str) = device_uri.strip_prefix("mumu12://") {
+        let index: u32 = idx_str
+            .parse()
+            .map_err(|_| HalError::InvalidConfig(format!("invalid mumu12 URI: {device_uri}")))?;
+
+        let mut nemu_err = None;
+        if let Some(install_dir) = crate::mumu12::MuMu12Enumerator::resolve_install_dir() {
+            let cfg = crate::mumu12::MuMu12Config {
+                install_dir,
+                instance_index: index,
+                display_id: 0,
+            };
+            match crate::mumu12::MuMu12Driver::connect(cfg) {
+                Ok(drv) => {
+                    return Ok(OpenedLiveDriver {
+                        driver: Arc::new(drv),
+                        transport: "mumu12_nemu_ipc".into(),
+                    });
+                }
+                Err(e) => {
+                    nemu_err = Some(e.to_string());
+                }
+            }
+        }
+
+        // Graceful fallback to MuMu instance's ADB TCP port (`127.0.0.1:<adb_port>`).
+        let adb_port = crate::mumu12::MuMu12Enumerator
+            .discover_instances()
+            .await
+            .ok()
+            .and_then(|list| list.into_iter().find(|i| i.index == index))
+            .map(|i| i.adb_port)
+            .unwrap_or(16384 + (index as u16) * 32);
+        let addr = format!("127.0.0.1:{adb_port}");
+        let _ = crate::android_direct::adb_connect_wireless(None, &addr).await;
+        let drv = crate::android_direct::AndroidDirectDriver::connect_auto(&addr)
+            .await
+            .map_err(|adb_err| {
+                HalError::DriverUnavailable(format!(
+                    "mumu12://{index} failed via nemu_ipc ({}) and ADB fallback {addr} ({adb_err})",
+                    nemu_err.unwrap_or_else(|| "install dir not found".into())
+                ))
+            })?;
+        return Ok(OpenedLiveDriver {
+            driver: Arc::new(drv),
+            transport: format!("mumu12_adb_fallback ({addr})"),
+        });
+    }
+
+    if let Some(serial) = device_uri.strip_prefix("adb://") {
+        let drv = crate::android_direct::AndroidDirectDriver::connect_auto(serial).await?;
+        return Ok(OpenedLiveDriver {
+            driver: Arc::new(drv),
+            transport: if crate::android_direct::is_wireless_adb_serial(serial) {
+                "adb_wifi_screencap".into()
+            } else {
+                "adb_usb_screencap".into()
+            },
+        });
+    }
+
+    if let Some(idx_str) = device_uri.strip_prefix("ldplayer9://") {
+        let index: u32 = idx_str
+            .parse()
+            .map_err(|_| HalError::InvalidConfig(format!("invalid ldplayer9 URI: {device_uri}")))?;
+        let serial = format!("emulator-{}", 5554 + index * 2);
+        let drv = crate::android_direct::AndroidDirectDriver::connect_auto(&serial).await?;
+        return Ok(OpenedLiveDriver {
+            driver: Arc::new(drv),
+            transport: format!("ldplayer9_adb ({serial})"),
+        });
+    }
+
+    if let Some(path) = device_uri.strip_prefix("mock://") {
+        let drv = crate::mock_replay::MockReplayDriver::from_directory(path)?;
+        return Ok(OpenedLiveDriver {
+            driver: Arc::new(drv),
+            transport: "mock_replay".into(),
+        });
+    }
+
+    Err(HalError::InvalidConfig(format!(
+        "unsupported device URI scheme: {device_uri}"
+    )))
+}

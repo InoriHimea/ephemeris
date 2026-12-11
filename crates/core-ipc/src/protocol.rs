@@ -355,3 +355,74 @@ pub struct AdbActionResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggested_address: Option<String>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceCaptureParams {
+    pub device_uri: String,
+    pub output_path: String,
+    #[serde(default)]
+    pub normalize_1080p: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceCaptureResult {
+    pub device_uri: String,
+    pub transport: String,
+    pub width: u32,
+    pub height: u32,
+    pub layout: String,
+    pub capture_ms: u64,
+    pub output_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisionInspectParams {
+    #[serde(default)]
+    pub device_uri: Option<String>,
+    #[serde(default)]
+    pub image_path: Option<String>,
+    #[serde(default)]
+    pub pack_path: Option<String>,
+    #[serde(default)]
+    pub overlay_output_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InspectedCellSummary {
+    pub cell_index: usize,
+    pub row: usize,
+    pub col: usize,
+    pub asset_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    pub confidence: f32,
+    pub margin: f32,
+    pub is_unknown: bool,
+    pub is_locked: bool,
+    pub is_mlb: bool,
+    pub is_selected: bool,
+    pub is_dimmed: bool,
+    pub gold_star_detected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VisionInspectResult {
+    pub source: String,
+    pub transport: String,
+    pub width: u32,
+    pub height: u32,
+    pub layout: String,
+    pub capture_ms: u64,
+    pub vision_ms: u64,
+    pub cols: usize,
+    pub rows: usize,
+    pub dropped_partial_rows: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack_loaded: Option<String>,
+    pub matched_count: usize,
+    pub unknown_count: usize,
+    pub locked_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_output_path: Option<String>,
+    pub cells: Vec<InspectedCellSummary>,
+}

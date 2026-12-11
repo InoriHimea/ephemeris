@@ -7,10 +7,12 @@ pub mod transport;
 pub use protocol::{
     error_codes, read_frame, write_frame, AdbActionResult, AdbConnectParams, AdbDisconnectParams,
     AdbPairParams, AdbTcpipParams, AssetsSyncParams, AssetsSyncResult, DaemonPingResult,
-    DaemonShutdownParams, FrameReadyEvent, IpcError, PanicStopAllParams, PanicStopAllResult,
-    PanicStopEvent, PluginTaskSpec, PreviewSubscribeParams, PreviewSubscribeResult, RpcErrorObject,
+    DaemonShutdownParams, DeviceCaptureParams, DeviceCaptureResult, FrameReadyEvent,
+    InspectedCellSummary, IpcError, PanicStopAllParams, PanicStopAllResult, PanicStopEvent,
+    PluginTaskSpec, PreviewSubscribeParams, PreviewSubscribeResult, RpcErrorObject,
     RpcNotification, RpcRequest, RpcResponse, RpcWireMessage, SessionIdParams, SessionStartParams,
-    SessionState, SessionSummary, JSONRPC_VERSION, MAX_IPC_FRAME_BYTES, PROTOCOL_VERSION,
+    SessionState, SessionSummary, VisionInspectParams, VisionInspectResult, JSONRPC_VERSION,
+    MAX_IPC_FRAME_BYTES, PROTOCOL_VERSION,
 };
 pub use shm_ring::{
     compute_ring_bytes, format_shm_name, SharedMemoryHeader, ShmRingInfo, ShmRingReader,

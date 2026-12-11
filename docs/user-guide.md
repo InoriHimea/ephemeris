@@ -35,6 +35,9 @@ Ephemeris 由后台守护进程 `ephemerisd`、命令行工具 `ephemeris-cli` �
 ```bash
 ephemeris-cli status
 ephemeris-cli devices
+ephemeris-cli capture --device mumu12://0 --out live-capture.png
+ephemeris-cli inspect --device mumu12://0 --pack assets/fgo-cn-latest.ephpack --out-overlay debug.png
+ephemeris-cli pack-info assets/fgo-cn-latest.ephpack
 ephemeris-cli adb qr-pair
 ephemeris-cli adb scan
 ephemeris-cli adb pair <ip:pair_port> <6位配对码>

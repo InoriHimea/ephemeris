@@ -44,7 +44,7 @@ jobs:
           PACK_DIR="dist/assets"
           PACK_FILE="${PACK_DIR}/fgo-cn-${PACK_DATE}.ephpack"
           mkdir -p "${PACK_DIR}"
-          ./target/release/fgo-cn-asset-builder --output "${PACK_FILE}"
+          ./target/release/fgo-cn-asset-builder --fetch-icons --output "${PACK_FILE}"
           if [ -f "${PACK_FILE}" ]; then
             sha256sum "${PACK_FILE}" > "${PACK_FILE}.sha256"
             echo "pack_exists=true" >> "$GITHUB_OUTPUT"

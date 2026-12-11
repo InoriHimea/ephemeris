@@ -37,6 +37,7 @@ struct ManagedSession {
     progress_pct: u8,
     started_at_ms: u64,
     preview_ring: Option<ShmRingWriter>,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
 }
 
 impl ManagedSession {
@@ -100,6 +101,7 @@ impl SessionManager {
             .map(|t| format!("queued:{}", t.plugin_id))
             .unwrap_or_else(|| "idle:attached".to_owned());
 
+        let (cancel_tx, _) = tokio::sync::watch::channel(false);
         let managed = ManagedSession {
             session_id: session_id.clone(),
             account_profile_id: params.account_profile_id,
@@ -111,10 +113,32 @@ impl SessionManager {
             progress_pct: 0,
             started_at_ms: now_epoch_ms(),
             preview_ring: None,
+            cancel_tx,
         };
         let summary = managed.summary();
         self.sessions.insert(session_id, managed);
         Ok(summary)
+    }
+
+    /// Returns a cancellation receiver for a live background session worker.
+    pub fn subscribe_cancel(&self, id: &SessionId) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.sessions.get(id).map(|s| s.cancel_tx.subscribe())
+    }
+
+    /// Updates a running session's step label & progress percentage (ignored if already stopped/panic-stopped).
+    pub fn update_progress(
+        &mut self,
+        id: &SessionId,
+        step: impl Into<String>,
+        progress_pct: u8,
+    ) -> Option<SessionSummary> {
+        let session = self.sessions.get_mut(id)?;
+        if !session.is_active() {
+            return None;
+        }
+        session.current_step = step.into();
+        session.progress_pct = progress_pct.min(100);
+        Some(session.summary())
     }
 
     pub fn pause_session(&mut self, id: &SessionId) -> Result<SessionSummary, SessionError> {
@@ -146,6 +170,7 @@ impl SessionManager {
             .sessions
             .get_mut(id)
             .ok_or_else(|| SessionError::NotFound(id.to_string()))?;
+        let _ = session.cancel_tx.send(true);
         session.state = SessionState::Stopped;
         session.preview_ring = None;
         Ok(session.summary())
@@ -156,6 +181,7 @@ impl SessionManager {
         let mut affected = Vec::new();
         for session in self.sessions.values_mut() {
             if session.is_active() {
+                let _ = session.cancel_tx.send(true);
                 session.state = SessionState::PanicStopped;
                 session.current_step = format!("panic_stop:{reason}");
                 session.preview_ring = None;

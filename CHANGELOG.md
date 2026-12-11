@@ -4,6 +4,26 @@
 
 ---
 
+## [v1.0.0-rc.3] - 2026-12-11（实机抓帧闭环、真机视觉网格检验与叠加调试图、真实 FGO 国服特征包、一键验收脚本）
+
+### 新增与修复
+- **统一实机驱动接入与真实抓帧（`core-hal`）**：
+  - 实现 `AndroidDirectDriver::capture_rgba_frame()`（`adb exec-out screencap -p` 内存直解 PNG，兼容 USB / Wi-Fi 手机）与 `adb shell input tap/swipe` 回退；
+  - 新增 `open_live_driver(device_uri)`：对 `mumu12://<idx>` 优先调用 MuMu 12 / V6 `external_renderer_ipc.dll`（同时兼容 `<install_dir>` 与 `<install_dir>\nx_device\12.0`），若 `nemu_ipc` 不可用自动回退至 MuMu 实例 ADB 端口（`127.0.0.1:<adb_port>`）并上报实际通道；
+  - 支持 `ldplayer9://<idx>` 与 `mock://<dir>` 统一打开。
+- **实时视觉检验、调试叠加图与后台会话执行（`core-ipc` / `ephemerisd` / `ephemeris-cli`）**：
+  - `ephemerisd` 的 `session.start` 接入后台异步执行协程（带即时取消令牌，受 `session.stop` / `panic-stop` 瞬时冻结），实际抓帧、跑 `core-vision` 网格切分与 `.ephpack` 匹配，并落盘 Dry-Run 审计图与 SQLite `audit_logs`；
+  - 新增 `ephemeris-cli capture --device <uri> --out <png>`（实测抓帧通道、分辨率、视口与耗时）；
+  - 新增 `ephemeris-cli inspect --device <uri> [--image <png>] [--pack <.ephpack>] [--out-overlay <debug.png>]`（输出网格切分、卡牌匹配置信度/边距、锁/满破/金星状态，并生成绿/黄/红框视觉叠加调试图）；
+  - 新增离线命令 `ephemeris-cli pack-info <.ephpack>`（SHA-256 完整性校验与目录统计）。
+- **FGO 国服特征包构建器真实数据源修复（`fgo-cn-asset-builder`）**：
+  - 修复原 Atlas Academy CN 404 URL，切换至真实在线接口 `CN/nice_servant.json` + `CN/basic_equip.json`；
+  - 修正 4★ 活动赠送从者判定（基于实盘 `coin.summonNum == 0` 准确覆盖全部 52 名活动赠送从者）及友情池稀有从者真实 ID（安哥拉曼纽 `1100100`、Lily `100300`、哈贝特洛特 `404200`、玛丽·安宁 `304900`、织田信胜 `204100`、岸波白野 `2300700`/`2300800`、玛修 `800100`）；
+  - 新增 `--fetch-icons` 并发头像拉取，已成功构建含 **3,008 项国服图鉴（462 从者 / 2,506 礼装 / 1,724 硬保护项）与 2,967 枚真实头像特征向量** 的 `fgo-cn-latest.ephpack`（约 772 KB），并随 Windows 包内置。
+- **Windows 一键实机验收脚本**：新增 [verify-live-fgo.ps1](tools/verify-live-fgo.ps1)，一键串行执行守护进程检查、特征包校验、设备选择、实机抓帧、视觉切格与叠加图生成、Dry-Run 与急停冒烟。
+
+---
+
 ## [v1.0.0-rc.2] - 2026-12-11（内置 ADB、Wi-Fi 无线调试与扫码配对、MuMu V6 / 雷电 9 免 PATH 自动识别、Google Drive CI 分发）
 
 ### 新增与优化

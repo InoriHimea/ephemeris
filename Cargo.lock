@@ -330,7 +330,7 @@ checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
 
 [[package]]
 name = "core-bridge"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "core-ipc",
  "ephemeris-plugin-sdk",
@@ -344,7 +344,7 @@ dependencies = [
 
 [[package]]
 name = "core-engine"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "core-hal",
  "core-ledger",
@@ -364,7 +364,7 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
 name = "core-hal"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "async-trait",
  "ephemeris-plugin-sdk",
@@ -380,7 +380,7 @@ dependencies = [
 
 [[package]]
 name = "core-ipc"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "ephemeris-plugin-sdk",
  "libc",
@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "core-ledger"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "ephemeris-plugin-sdk",
  "rusqlite",
@@ -406,7 +406,7 @@ dependencies = [
 
 [[package]]
 name = "core-plugin-host"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "ed25519-dalek",
  "ephemeris-plugin-sdk",
@@ -422,7 +422,7 @@ dependencies = [
 
 [[package]]
 name = "core-vision"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "ephemeris-plugin-sdk",
  "half",
@@ -780,7 +780,7 @@ dependencies = [
 
 [[package]]
 name = "ephemeris-cli"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -789,12 +789,15 @@ dependencies = [
  "qrcode",
  "rand 0.8.8",
  "serde_json",
+ "sha2",
+ "tar",
  "tokio",
+ "zstd",
 ]
 
 [[package]]
 name = "ephemeris-plugin-sdk"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -811,7 +814,7 @@ dependencies = [
 
 [[package]]
 name = "ephemerisd"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -821,16 +824,19 @@ dependencies = [
  "core-ipc",
  "core-ledger",
  "core-plugin-host",
+ "core-vision",
  "ephemeris-plugin-sdk",
  "reqwest",
  "serde",
  "serde_json",
  "sha2",
+ "tar",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zstd",
 ]
 
 [[package]]
@@ -872,7 +878,7 @@ dependencies = [
 
 [[package]]
 name = "fgo-card-enhancer"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "ephemeris-plugin-sdk",
  "serde",
@@ -881,7 +887,7 @@ dependencies = [
 
 [[package]]
 name = "fgo-card-seller"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "ephemeris-plugin-sdk",
  "serde",
@@ -890,7 +896,7 @@ dependencies = [
 
 [[package]]
 name = "fgo-cn-asset-builder"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -911,7 +917,7 @@ dependencies = [
 
 [[package]]
 name = "fgo-inventory-scanner"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "ephemeris-plugin-sdk",
  "serde",
@@ -1023,7 +1029,7 @@ dependencies = [
 
 [[package]]
 name = "game-fgo-cn"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "ephemeris-plugin-sdk",
  "serde",

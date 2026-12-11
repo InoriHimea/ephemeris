@@ -222,6 +222,68 @@ impl AndroidDirectDriver {
         }
     }
 
+    /// Connects to an ADB device (USB, Wi-Fi, or emulator ADB endpoint), auto-resolving the
+    /// bundled/system `adb` binary and calibrating the viewport from a live frame.
+    pub async fn connect_auto(serial: impl Into<String>) -> Result<Self, HalError> {
+        let serial = serial.into();
+        let candidates = resolve_adb_candidates(None);
+        let adb_path = candidates
+            .into_iter()
+            .find(|p| p.is_file() || p.as_os_str() == "adb")
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "adb".to_owned());
+
+        let mut driver = Self::new(serial, adb_path, ViewportTransform::identity_1080p());
+        if let Ok(frame) = driver.capture_rgba_frame_via_adb().await {
+            if let Ok(cal) = ViewportCalibrator::calibrate_frame(&frame) {
+                driver.viewport = cal.transform;
+            }
+        }
+        Ok(driver)
+    }
+
+    async fn capture_rgba_frame_via_adb(&self) -> Result<crate::driver::RgbaFrame, HalError> {
+        let mut last_err = None;
+        for candidate in resolve_adb_candidates(Some(&self.adb_path)) {
+            let mut cmd = tokio::process::Command::new(&candidate);
+            cmd.args(["-s", &self.serial, "exec-out", "screencap", "-p"]);
+            #[cfg(windows)]
+            {
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            match tokio::time::timeout(std::time::Duration::from_secs(12), cmd.output()).await {
+                Ok(Ok(output)) if output.status.success() && !output.stdout.is_empty() => {
+                    let ts_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    return crate::mock_replay::decode_png_bytes_to_rgba(&output.stdout, ts_ms);
+                }
+                Ok(Ok(output)) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                    return Err(HalError::CaptureFailed(format!(
+                        "adb screencap failed on {} ({}): {}",
+                        self.serial, output.status, stderr
+                    )));
+                }
+                Ok(Err(e)) => {
+                    last_err = Some(format!("{}: {e}", candidate.display()));
+                }
+                Err(_) => {
+                    return Err(HalError::CaptureFailed(format!(
+                        "adb screencap timed out on {}",
+                        self.serial
+                    )));
+                }
+            }
+        }
+        Err(HalError::DriverUnavailable(format!(
+            "no working adb binary found for screencap ({})",
+            last_err.unwrap_or_else(|| "none".into())
+        )))
+    }
+
     /// Pushes a bundled `scrcpy-server` jar to `/data/local/tmp` on the Android device.
     pub async fn push_scrcpy_server(
         &self,
@@ -287,9 +349,7 @@ impl AndroidDirectDriver {
 #[async_trait]
 impl crate::driver::DeviceDriver for AndroidDirectDriver {
     async fn capture_rgba_frame(&self) -> Result<crate::driver::RgbaFrame, HalError> {
-        Err(HalError::DriverUnavailable(
-            "scrcpy H.264/RGBA video stream requires an active connected Android device".into(),
-        ))
+        self.capture_rgba_frame_via_adb().await
     }
 
     async fn tap(
@@ -298,11 +358,23 @@ impl crate::driver::DeviceDriver for AndroidDirectDriver {
         hold: std::time::Duration,
     ) -> Result<(), HalError> {
         let phys = self.viewport.logical_to_physical(point);
-        self.send_touch_packet(AMOTION_EVENT_ACTION_DOWN, phys.x, phys.y)
-            .await?;
-        tokio::time::sleep(hold).await;
-        self.send_touch_packet(AMOTION_EVENT_ACTION_UP, phys.x, phys.y)
-            .await
+        if self.control_stream.lock().await.is_some() {
+            self.send_touch_packet(AMOTION_EVENT_ACTION_DOWN, phys.x, phys.y)
+                .await?;
+            tokio::time::sleep(hold).await;
+            return self
+                .send_touch_packet(AMOTION_EVENT_ACTION_UP, phys.x, phys.y)
+                .await;
+        }
+        let x_str = phys.x.to_string();
+        let y_str = phys.y.to_string();
+        run_adb_command(
+            Some(&self.adb_path),
+            &["-s", &self.serial, "shell", "input", "tap", &x_str, &y_str],
+            std::time::Duration::from_secs(5),
+        )
+        .await?;
+        Ok(())
     }
 
     async fn swipe(
@@ -313,6 +385,31 @@ impl crate::driver::DeviceDriver for AndroidDirectDriver {
     ) -> Result<(), HalError> {
         let p0 = self.viewport.logical_to_physical(start);
         let p1 = self.viewport.logical_to_physical(end);
+        if self.control_stream.lock().await.is_none() {
+            let x0 = p0.x.to_string();
+            let y0 = p0.y.to_string();
+            let x1 = p1.x.to_string();
+            let y1 = p1.y.to_string();
+            let dur = options.duration_ms.max(50).to_string();
+            run_adb_command(
+                Some(&self.adb_path),
+                &[
+                    "-s",
+                    &self.serial,
+                    "shell",
+                    "input",
+                    "swipe",
+                    &x0,
+                    &y0,
+                    &x1,
+                    &y1,
+                    &dur,
+                ],
+                std::time::Duration::from_secs(8),
+            )
+            .await?;
+            return Ok(());
+        }
         let steps = options.steps.max(2);
         let dt = std::time::Duration::from_millis((options.duration_ms / steps as u64).max(4));
         self.send_touch_packet(AMOTION_EVENT_ACTION_DOWN, p0.x, p0.y)

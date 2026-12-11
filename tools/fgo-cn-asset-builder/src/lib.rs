@@ -5,8 +5,8 @@ pub mod clairvoyance;
 pub mod pack;
 
 pub use atlas::{
-    normalize_cn_equips, normalize_cn_servants, AtlasEquip, AtlasServant, FGO_CN_GAME_ID,
-    FP_RARE_SERVANT_IDS,
+    normalize_cn_equips, normalize_cn_servants, AtlasEquip, AtlasServant, AtlasServantCoin,
+    FGO_CN_GAME_ID, FP_RARE_SERVANT_IDS,
 };
 pub use clairvoyance::{apply_clairvoyance_ex, AtlasJpEvent, ClairvoyanceEventRef, CN_JP_LAG_SECS};
 pub use pack::{build_ephpack, sha256_hex, unpack_ephpack, PackManifest, UnpackedEphpack};
@@ -28,32 +28,44 @@ mod tests {
                 rarity: 5,
                 entity_type: "normal".into(),
                 flag: "normal".into(),
-                sell_rare_pri: 5,
+                sell_rare_pri: Some(5),
                 sell_mana: 5,
+                coin: Some(AtlasServantCoin {
+                    summon_num: Some(90),
+                }),
+                face: None,
                 extra_assets: serde_json::Value::Null,
             },
             AtlasServant {
-                id: 1100500, // Angra Mainyu (FP rare)
+                id: 1100100, // Angra Mainyu (verified CN FP rare ID)
                 collection_no: 107,
                 name: "安哥拉曼纽".into(),
                 class_name: "avenger".into(),
                 rarity: 0,
                 entity_type: "normal".into(),
                 flag: "normal".into(),
-                sell_rare_pri: 0,
+                sell_rare_pri: Some(0),
                 sell_mana: 0,
+                coin: Some(AtlasServantCoin {
+                    summon_num: Some(50),
+                }),
+                face: None,
                 extra_assets: serde_json::Value::Null,
             },
             AtlasServant {
-                id: 400100, // Welfare 4★ (sell_rare_pri == 0)
-                collection_no: 73,
-                name: "阿尔托莉雅·潘德拉贡〔圣诞Alter〕".into(),
-                class_name: "rider".into(),
+                id: 101000, // Welfare 4★ (detected via coin.summon_num == 0 in nice_servant.json)
+                collection_no: 138,
+                name: "伊丽莎白·巴托里〔勇者〕".into(),
+                class_name: "saber".into(),
                 rarity: 4,
                 entity_type: "normal".into(),
                 flag: "normal".into(),
-                sell_rare_pri: 0,
+                sell_rare_pri: None,
                 sell_mana: 3,
+                coin: Some(AtlasServantCoin {
+                    summon_num: Some(0),
+                }),
+                face: None,
                 extra_assets: serde_json::Value::Null,
             },
         ];
@@ -68,6 +80,7 @@ mod tests {
                 flag: "normal".into(),
                 sell_rare_pri: 0,
                 sell_mana: 3,
+                face: None,
             },
             AtlasEquip {
                 id: 9400999,
@@ -78,6 +91,7 @@ mod tests {
                 flag: "svtEquipFriendShip".into(),
                 sell_rare_pri: 0,
                 sell_mana: 3,
+                face: None,
             },
         ];
 
@@ -85,12 +99,14 @@ mod tests {
         catalog.extend(normalize_cn_equips(&equips, "fgo-cn-test"));
 
         // Verify hard protection flags
+        let gacha5 = catalog.iter().find(|c| c.asset_id == "svt:100100").unwrap();
+        assert!(!gacha5.hard_protected);
         let angra = catalog
             .iter()
-            .find(|c| c.asset_id == "svt:1100500")
+            .find(|c| c.asset_id == "svt:1100100")
             .unwrap();
         assert!(angra.hard_protected);
-        let welfare = catalog.iter().find(|c| c.asset_id == "svt:400100").unwrap();
+        let welfare = catalog.iter().find(|c| c.asset_id == "svt:101000").unwrap();
         assert!(welfare.hard_protected);
         let bond_ce = catalog.iter().find(|c| c.asset_id == "ce:9400999").unwrap();
         assert!(bond_ce.hard_protected);
