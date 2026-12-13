@@ -4,6 +4,27 @@
 
 ---
 
+## [v1.0.0-rc.6] - 2026-12-13（Flutter Desktop GUI 全量接通真实 `ephemerisd`、多页无惯性自动翻页盘点与 CSV/JSON 导出、实机 ROI 精度校准）
+
+### 新增功能
+- **Flutter Desktop Windows 控制台全面接通真实 `ephemerisd`（`apps/windows-client` + `ephemeris-cli stdio-bridge`）**：
+  - 新增 `ephemeris-cli stdio-bridge` 全双工换行 JSON-RPC 2.0 桥接（复用 OS 级 Windows Named Pipe / UDS，**零开放 TCP 端口、零防火墙弹窗、`< 1ms` RPC 延迟**），实时透传请求/响应与 `event.session_state_changed` / `event.panic_stop` 服务端广播；
+  - `ephemeris_windows_client.exe` 启动后自动探测并拉起同目录 `ephemerisd.exe --managed --dev-mode`，支持键盘 `F12` 全局急停与前后台解耦退出（守护进程继续驻留）；
+  - **多开监控页**：接入真实 `device.discover` 设备列表、Wi-Fi ADB 无线调试管理弹窗（mDNS 扫描 / 一键连接 / 配对 / USB 一键转 TCP/IP）、一键实机截屏识别（实时展示抓帧图与动态 ROI 识别框 + 明细表）、单页/全自动翻页只读盘点与会话实时进度控制；
+  - **资产图鉴页**：接入真实 SQLite + `.ephpack` 3,008 项 FGO 国服图鉴与已扫描所持/保管室计数、仅看已扫描筛选、持久化 5★ 礼装白名单开关、一键导出 JSON / Excel 友好 UTF-8 BOM CSV；
+  - **高阶审阅页与审计/定时页**：全面接入真实 SQLite 待审阅队列、滚动审计日志（支持弹窗直接查看保存的调试截图）与持久化 Cron 定时巡检计划。
+- **实机多页无惯性自动翻页盘点与持久化导出（`ephemerisd` / `core-ledger` / `ephemeris-cli`）**：
+  - `ephemerisd` 默认启用持久化 SQLite WAL 数据目录（`--data-dir`，默认 `<exe_dir>/ephemeris_data`）；
+  - 新增 `inventory.scan`、`inventory.export`、`ledger.gallery`、`ledger.update_retention`、`ledger.list_audit_logs`、`cron.list_all` RPC，以及 `ephemeris-cli scan [--scroll] [--out-csv] [--out-json]` 与 `ephemeris-cli export`；
+  - 集成 `SwipeOptions`（`150ms` 末端驻留去惯性）+ `is_frame_settled` 静止帧收敛 + `ScrollDeduplicator` 跨页行对齐去重，每一步均监听 `cancel_rx` 确保 `F12` / `panic-stop` 毫秒级急停。
+
+### 实机视觉精度修复（基于 `v1.0.0-rc.5` 真机 `verify-report.json` 反馈）
+- **修复浅蓝水/天空背景立绘误触发 `is_selected`（`core-vision/src/roi.rs`）**：收紧右上角选中序号徽章 HSV 饱和度与面积门禁（`h ∈ [205..232], s ≥ 0.72, ratio ≥ 0.24`），消除泳装贞德（`svt:203200`）等浅蓝背景立绘的误报。
+- **区分从者与礼装 `is_mlb` 判定并补充卡框坐标/稀有度元数据（`core-ipc` / `ephemerisd`）**：`is_mlb` 仅对概念礼装生效，不再把 5★ 喂杯从者底栏星标误标为礼装满破；同时输出 `asset_category` / `rarity` / `bounds_*` 供 GUI 与报告使用。
+- **补充 Atlas CN 英文名从者本地中文化兜底（`fgo-cn-asset-builder` / `ephemerisd`）**：将 `svt:1000200`（`Meltryllis`）等 ASCII 名称规范显示为中文（`梅尔特莉莉丝`）。
+
+---
+
 ## [v1.0.0-rc.5] - 2026-12-13（Windows CI `wasmtime 51` 兼容性修复、Flutter Desktop GUI + 特征包全自动打包发布）
 
 ### 修复与工程优化

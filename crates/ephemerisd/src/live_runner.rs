@@ -1,26 +1,35 @@
 //! Live hardware capture, `.ephpack` feature-pack loader, vision grid inspection with
-//! debug overlay rendering, and background Dry-Run / inventory-scan session runner.
+//! debug overlay rendering, multi-page inertia-free inventory scanner, ledger gallery builder,
+//! and JSON/CSV exporters.
 
 use anyhow::{Context, Result};
 use core_hal::{
-    decode_png_to_rgba, encode_rgba_to_png, open_live_driver, RgbaFrame, ViewportCalibrator,
-    ViewportLayout,
+    decode_png_to_rgba, encode_rgba_to_png, open_live_driver, DeviceDriver, RgbaFrame,
+    SwipeOptions, ViewportCalibrator, ViewportLayout,
 };
 use core_ipc::{
-    DeviceCaptureParams, DeviceCaptureResult, InspectedCellSummary, VisionInspectParams,
+    DeviceCaptureParams, DeviceCaptureResult, InspectedCellSummary, InventoryExportParams,
+    InventoryExportResult, InventoryScanParams, InventoryScanResult, InventoryScannedItem,
+    LedgerGalleryItem, LedgerGalleryParams, LedgerGalleryResult, VisionInspectParams,
     VisionInspectResult,
 };
+use core_ledger::{now_epoch_ms, AccountProfile, ActionPolicy, LedgerStore, PolicyScope};
 use core_vision::{
     compute_center_dhash64, decode_features_bin, extract_center_embedding_128, inspect_card_rois,
-    FeatureIndex, GridSegmenter, CARD_NORM_HEIGHT, CARD_NORM_WIDTH, FGO_GRID_VIEWPORT,
+    is_frame_settled, CellRowSignature, FeatureIndex, GridSegmenter, ScrollDeduplicator,
+    CARD_NORM_HEIGHT, CARD_NORM_WIDTH, FGO_GRID_VIEWPORT, SCROLL_END_HOLD_MS,
 };
-use ephemeris_plugin_sdk::{CatalogEntry, LogicalRect, UNKNOWN_ASSET_ID};
+use ephemeris_plugin_sdk::{
+    AssetRecord, CatalogEntry, LogicalPoint, LogicalRect, UNKNOWN_ASSET_ID,
+};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 /// Verified in-memory `.ephpack` loaded by `ephemerisd` for live visual matching.
 #[derive(Debug, Clone)]
@@ -28,6 +37,7 @@ pub struct LoadedFeaturePack {
     pub pack_version: String,
     pub path: PathBuf,
     pub catalog: HashMap<String, CatalogEntry>,
+    pub catalog_order: Vec<CatalogEntry>,
     pub feature_index: FeatureIndex,
 }
 
@@ -71,11 +81,15 @@ impl LoadedFeaturePack {
             }
         }
 
-        let catalog_vec: Vec<CatalogEntry> = serde_json::from_slice(
+        let mut catalog_vec: Vec<CatalogEntry> = serde_json::from_slice(
             raw_files
                 .get("catalog.json")
                 .context("missing catalog.json")?,
         )?;
+        for entry in &mut catalog_vec {
+            entry.display_name = localize_cn_display_name(&entry.asset_id, &entry.display_name);
+        }
+
         let records = decode_features_bin(
             raw_files
                 .get("features.bin")
@@ -84,7 +98,8 @@ impl LoadedFeaturePack {
         let asset_ids: Vec<String> = catalog_vec.iter().map(|c| c.asset_id.clone()).collect();
         let feature_index = FeatureIndex::new(asset_ids, records);
         let catalog = catalog_vec
-            .into_iter()
+            .iter()
+            .cloned()
             .map(|c| (c.asset_id.clone(), c))
             .collect();
 
@@ -92,9 +107,24 @@ impl LoadedFeaturePack {
             pack_version,
             path: path.to_path_buf(),
             catalog,
+            catalog_order: catalog_vec,
             feature_index,
         })
     }
+}
+
+/// Applies CN display-name localization fallbacks for known Atlas Academy CN ASCII-only entries.
+pub fn localize_cn_display_name(asset_id: &str, raw_name: &str) -> String {
+    let trimmed = raw_name.trim();
+    if trimmed.is_ascii() {
+        match asset_id {
+            "svt:1000200" => return "梅尔特莉莉丝".to_owned(),
+            "svt:1000300" => return "帕森莉普".to_owned(),
+            "svt:1000900" => return "帝王花".to_owned(),
+            _ => {}
+        }
+    }
+    trimmed.to_owned()
 }
 
 /// Searches standard local locations for a prebuilt `fgo-cn-latest.ephpack`.
@@ -169,6 +199,173 @@ pub async fn capture_device_to_png(params: &DeviceCaptureParams) -> Result<Devic
     })
 }
 
+/// Internal per-frame vision analysis output shared by `vision.inspect` and `inventory.scan`.
+struct AnalyzedPage {
+    width: u32,
+    height: u32,
+    layout: &'static str,
+    cols: usize,
+    rows: usize,
+    dropped_partial_rows: usize,
+    norm_frame: RgbaFrame,
+    overlay_frame: Option<RgbaFrame>,
+    cells: Vec<InspectedCellSummary>,
+    matched_count: usize,
+    unknown_count: usize,
+    locked_count: usize,
+    vision_ms: u64,
+}
+
+fn analyze_rgba_frame(
+    frame: &RgbaFrame,
+    loaded_pack: Option<&LoadedFeaturePack>,
+    render_overlay: bool,
+) -> Result<AnalyzedPage> {
+    let t_vis = Instant::now();
+    let cal = ViewportCalibrator::calibrate_frame(frame)?;
+    let norm = ViewportCalibrator::normalize_frame_to_1080p(frame, &cal.transform)?;
+    let segmented =
+        GridSegmenter::segment_frame(&norm.data, norm.width, norm.height, FGO_GRID_VIEWPORT)?;
+
+    let mut cells = Vec::with_capacity(segmented.cells.len());
+    let mut matched_count = 0usize;
+    let mut unknown_count = 0usize;
+    let mut locked_count = 0usize;
+
+    let mut overlay = if render_overlay {
+        let mut ov = norm.clone();
+        draw_rect(&mut ov, FGO_GRID_VIEWPORT, [0, 220, 255, 255], 3);
+        Some(ov)
+    } else {
+        None
+    };
+
+    for cell in &segmented.cells {
+        let roi = inspect_card_rois(&cell.normalized_128x140)?;
+        let edge_lock_detected = detect_left_edge_padlock(&norm, cell.bounds);
+        let (
+            asset_id,
+            display_name,
+            asset_category,
+            rarity,
+            hard_protected,
+            confidence,
+            margin,
+            is_unknown,
+            force_locked,
+        ) = if let Some(pack) = loaded_pack {
+            let phash = compute_center_dhash64(
+                &cell.normalized_128x140,
+                CARD_NORM_WIDTH,
+                CARD_NORM_HEIGHT,
+            )?;
+            let emb = extract_center_embedding_128(
+                &cell.normalized_128x140,
+                CARD_NORM_WIDTH,
+                CARD_NORM_HEIGHT,
+            )?;
+            let decision = pack.feature_index.search(phash, &emb);
+            let cat_entry = if decision.is_unknown {
+                None
+            } else {
+                pack.catalog.get(&decision.asset_id)
+            };
+            (
+                decision.asset_id,
+                cat_entry.map(|c| c.display_name.clone()),
+                cat_entry.map(|c| c.asset_category.clone()),
+                cat_entry.map(|c| c.rarity).unwrap_or(0),
+                cat_entry.map(|c| c.hard_protected).unwrap_or(false),
+                decision.top1_similarity,
+                decision.margin,
+                decision.is_unknown,
+                decision.force_locked,
+            )
+        } else {
+            (
+                UNKNOWN_ASSET_ID.to_owned(),
+                None,
+                None,
+                0,
+                false,
+                0.0,
+                0.0,
+                true,
+                true,
+            )
+        };
+
+        let is_locked = roi.is_locked || edge_lock_detected || force_locked;
+        // MLB star indicator only applies to Craft Essences (not Servants' grail/star strip).
+        let is_mlb = roi.is_mlb
+            && matches!(
+                asset_category.as_deref(),
+                Some("craft_essence") | Some("ce_exp") | None
+            );
+
+        if is_unknown {
+            unknown_count += 1;
+        } else {
+            matched_count += 1;
+        }
+        if is_locked {
+            locked_count += 1;
+        }
+
+        if let Some(ref mut ov) = overlay {
+            let color = if is_unknown {
+                [240, 60, 60, 255] // red: fail-closed __unknown__
+            } else if is_locked {
+                [245, 200, 40, 255] // yellow: locked/protected
+            } else {
+                [0, 220, 90, 255] // green: recognized & unlocked
+            };
+            draw_rect(ov, cell.bounds, color, 3);
+        }
+
+        cells.push(InspectedCellSummary {
+            cell_index: cell.cell_index,
+            row: cell.row,
+            col: cell.col,
+            asset_id,
+            display_name,
+            asset_category,
+            rarity,
+            hard_protected,
+            bounds_x: cell.bounds.x,
+            bounds_y: cell.bounds.y,
+            bounds_width: cell.bounds.width,
+            bounds_height: cell.bounds.height,
+            confidence,
+            margin,
+            is_unknown,
+            is_locked,
+            is_mlb,
+            is_selected: roi.is_selected,
+            is_dimmed: roi.is_dimmed,
+            gold_star_detected: roi.is_mlb,
+        });
+    }
+
+    let vision_ms = t_vis.elapsed().as_millis() as u64;
+
+    Ok(AnalyzedPage {
+        width: frame.width,
+        height: frame.height,
+        layout: layout_label(cal.layout),
+        cols: segmented.layout.cols,
+        rows: segmented.layout.rows,
+        dropped_partial_rows: segmented.layout.dropped_partial_rows,
+        norm_frame: norm,
+        overlay_frame: overlay,
+        cells,
+        matched_count,
+        unknown_count,
+        locked_count,
+        vision_ms,
+    })
+}
+
 /// Runs `core-vision` grid segmentation, corner ROI checks, optional `.ephpack` two-stage
 /// Fail-Closed retrieval, and optional debug overlay PNG export against either a live device
 /// frame or an existing screenshot PNG file.
@@ -203,128 +400,705 @@ pub async fn inspect_frame_or_device(params: &VisionInspectParams) -> Result<Vis
             .and_then(|p| LoadedFeaturePack::load(p).ok()),
     };
 
-    let t_vis = Instant::now();
-    let cal = ViewportCalibrator::calibrate_frame(&frame)?;
-    let norm = ViewportCalibrator::normalize_frame_to_1080p(&frame, &cal.transform)?;
-    let segmented =
-        GridSegmenter::segment_frame(&norm.data, norm.width, norm.height, FGO_GRID_VIEWPORT)?;
+    let analyzed = analyze_rgba_frame(
+        &frame,
+        loaded_pack.as_ref(),
+        params.overlay_output_path.is_some(),
+    )?;
 
-    let mut cells = Vec::with_capacity(segmented.cells.len());
+    let overlay_saved =
+        if let (Some(out_str), Some(ov)) = (&params.overlay_output_path, analyzed.overlay_frame) {
+            let p = PathBuf::from(out_str);
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            encode_rgba_to_png(&ov, &p)?;
+            Some(p.to_string_lossy().into_owned())
+        } else {
+            None
+        };
+
+    Ok(VisionInspectResult {
+        source,
+        transport,
+        width: analyzed.width,
+        height: analyzed.height,
+        layout: analyzed.layout.to_owned(),
+        capture_ms,
+        vision_ms: analyzed.vision_ms,
+        cols: analyzed.cols,
+        rows: analyzed.rows,
+        dropped_partial_rows: analyzed.dropped_partial_rows,
+        pack_loaded: loaded_pack.map(|p| format!("{} ({})", p.pack_version, p.path.display())),
+        matched_count: analyzed.matched_count,
+        unknown_count: analyzed.unknown_count,
+        locked_count: analyzed.locked_count,
+        overlay_output_path: overlay_saved,
+        cells: analyzed.cells,
+    })
+}
+
+/// Runs a read-only single-page or multi-page auto-scrolling FGO Box inventory scan against a live
+/// device, deduplicates overlapping rows via `ScrollDeduplicator`, commits the snapshot to
+/// `core-ledger` SQLite, and optionally writes JSON + UTF-8 BOM CSV exports.
+pub async fn scan_live_inventory<F>(
+    params: &InventoryScanParams,
+    ledger: &LedgerStore,
+    cancel_rx: Option<watch::Receiver<bool>>,
+    on_progress: F,
+) -> Result<InventoryScanResult>
+where
+    F: FnMut(String, u8),
+{
+    let opened = open_live_driver(&params.device_uri).await?;
+    let loaded_pack = match &params.pack_path {
+        Some(p) => Some(LoadedFeaturePack::load(Path::new(p))?),
+        None => auto_discover_default_ephpack()
+            .as_deref()
+            .and_then(|p| LoadedFeaturePack::load(p).ok()),
+    };
+
+    scan_inventory_with_driver(
+        opened.driver.as_ref(),
+        opened.transport,
+        loaded_pack.as_ref(),
+        params,
+        ledger,
+        cancel_rx,
+        true,
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn scan_inventory_with_driver<F>(
+    driver: &dyn DeviceDriver,
+    transport: String,
+    loaded_pack: Option<&LoadedFeaturePack>,
+    params: &InventoryScanParams,
+    ledger: &LedgerStore,
+    cancel_rx: Option<watch::Receiver<bool>>,
+    wait_for_settle: bool,
+    mut on_progress: F,
+) -> Result<InventoryScanResult>
+where
+    F: FnMut(String, u8),
+{
+    let started = Instant::now();
+    let max_pages = if params.single_page {
+        1
+    } else {
+        params.max_pages.clamp(1, 200)
+    };
+
+    let is_cancelled = || cancel_rx.as_ref().is_some_and(|rx| *rx.borrow());
+
+    let mut dedup: ScrollDeduplicator<InspectedCellSummary> = ScrollDeduplicator::new();
+    let mut pages_scanned = 0u32;
+    let mut first_overlay: Option<RgbaFrame> = None;
+
+    for page_idx in 0..max_pages {
+        if is_cancelled() {
+            anyhow::bail!("inventory scan cancelled by stop/panic-stop");
+        }
+
+        let pct = if max_pages == 1 {
+            50
+        } else {
+            (((page_idx + 1) * 85) / max_pages).min(85) as u8
+        };
+        on_progress(
+            format!(
+                "scanning:{}:{} page {}/{}",
+                params.container_id,
+                params.asset_category,
+                page_idx + 1,
+                max_pages
+            ),
+            pct,
+        );
+
+        let frame = driver.capture_rgba_frame().await?;
+        let render_ov = page_idx == 0 && params.overlay_output_path.is_some();
+        let analyzed = analyze_rgba_frame(&frame, loaded_pack, render_ov)?;
+        if page_idx == 0 {
+            first_overlay = analyzed.overlay_frame;
+        }
+        pages_scanned += 1;
+
+        let screen_rows = group_cells_by_row(analyzed.cells);
+        dedup.merge_screen(screen_rows);
+
+        if params.single_page || dedup.is_at_end() || page_idx + 1 >= max_pages {
+            break;
+        }
+
+        if is_cancelled() {
+            anyhow::bail!("inventory scan cancelled before scroll");
+        }
+
+        // Inertia-free vertical drag (~1.45 card rows) centered in FGO_GRID_VIEWPORT
+        let swipe_start = LogicalPoint::new(960.0, 820.0);
+        let swipe_end = LogicalPoint::new(960.0, 390.0);
+        let swipe_opts = SwipeOptions {
+            duration_ms: 520,
+            end_hold_ms: SCROLL_END_HOLD_MS,
+            steps: 24,
+        };
+        driver.swipe(swipe_start, swipe_end, swipe_opts).await?;
+
+        if wait_for_settle {
+            let mut prev = analyzed.norm_frame;
+            for _ in 0..6 {
+                if is_cancelled() {
+                    anyhow::bail!("inventory scan cancelled during settle wait");
+                }
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let probe = driver.capture_rgba_frame().await?;
+                let probe_cal = ViewportCalibrator::calibrate_frame(&probe)?;
+                let probe_norm =
+                    ViewportCalibrator::normalize_frame_to_1080p(&probe, &probe_cal.transform)?;
+                let settled = is_frame_settled(&prev.data, &probe_norm.data);
+                prev = probe_norm;
+                if settled {
+                    break;
+                }
+            }
+        }
+    }
+
+    let reached_end = dedup.is_at_end();
+    let flat_cells = dedup.into_items();
+    let now_ms = now_epoch_ms();
+
+    // Ensure account profile exists before committing snapshot (foreign key integrity)
+    ensure_account_profile(
+        ledger,
+        &params.account_profile_id,
+        &params.game_id,
+        &params.device_uri,
+    )?;
+
+    let mut items = Vec::with_capacity(flat_cells.len());
+    let mut asset_records = Vec::with_capacity(flat_cells.len());
     let mut matched_count = 0usize;
     let mut unknown_count = 0usize;
     let mut locked_count = 0usize;
 
-    let mut overlay = params.overlay_output_path.as_ref().map(|_| norm.clone());
-    if let Some(ref mut ov) = overlay {
-        draw_rect(ov, FGO_GRID_VIEWPORT, [0, 220, 255, 255], 3);
-    }
-
-    for cell in &segmented.cells {
-        let roi = inspect_card_rois(&cell.normalized_128x140)?;
-        let edge_lock_detected = detect_left_edge_padlock(&norm, cell.bounds);
-        let (asset_id, display_name, confidence, margin, is_unknown, force_locked) =
-            if let Some(ref pack) = loaded_pack {
-                let phash = compute_center_dhash64(
-                    &cell.normalized_128x140,
-                    CARD_NORM_WIDTH,
-                    CARD_NORM_HEIGHT,
-                )?;
-                let emb = extract_center_embedding_128(
-                    &cell.normalized_128x140,
-                    CARD_NORM_WIDTH,
-                    CARD_NORM_HEIGHT,
-                )?;
-                let decision = pack.feature_index.search(phash, &emb);
-                let name = if decision.is_unknown {
-                    None
-                } else {
-                    pack.catalog
-                        .get(&decision.asset_id)
-                        .map(|c| c.display_name.clone())
-                };
-                (
-                    decision.asset_id,
-                    name,
-                    decision.top1_similarity,
-                    decision.margin,
-                    decision.is_unknown,
-                    decision.force_locked,
-                )
-            } else {
-                (UNKNOWN_ASSET_ID.to_owned(), None, 0.0, 0.0, true, true)
-            };
-
-        let is_locked = roi.is_locked || edge_lock_detected || force_locked;
-        if is_unknown {
+    for (idx, cell) in flat_cells.into_iter().enumerate() {
+        if cell.is_unknown {
             unknown_count += 1;
         } else {
             matched_count += 1;
         }
-        if is_locked {
+        if cell.is_locked {
             locked_count += 1;
         }
 
-        if let Some(ref mut ov) = overlay {
-            let color = if is_unknown {
-                [240, 60, 60, 255] // red: fail-closed __unknown__
-            } else if is_locked {
-                [245, 200, 40, 255] // yellow: locked/protected
-            } else {
-                [0, 220, 90, 255] // green: recognized & unlocked
-            };
-            draw_rect(ov, cell.bounds, color, 3);
-        }
+        let effective_cat = cell
+            .asset_category
+            .clone()
+            .unwrap_or_else(|| params.asset_category.clone());
+        let display_name = cell
+            .display_name
+            .clone()
+            .unwrap_or_else(|| cell.asset_id.clone());
 
-        cells.push(InspectedCellSummary {
-            cell_index: cell.cell_index,
-            row: cell.row,
-            col: cell.col,
-            asset_id,
+        asset_records.push(AssetRecord {
+            instance_uid: String::new(),
+            snapshot_id: String::new(),
+            account_profile_id: params.account_profile_id.clone(),
+            game_id: params.game_id.clone(),
+            container_id: params.container_id.clone(),
+            asset_id: cell.asset_id.clone(),
+            asset_category: effective_cat.clone(),
+            rarity: cell.rarity,
+            is_locked: cell.is_locked,
+            confidence: cell.confidence,
+            grid_order_index: idx as u32,
+            attrs_json: json!({
+                "display_name": display_name,
+                "is_mlb": cell.is_mlb,
+                "hard_protected": cell.hard_protected,
+                "margin": cell.margin,
+            }),
+            captured_at: now_ms,
+        });
+
+        items.push(InventoryScannedItem {
+            grid_order_index: idx as u32,
+            asset_id: cell.asset_id,
             display_name,
-            confidence,
-            margin,
-            is_unknown,
-            is_locked,
-            is_mlb: roi.is_mlb,
-            is_selected: roi.is_selected,
-            is_dimmed: roi.is_dimmed,
-            gold_star_detected: roi.is_mlb,
+            asset_category: effective_cat,
+            rarity: cell.rarity,
+            is_locked: cell.is_locked,
+            is_mlb: cell.is_mlb,
+            hard_protected: cell.hard_protected,
+            confidence: cell.confidence,
+            margin: cell.margin,
+            is_unknown: cell.is_unknown,
         });
     }
 
-    let vision_ms = t_vis.elapsed().as_millis() as u64;
+    let snapshot = ledger.record_completed_snapshot(
+        &params.account_profile_id,
+        &params.game_id,
+        &params.container_id,
+        &params.asset_category,
+        &asset_records,
+        now_ms,
+    )?;
 
-    let overlay_saved = if let (Some(out_str), Some(ov)) = (&params.overlay_output_path, overlay) {
-        let p = PathBuf::from(out_str);
-        if let Some(parent) = p.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
+    let overlay_saved =
+        if let (Some(out_str), Some(ov)) = (&params.overlay_output_path, first_overlay) {
+            let p = PathBuf::from(out_str);
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
             }
-        }
-        encode_rgba_to_png(&ov, &p)?;
+            encode_rgba_to_png(&ov, &p)?;
+            Some(p.to_string_lossy().into_owned())
+        } else {
+            None
+        };
+
+    let out_json_saved = if let Some(ref json_path) = params.output_json_path {
+        let p = PathBuf::from(json_path);
+        write_parent_dir(&p)?;
+        std::fs::write(&p, serde_json::to_string_pretty(&items)?)?;
         Some(p.to_string_lossy().into_owned())
     } else {
         None
     };
 
-    Ok(VisionInspectResult {
-        source,
+    let out_csv_saved = if let Some(ref csv_path) = params.output_csv_path {
+        let p = PathBuf::from(csv_path);
+        write_parent_dir(&p)?;
+        write_scanned_items_csv(&p, &params.container_id, &items)?;
+        Some(p.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+
+    on_progress(
+        format!(
+            "completed:{}:{} pages={} items={} matched={} locked={}",
+            params.container_id,
+            params.asset_category,
+            pages_scanned,
+            items.len(),
+            matched_count,
+            locked_count
+        ),
+        100,
+    );
+
+    Ok(InventoryScanResult {
+        snapshot_id: snapshot.snapshot_id,
+        account_profile_id: params.account_profile_id.clone(),
+        game_id: params.game_id.clone(),
+        device_uri: params.device_uri.clone(),
         transport,
-        width: frame.width,
-        height: frame.height,
-        layout: layout_label(cal.layout).to_owned(),
-        capture_ms,
-        vision_ms,
-        cols: segmented.layout.cols,
-        rows: segmented.layout.rows,
-        dropped_partial_rows: segmented.layout.dropped_partial_rows,
-        pack_loaded: loaded_pack.map(|p| format!("{} ({})", p.pack_version, p.path.display())),
+        container_id: params.container_id.clone(),
+        asset_category: params.asset_category.clone(),
+        pages_scanned,
+        reached_end,
+        total_items: items.len(),
         matched_count,
         unknown_count,
         locked_count,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        pack_loaded: loaded_pack.map(|p| format!("{} ({})", p.pack_version, p.path.display())),
+        output_json_path: out_json_saved,
+        output_csv_path: out_csv_saved,
         overlay_output_path: overlay_saved,
-        cells,
+        items,
     })
+}
+
+fn group_cells_by_row(
+    cells: Vec<InspectedCellSummary>,
+) -> Vec<(Vec<CellRowSignature>, Vec<InspectedCellSummary>)> {
+    let mut by_row: BTreeMap<usize, Vec<InspectedCellSummary>> = BTreeMap::new();
+    for cell in cells {
+        by_row.entry(cell.row).or_default().push(cell);
+    }
+    by_row
+        .into_values()
+        .map(|mut row_cells| {
+            row_cells.sort_by_key(|c| c.col);
+            let sigs = row_cells
+                .iter()
+                .map(|c| CellRowSignature {
+                    asset_id: c.asset_id.clone(),
+                    level: None,
+                    is_locked: c.is_locked,
+                })
+                .collect();
+            (sigs, row_cells)
+        })
+        .collect()
+}
+
+/// Exports the latest persisted `inventory` and `second_archive` snapshots for an account
+/// to JSON and/or UTF-8 BOM CSV.
+pub fn export_inventory_from_ledger(
+    params: &InventoryExportParams,
+    ledger: &LedgerStore,
+) -> Result<InventoryExportResult> {
+    let mut rows: Vec<(String, AssetRecord)> = Vec::new();
+    for container in ["inventory", "second_archive"] {
+        for rec in ledger.query_latest_assets(&params.account_profile_id, container, None)? {
+            rows.push((container.to_owned(), rec));
+        }
+    }
+
+    let catalog_map: HashMap<String, CatalogEntry> = ledger
+        .list_catalog_entries(&params.game_id)?
+        .into_iter()
+        .map(|c| (c.asset_id.clone(), c))
+        .collect();
+
+    let export_json_rows: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|(container, r)| {
+            let name = r
+                .attrs_json
+                .get("display_name")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+                .or_else(|| catalog_map.get(&r.asset_id).map(|c| c.display_name.clone()))
+                .unwrap_or_else(|| r.asset_id.clone());
+            json!({
+                "container_id": container,
+                "grid_order_index": r.grid_order_index,
+                "asset_id": r.asset_id,
+                "display_name": name,
+                "asset_category": r.asset_category,
+                "rarity": r.rarity,
+                "is_locked": r.is_locked,
+                "is_mlb": r.attrs_json.get("is_mlb").and_then(|v| v.as_bool()).unwrap_or(false),
+                "confidence": r.confidence,
+                "captured_at": r.captured_at,
+            })
+        })
+        .collect();
+
+    let out_json_saved = if let Some(ref json_path) = params.output_json_path {
+        let p = PathBuf::from(json_path);
+        write_parent_dir(&p)?;
+        std::fs::write(&p, serde_json::to_string_pretty(&export_json_rows)?)?;
+        Some(p.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+
+    let out_csv_saved = if let Some(ref csv_path) = params.output_csv_path {
+        let p = PathBuf::from(csv_path);
+        write_parent_dir(&p)?;
+        let mut csv = String::from("\u{FEFF}container_id,grid_order_index,asset_id,display_name,asset_category,rarity,is_locked,is_mlb,confidence\r\n");
+        for item in &export_json_rows {
+            let container = item["container_id"].as_str().unwrap_or("");
+            let idx = item["grid_order_index"].as_u64().unwrap_or(0);
+            let aid = item["asset_id"].as_str().unwrap_or("");
+            let name = escape_csv(item["display_name"].as_str().unwrap_or(""));
+            let cat = item["asset_category"].as_str().unwrap_or("");
+            let rarity = item["rarity"].as_u64().unwrap_or(0);
+            let locked = item["is_locked"].as_bool().unwrap_or(false);
+            let mlb = item["is_mlb"].as_bool().unwrap_or(false);
+            let conf = item["confidence"].as_f64().unwrap_or(0.0);
+            csv.push_str(&format!(
+                "{container},{idx},{aid},{name},{cat},{rarity},{locked},{mlb},{conf:.4}\r\n"
+            ));
+        }
+        std::fs::write(&p, csv)?;
+        Some(p.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+
+    Ok(InventoryExportResult {
+        account_profile_id: params.account_profile_id.clone(),
+        total_records: rows.len(),
+        output_json_path: out_json_saved,
+        output_csv_path: out_csv_saved,
+    })
+}
+
+/// Builds the real Asset Gallery view combining `.ephpack` / SQLite catalog entries,
+/// latest scanned `inventory` + `second_archive` snapshots, and saved retention policies.
+pub fn build_ledger_gallery(
+    params: &LedgerGalleryParams,
+    ledger: &LedgerStore,
+    fallback_pack: Option<&LoadedFeaturePack>,
+) -> Result<LedgerGalleryResult> {
+    let mut catalog = ledger.list_catalog_entries(&params.game_id)?;
+    let pack_version = if catalog.is_empty() {
+        if let Some(pack) = fallback_pack {
+            let _ = ledger.import_catalog_entries(&pack.catalog_order);
+            catalog = pack.catalog_order.clone();
+            Some(pack.pack_version.clone())
+        } else {
+            None
+        }
+    } else {
+        catalog.first().map(|c| c.pack_version.clone())
+    };
+
+    let inv_assets = ledger.query_latest_assets(&params.account_profile_id, "inventory", None)?;
+    let sa_assets =
+        ledger.query_latest_assets(&params.account_profile_id, "second_archive", None)?;
+
+    #[derive(Default)]
+    struct Counts {
+        inv: u32,
+        sa: u32,
+        locked: u32,
+        locked_mlb: u32,
+        fallback_name: Option<String>,
+        fallback_cat: Option<String>,
+        fallback_rarity: u8,
+    }
+
+    let mut counts: HashMap<String, Counts> = HashMap::new();
+    for rec in &inv_assets {
+        let entry = counts.entry(rec.asset_id.clone()).or_default();
+        entry.inv += 1;
+        if rec.is_locked {
+            entry.locked += 1;
+            if rec
+                .attrs_json
+                .get("is_mlb")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                entry.locked_mlb += 1;
+            }
+        }
+        if entry.fallback_name.is_none() {
+            entry.fallback_name = rec
+                .attrs_json
+                .get("display_name")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+        }
+        entry.fallback_cat = Some(rec.asset_category.clone());
+        entry.fallback_rarity = entry.fallback_rarity.max(rec.rarity);
+    }
+    for rec in &sa_assets {
+        let entry = counts.entry(rec.asset_id.clone()).or_default();
+        entry.sa += 1;
+        if rec.is_locked {
+            entry.locked += 1;
+            if rec
+                .attrs_json
+                .get("is_mlb")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                entry.locked_mlb += 1;
+            }
+        }
+    }
+
+    let policies = ledger.list_retention_policies(&params.account_profile_id)?;
+    let mut policy_by_asset: HashMap<String, (bool, u32, u32)> = HashMap::new();
+    for p in policies {
+        if p.scope == PolicyScope::AssetOverride {
+            let whitelisted = p.action_policy == ActionPolicy::AllowBurnOverflow;
+            policy_by_asset.insert(
+                p.target_key,
+                (whitelisted, p.keep_maxed_copies, p.keep_extra_copies),
+            );
+        }
+    }
+
+    let mut items = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut owned_unique = 0usize;
+
+    for cat in &catalog {
+        seen_ids.insert(cat.asset_id.clone());
+        let c = counts.get(&cat.asset_id);
+        let inv_count = c.map(|x| x.inv).unwrap_or(0);
+        let sa_count = c.map(|x| x.sa).unwrap_or(0);
+        let total_owned = inv_count + sa_count;
+        if total_owned > 0 {
+            owned_unique += 1;
+        }
+        if params.owned_only && total_owned == 0 {
+            continue;
+        }
+
+        let clairvoyance_events: Vec<String> = cat
+            .meta_json
+            .get("clairvoyance_events")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|e| {
+                        e.as_str()
+                            .map(str::to_owned)
+                            .or_else(|| e.get("name").and_then(|n| n.as_str()).map(str::to_owned))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let (whitelisted, keep_n, keep_m) = policy_by_asset
+            .get(&cat.asset_id)
+            .copied()
+            .unwrap_or((false, 2, 0));
+
+        items.push(LedgerGalleryItem {
+            asset_id: cat.asset_id.clone(),
+            display_name: localize_cn_display_name(&cat.asset_id, &cat.display_name),
+            category: cat.asset_category.clone(),
+            rarity: cat.rarity,
+            inventory_count: inv_count,
+            second_archive_count: sa_count,
+            has_locked_anchor: c.map(|x| x.locked > 0).unwrap_or(false),
+            locked_count: c.map(|x| x.locked).unwrap_or(0),
+            locked_mlb_count: c.map(|x| x.locked_mlb).unwrap_or(0),
+            hard_protected: cat.hard_protected,
+            clairvoyance_events,
+            whitelisted_for_high_star_burn: whitelisted,
+            keep_maxed_n: keep_n,
+            keep_extra_m: keep_m,
+        });
+    }
+
+    // Include scanned items even if catalog hasn't been imported yet
+    for (aid, c) in &counts {
+        if seen_ids.contains(aid) {
+            continue;
+        }
+        owned_unique += 1;
+        items.push(LedgerGalleryItem {
+            asset_id: aid.clone(),
+            display_name: c.fallback_name.clone().unwrap_or_else(|| aid.clone()),
+            category: c
+                .fallback_cat
+                .clone()
+                .unwrap_or_else(|| "servant".to_owned()),
+            rarity: c.fallback_rarity,
+            inventory_count: c.inv,
+            second_archive_count: c.sa,
+            has_locked_anchor: c.locked > 0,
+            locked_count: c.locked,
+            locked_mlb_count: c.locked_mlb,
+            hard_protected: aid == UNKNOWN_ASSET_ID,
+            clairvoyance_events: vec![],
+            whitelisted_for_high_star_burn: false,
+            keep_maxed_n: 2,
+            keep_extra_m: 0,
+        });
+    }
+
+    // Put owned items first, then higher rarity
+    items.sort_by(|a, b| {
+        let a_owned = (a.inventory_count + a.second_archive_count) > 0;
+        let b_owned = (b.inventory_count + b.second_archive_count) > 0;
+        b_owned
+            .cmp(&a_owned)
+            .then_with(|| {
+                (b.inventory_count + b.second_archive_count)
+                    .cmp(&(a.inventory_count + a.second_archive_count))
+            })
+            .then_with(|| b.rarity.cmp(&a.rarity))
+            .then_with(|| a.asset_id.cmp(&b.asset_id))
+    });
+
+    Ok(LedgerGalleryResult {
+        account_profile_id: params.account_profile_id.clone(),
+        game_id: params.game_id.clone(),
+        pack_version,
+        total_catalog: catalog.len(),
+        owned_unique,
+        total_inventory_scanned: inv_assets.len(),
+        total_second_archive_scanned: sa_assets.len(),
+        items,
+    })
+}
+
+/// Ensures an `account_profiles` row exists with a schema-valid `device_driver` before writing
+/// foreign-keyed rows (`warehouse_snapshots`, `retention_policies`, `cron_schedules`, `audit_logs`).
+pub fn ensure_account_profile(
+    ledger: &LedgerStore,
+    account_profile_id: &ephemeris_plugin_sdk::AccountProfileId,
+    game_id: &str,
+    device_uri: &str,
+) -> Result<()> {
+    if ledger.get_account_profile(account_profile_id)?.is_some() {
+        return Ok(());
+    }
+    let driver_kind = match device_uri.split("://").next().unwrap_or("") {
+        "mumu12" => "mumu12",
+        "ldplayer9" => "ldplayer9",
+        "adb" => "android_direct",
+        _ => "mock_replay",
+    };
+    let now_ms = now_epoch_ms();
+    ledger.upsert_account_profile(&AccountProfile {
+        account_profile_id: account_profile_id.clone(),
+        display_name: account_profile_id.as_str().to_owned(),
+        game_id: game_id.to_owned(),
+        device_driver: driver_kind.to_owned(),
+        device_uri: device_uri.to_owned(),
+        plugin_configs_json: json!({}),
+        created_at: now_ms,
+        updated_at: now_ms,
+    })?;
+    Ok(())
+}
+
+fn write_parent_dir(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_scanned_items_csv(
+    path: &Path,
+    container_id: &str,
+    items: &[InventoryScannedItem],
+) -> Result<()> {
+    let mut csv = String::from(
+        "\u{FEFF}container_id,grid_order_index,asset_id,display_name,asset_category,rarity,is_locked,is_mlb,hard_protected,confidence,margin\r\n",
+    );
+    for it in items {
+        csv.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{},{:.4},{:.4}\r\n",
+            container_id,
+            it.grid_order_index,
+            it.asset_id,
+            escape_csv(&it.display_name),
+            it.asset_category,
+            it.rarity,
+            it.is_locked,
+            it.is_mlb,
+            it.hard_protected,
+            it.confidence,
+            it.margin
+        ));
+    }
+    std::fs::write(path, csv)?;
+    Ok(())
+}
+
+fn escape_csv(raw: &str) -> String {
+    if raw.contains(',') || raw.contains('"') || raw.contains('\n') || raw.contains('\r') {
+        format!("\"{}\"", raw.replace('"', "\"\""))
+    } else {
+        raw.to_owned()
+    }
 }
 
 /// Detects the crisp white padlock (`🔒`) sitting along the mid-left edge of a real FGO CN card
@@ -400,6 +1174,27 @@ fn sha256_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core_hal::MockReplayDriver;
+    use ephemeris_plugin_sdk::AccountProfileId;
+
+    fn make_card_grid_frame(seed_offset: u8) -> RgbaFrame {
+        let mut frame = RgbaFrame::solid(1920, 1080, [18, 22, 34, 255], 0);
+        let cell_w = FGO_GRID_VIEWPORT.width / 6.0;
+        let cell_h = cell_w * (300.0 / 281.0);
+        for r in 0..2 {
+            for c in 0..6 {
+                let rect = LogicalRect::new(
+                    FGO_GRID_VIEWPORT.x + c as f32 * cell_w + 18.0,
+                    FGO_GRID_VIEWPORT.y + r as f32 * cell_h + 15.0,
+                    cell_w - 36.0,
+                    cell_h - 30.0,
+                );
+                let tone = 90u8.wrapping_add(seed_offset.wrapping_add((r * 6 + c) as u8 * 17));
+                draw_rect(&mut frame, rect, [220, 200, tone, 255], 4);
+            }
+        }
+        frame
+    }
 
     #[tokio::test]
     async fn inspects_local_png_and_renders_debug_overlay() {
@@ -409,21 +1204,7 @@ mod tests {
 
         let src_png = tmp.join("sample_1080p.png");
         let ov_png = tmp.join("overlay.png");
-        let mut frame = RgbaFrame::solid(1920, 1080, [18, 22, 34, 255], 0);
-        // Draw crisp card-like borders in 7 columns inside FGO_GRID_VIEWPORT
-        let cell_w = FGO_GRID_VIEWPORT.width / 7.0;
-        let cell_h = cell_w * (140.0 / 128.0);
-        for r in 0..3 {
-            for c in 0..7 {
-                let rect = LogicalRect::new(
-                    FGO_GRID_VIEWPORT.x + c as f32 * cell_w + 4.0,
-                    FGO_GRID_VIEWPORT.y + r as f32 * cell_h + 4.0,
-                    cell_w - 8.0,
-                    cell_h - 8.0,
-                );
-                draw_rect(&mut frame, rect, [220, 200, 110, 255], 3);
-            }
-        }
+        let frame = make_card_grid_frame(0);
         encode_rgba_to_png(&frame, &src_png).unwrap();
 
         let res = inspect_frame_or_device(&VisionInspectParams {
@@ -439,8 +1220,106 @@ mod tests {
         assert_eq!(res.height, 1080);
         assert!(res.cols >= 5 && res.cols <= 8);
         assert!(!res.cells.is_empty());
+        assert!(res.cells[0].bounds_width > 100.0);
         assert!(ov_png.is_file());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn multi_page_scan_commits_ledger_and_exports_json_csv() {
+        let tmp = std::env::temp_dir().join(format!("ephemeris-scan-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let frames = vec![
+            make_card_grid_frame(0),
+            make_card_grid_frame(40),
+            make_card_grid_frame(40),
+            make_card_grid_frame(40),
+        ];
+        let driver =
+            MockReplayDriver::from_frames("mock://scan-test", "Mock Scan", frames, true).unwrap();
+        let ledger = LedgerStore::open_in_memory(&tmp).unwrap();
+        let out_json = tmp.join("box.json");
+        let out_csv = tmp.join("box.csv");
+
+        let params = InventoryScanParams {
+            account_profile_id: AccountProfileId::new("acc-main"),
+            game_id: "game-fgo-cn".to_owned(),
+            device_uri: "mock://scan-test".to_owned(),
+            container_id: "inventory".to_owned(),
+            asset_category: "servant".to_owned(),
+            max_pages: 5,
+            single_page: false,
+            pack_path: None,
+            output_json_path: Some(out_json.to_string_lossy().into_owned()),
+            output_csv_path: Some(out_csv.to_string_lossy().into_owned()),
+            overlay_output_path: None,
+        };
+
+        let mut progress_steps = Vec::new();
+        let res = scan_inventory_with_driver(
+            &driver,
+            "mock_replay".to_owned(),
+            None,
+            &params,
+            &ledger,
+            None,
+            false,
+            |step, pct| progress_steps.push((step, pct)),
+        )
+        .await
+        .unwrap();
+
+        assert!(res.pages_scanned >= 2);
+        assert!(res.reached_end);
+        assert!(res.total_items > 0);
+        assert!(out_json.is_file());
+        assert!(out_csv.is_file());
+        assert!(progress_steps.last().unwrap().1 == 100);
+
+        // Verify persisted ledger gallery & export
+        let gallery = build_ledger_gallery(
+            &LedgerGalleryParams {
+                account_profile_id: AccountProfileId::new("acc-main"),
+                game_id: "game-fgo-cn".to_owned(),
+                owned_only: true,
+            },
+            &ledger,
+            None,
+        )
+        .unwrap();
+        assert_eq!(gallery.total_inventory_scanned, res.total_items);
+
+        let exp_json = tmp.join("export.json");
+        let exp_csv = tmp.join("export.csv");
+        let exp = export_inventory_from_ledger(
+            &InventoryExportParams {
+                account_profile_id: AccountProfileId::new("acc-main"),
+                game_id: "game-fgo-cn".to_owned(),
+                output_json_path: Some(exp_json.to_string_lossy().into_owned()),
+                output_csv_path: Some(exp_csv.to_string_lossy().into_owned()),
+            },
+            &ledger,
+        )
+        .unwrap();
+        assert_eq!(exp.total_records, res.total_items);
+        assert!(exp_json.is_file());
+        assert!(exp_csv.is_file());
+        assert!(std::fs::read_to_string(&exp_csv)
+            .unwrap()
+            .starts_with('\u{FEFF}'));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn localizes_atlas_cn_ascii_servant_names() {
+        assert_eq!(
+            localize_cn_display_name("svt:1000200", "Meltryllis"),
+            "梅尔特莉莉丝"
+        );
+        assert_eq!(localize_cn_display_name("svt:603700", "迦摩"), "迦摩");
     }
 }

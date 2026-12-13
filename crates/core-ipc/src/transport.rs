@@ -286,6 +286,11 @@ impl IpcClient {
         })
     }
 
+    /// Consumes the client and returns the underlying full-duplex IPC stream.
+    pub fn into_stream(self) -> IpcStream {
+        self.stream
+    }
+
     /// Sends a JSON-RPC request and awaits its matching response, buffering any
     /// server-pushed notifications received while waiting.
     pub async fn call<P, R>(&mut self, method: &str, params: &P) -> Result<R, IpcError>

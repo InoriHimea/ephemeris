@@ -3,13 +3,16 @@
 
 use clap::{Parser, Subcommand};
 use core_ipc::{
-    AdbActionResult, AdbConnectParams, AdbDisconnectParams, AdbPairParams, AdbTcpipParams,
-    AssetsSyncParams, AssetsSyncResult, DaemonPingResult, DeviceCaptureParams, DeviceCaptureResult,
-    IpcClient, IpcEndpoint, PanicStopAllParams, PanicStopAllResult, PluginTaskSpec,
-    SessionIdParams, SessionStartParams, SessionSummary, VisionInspectParams, VisionInspectResult,
+    read_frame, write_frame, AdbActionResult, AdbConnectParams, AdbDisconnectParams, AdbPairParams,
+    AdbTcpipParams, AssetsSyncParams, AssetsSyncResult, DaemonPingResult, DeviceCaptureParams,
+    DeviceCaptureResult, InventoryExportParams, InventoryExportResult, InventoryScanParams,
+    InventoryScanResult, IpcClient, IpcEndpoint, PanicStopAllParams, PanicStopAllResult,
+    PluginTaskSpec, RpcRequest, SessionIdParams, SessionStartParams, SessionSummary,
+    VisionInspectParams, VisionInspectResult,
 };
 use ephemeris_plugin_sdk::{AccountProfileId, SessionId};
 use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -100,6 +103,52 @@ enum Commands {
         /// Path to the `.ephpack` file.
         path: String,
     },
+    /// Run a read-only single-page or multi-page auto-scrolling FGO Box scan and persist to SQLite ledger.
+    Scan {
+        /// Account profile ID for SQLite ledger isolation (e.g. `acc-main`).
+        #[arg(long, default_value = "acc-main")]
+        account: String,
+        /// Target device URI (e.g. `mumu12://0`, `adb://192.168.1.42:5555`).
+        #[arg(long)]
+        device: String,
+        /// Warehouse container (`inventory` or `second_archive`).
+        #[arg(long, default_value = "inventory")]
+        container: String,
+        /// Asset category (`servant` or `craft_essence`).
+        #[arg(long, default_value = "servant")]
+        category: String,
+        /// Enable inertia-free automatic scrolling across pages until end-of-list (default: single-page only).
+        #[arg(long, default_value_t = false)]
+        scroll: bool,
+        /// Maximum pages to scan when `--scroll` is enabled.
+        #[arg(long, default_value_t = 40)]
+        max_pages: u32,
+        /// Optional `.ephpack` path override.
+        #[arg(long)]
+        pack: Option<String>,
+        /// Optional output JSON path for the scanned Box snapshot.
+        #[arg(long)]
+        out_json: Option<String>,
+        /// Optional output UTF-8 BOM CSV path (Excel-ready on Windows).
+        #[arg(long)]
+        out_csv: Option<String>,
+        /// Optional output path for page-1 debug overlay PNG.
+        #[arg(long)]
+        out_overlay: Option<String>,
+    },
+    /// Export the latest scanned Box inventory for an account from SQLite to JSON and/or CSV.
+    Export {
+        #[arg(long, default_value = "acc-main")]
+        account: String,
+        #[arg(long, default_value = "game-fgo-cn")]
+        game: String,
+        #[arg(long)]
+        out_json: Option<String>,
+        #[arg(long)]
+        out_csv: Option<String>,
+    },
+    /// Persistent newline-delimited JSON-RPC 2.0 stdin/stdout bridge for desktop GUI clients.
+    StdioBridge,
 }
 
 #[derive(Debug, Subcommand)]
@@ -462,16 +511,16 @@ async fn main() -> anyhow::Result<()> {
                 for c in res.cells.iter().take(28) {
                     let label = c.display_name.as_deref().unwrap_or(c.asset_id.as_str());
                     println!(
-                        "  [{:>2}] (r{},c{}) {:<24} sim={:.4} margin={:.4} lock={} mlb={} gold={}",
+                        "  [{:>2}] (r{},c{}) {:<12} {:<20} sim={:.4} margin={:.4} lock={} mlb={}",
                         c.cell_index,
                         c.row,
                         c.col,
+                        c.asset_id,
                         label,
                         c.confidence,
                         c.margin,
                         c.is_locked,
-                        c.is_mlb,
-                        c.gold_star_detected
+                        c.is_mlb
                     );
                 }
                 if res.cells.len() > 28 {
@@ -482,9 +531,156 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
+        Commands::Scan {
+            account,
+            device,
+            container,
+            category,
+            scroll,
+            max_pages,
+            pack,
+            out_json,
+            out_csv,
+            out_overlay,
+        } => {
+            let res: InventoryScanResult = client
+                .call(
+                    "inventory.scan",
+                    &InventoryScanParams {
+                        account_profile_id: AccountProfileId::new(account),
+                        game_id: "game-fgo-cn".to_owned(),
+                        device_uri: device,
+                        container_id: container,
+                        asset_category: category,
+                        max_pages,
+                        single_page: !scroll,
+                        pack_path: pack,
+                        output_json_path: out_json,
+                        output_csv_path: out_csv,
+                        overlay_output_path: out_overlay,
+                    },
+                )
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "Scan complete: snapshot={} device={} via {} ({}ms)",
+                    res.snapshot_id, res.device_uri, res.transport, res.elapsed_ms
+                );
+                println!(
+                    "Container={}:{} | Pages={} (reached_end={}) | Total={} Matched={} Unknown={} Locked={}",
+                    res.container_id,
+                    res.asset_category,
+                    res.pages_scanned,
+                    res.reached_end,
+                    res.total_items,
+                    res.matched_count,
+                    res.unknown_count,
+                    res.locked_count
+                );
+                if let Some(p) = &res.output_json_path {
+                    println!("JSON exported -> {p}");
+                }
+                if let Some(p) = &res.output_csv_path {
+                    println!("CSV exported  -> {p}");
+                }
+                if let Some(p) = &res.overlay_output_path {
+                    println!("Overlay PNG   -> {p}");
+                }
+            }
+        }
+        Commands::Export {
+            account,
+            game,
+            out_json,
+            out_csv,
+        } => {
+            let res: InventoryExportResult = client
+                .call(
+                    "inventory.export",
+                    &InventoryExportParams {
+                        account_profile_id: AccountProfileId::new(account),
+                        game_id: game,
+                        output_json_path: out_json,
+                        output_csv_path: out_csv,
+                    },
+                )
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "Exported {} records for account {}",
+                    res.total_records, res.account_profile_id
+                );
+                if let Some(p) = &res.output_json_path {
+                    println!("  JSON -> {p}");
+                }
+                if let Some(p) = &res.output_csv_path {
+                    println!("  CSV  -> {p}");
+                }
+            }
+        }
+        Commands::StdioBridge => {
+            run_stdio_bridge(client).await?;
+        }
         Commands::PackInfo { .. } => unreachable!("handled before daemon connect"),
     }
 
+    Ok(())
+}
+
+/// Bridges newline-delimited JSON-RPC 2.0 on stdin/stdout to `ephemerisd`'s length-prefixed
+/// Named Pipe / Unix Domain Socket stream (both responses and server-pushed notifications).
+async fn run_stdio_bridge(client: IpcClient) -> anyhow::Result<()> {
+    let stream = client.into_stream();
+    let (mut ipc_reader, mut ipc_writer) = tokio::io::split(stream);
+
+    let read_task = tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Ok(val) = read_frame::<_, Value>(&mut ipc_reader).await {
+            if let Ok(mut line) = serde_json::to_string(&val) {
+                line.push('\n');
+                if stdout.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+                if stdout.flush().await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
+    while let Ok(Some(line)) = stdin_lines.next_line().await {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<RpcRequest>(trimmed) {
+            Ok(req) => {
+                if write_frame(&mut ipc_writer, &req).await.is_err() {
+                    break;
+                }
+            }
+            Err(err) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32700,
+                        "message": format!("invalid JSON-RPC request: {err}"),
+                    }
+                });
+                let mut stdout = tokio::io::stdout();
+                let _ = stdout.write_all(format!("{}\n", err_resp).as_bytes()).await;
+                let _ = stdout.flush().await;
+            }
+        }
+    }
+
+    read_task.abort();
     Ok(())
 }
 
@@ -829,6 +1025,30 @@ mod tests {
         ])
         .is_ok());
         assert!(Cli::try_parse_from(["ephemeris-cli", "pack-info", "fgo-cn.ephpack"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "ephemeris-cli",
+            "scan",
+            "--account",
+            "acc-main",
+            "--device",
+            "mumu12://0",
+            "--scroll",
+            "--max-pages",
+            "20",
+            "--out-csv",
+            "box.csv",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "ephemeris-cli",
+            "export",
+            "--account",
+            "acc-main",
+            "--out-json",
+            "box.json",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from(["ephemeris-cli", "stdio-bridge"]).is_ok());
         let qr = render_qr_for_dark_terminal(&build_adb_qr_payload("ADB_WIFI_test", "abc1234567"))
             .unwrap();
         // Top row is quiet zone -> must be white foreground blocks ('█') on dark terminals

@@ -143,6 +143,21 @@ impl AtlasEquip {
     }
 }
 
+/// Localized CN display-name fallback for a handful of servants whose Atlas Academy CN
+/// metadata retains Latin-only strings (e.g. `Meltryllis`).
+pub fn localize_cn_servant_name(servant_id: u32, raw_name: &str) -> String {
+    let trimmed = raw_name.trim();
+    if trimmed.is_ascii() {
+        match servant_id {
+            1000200 => return "梅尔特莉莉丝".to_owned(),
+            1000300 => return "帕森莉普".to_owned(),
+            1000900 => return "帝王花".to_owned(),
+            _ => {}
+        }
+    }
+    trimmed.to_owned()
+}
+
 /// Converts raw Atlas Academy CN servants into normalized `CatalogEntry` rows with hard-protection rules.
 pub fn normalize_cn_servants(servants: &[AtlasServant], pack_version: &str) -> Vec<CatalogEntry> {
     let fp_rare: HashSet<u32> = FP_RARE_SERVANT_IDS.iter().copied().collect();
@@ -226,7 +241,7 @@ pub fn normalize_cn_servants(servants: &[AtlasServant], pack_version: &str) -> V
             asset_id: format!("svt:{}", svt.id),
             asset_category: "servant".into(),
             rarity: svt.rarity,
-            display_name: svt.name.clone(),
+            display_name: localize_cn_servant_name(svt.id, &svt.name),
             icon_hash: format!("v1:svt:{}", svt.id),
             hard_protected,
             protection_reason,

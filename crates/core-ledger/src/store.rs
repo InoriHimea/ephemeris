@@ -250,6 +250,36 @@ impl LedgerStore {
         Ok(row)
     }
 
+    pub fn list_catalog_entries(&self, game_id: &str) -> Result<Vec<CatalogEntry>, LedgerError> {
+        let conn = self.conn.lock().expect("poisoned ledger mutex");
+        let mut stmt = conn.prepare(
+            "SELECT game_id, asset_id, asset_category, rarity, display_name, icon_hash,
+                    hard_protected, protection_reason, meta_json, pack_version
+             FROM asset_catalog
+             WHERE game_id = ?1
+             ORDER BY rarity DESC, asset_id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![game_id], |r| {
+                let meta_str: String = r.get(8)?;
+                Ok(CatalogEntry {
+                    game_id: r.get(0)?,
+                    asset_id: r.get(1)?,
+                    asset_category: r.get(2)?,
+                    rarity: r.get::<_, i64>(3)? as u8,
+                    display_name: r.get(4)?,
+                    icon_hash: r.get(5)?,
+                    hard_protected: r.get::<_, i64>(6)? != 0,
+                    protection_reason: r.get(7)?,
+                    meta_json: serde_json::from_str(&meta_str)
+                        .unwrap_or_else(|_| Value::Object(Default::default())),
+                    pack_version: r.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     // ========================================================================
     // 3. Warehouse Snapshots, Account-Isolated Assets & Freshness Gate
     // ========================================================================
@@ -592,6 +622,37 @@ impl LedgerStore {
             return Ok(Some(ov));
         }
         query(PolicyScope::CategoryDefault, asset_category)
+    }
+
+    pub fn list_retention_policies(
+        &self,
+        account_profile_id: &AccountProfileId,
+    ) -> Result<Vec<RetentionPolicy>, LedgerError> {
+        let conn = self.conn.lock().expect("poisoned ledger mutex");
+        let mut stmt = conn.prepare(
+            "SELECT policy_id, account_profile_id, game_id, scope, target_key,
+                    action_policy, keep_maxed_copies, keep_extra_copies, require_confirm, updated_at
+             FROM retention_policies
+             WHERE account_profile_id = ?1
+             ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![account_profile_id.as_str()], |r| {
+                Ok(RetentionPolicy {
+                    policy_id: r.get(0)?,
+                    account_profile_id: AccountProfileId::new(r.get::<_, String>(1)?),
+                    game_id: r.get(2)?,
+                    scope: PolicyScope::from_db(&r.get::<_, String>(3)?),
+                    target_key: r.get(4)?,
+                    action_policy: ActionPolicy::from_db(&r.get::<_, String>(5)?),
+                    keep_maxed_copies: r.get::<_, i64>(6)? as u32,
+                    keep_extra_copies: r.get::<_, i64>(7)? as u32,
+                    require_confirm: r.get::<_, i64>(8)? != 0,
+                    updated_at: r.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     // ========================================================================
@@ -1012,6 +1073,32 @@ impl LedgerStore {
             "SELECT schedule_id, account_profile_id, cron_expr, timezone, plugin_pipeline,
                     enabled, last_run_at, last_status, next_run_at
              FROM cron_schedules WHERE enabled = 1 ORDER BY schedule_id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let pipe_str: String = r.get(4)?;
+                Ok(CronSchedule {
+                    schedule_id: r.get(0)?,
+                    account_profile_id: AccountProfileId::new(r.get::<_, String>(1)?),
+                    cron_expr: r.get(2)?,
+                    timezone: r.get(3)?,
+                    plugin_pipeline: serde_json::from_str(&pipe_str).unwrap_or_default(),
+                    enabled: r.get::<_, i64>(5)? != 0,
+                    last_run_at: r.get(6)?,
+                    last_status: r.get(7)?,
+                    next_run_at: r.get(8)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_all_cron_schedules(&self) -> Result<Vec<CronSchedule>, LedgerError> {
+        let conn = self.conn.lock().expect("poisoned ledger mutex");
+        let mut stmt = conn.prepare(
+            "SELECT schedule_id, account_profile_id, cron_expr, timezone, plugin_pipeline,
+                    enabled, last_run_at, last_status, next_run_at
+             FROM cron_schedules ORDER BY schedule_id ASC",
         )?;
         let rows = stmt
             .query_map([], |r| {

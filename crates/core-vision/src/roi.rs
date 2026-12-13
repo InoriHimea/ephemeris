@@ -14,7 +14,9 @@ pub const LOCK_DETECTION_BIAS_THRESHOLD: f32 = 0.65;
 /// Minimum HSV gold ratio inside bottom-right star ROI to declare MLB `★`.
 pub const MLB_GOLD_STAR_THRESHOLD: f32 = 0.14;
 /// Minimum blue-badge pixel ratio in top-right ROI to declare card selected.
-pub const SELECTED_BADGE_THRESHOLD: f32 = 0.15;
+/// Calibrated against real FGO CN summer/sky portraits (e.g. Archer Jeanne `svt:203200`) so
+/// pastel blue water/sky backgrounds do not trigger false-positive selection states.
+pub const SELECTED_BADGE_THRESHOLD: f32 = 0.24;
 /// Mean brightness below which a card is considered dimmed/unselectable.
 pub const DIMMED_LUMA_THRESHOLD: f32 = 72.0;
 
@@ -64,7 +66,7 @@ pub fn inspect_card_rois(rgba: &[u8]) -> Result<CardRoiState, VisionError> {
         });
     let selected_ratio =
         measure_hsv_color_ratio(rgba, CARD_NORM_WIDTH, 96, 4, 28, 26, |h, s, v| {
-            (185.0..=235.0).contains(&h) && s >= 0.50 && v >= 0.55
+            (205.0..=232.0).contains(&h) && s >= 0.72 && v >= 0.55
         });
     let is_equipped = equipped_ratio >= 0.18;
     let is_selected = selected_ratio >= SELECTED_BADGE_THRESHOLD;
@@ -244,6 +246,18 @@ mod tests {
         // Dimmed card
         let dimmed = vec![40u8; (CARD_NORM_WIDTH * CARD_NORM_HEIGHT * 4) as usize];
         assert!(inspect_card_rois(&dimmed).unwrap().is_dimmed);
+    }
+
+    #[test]
+    fn pastel_sky_portrait_does_not_false_trigger_selected_badge() {
+        let mut card = vec![150u8; (CARD_NORM_WIDTH * CARD_NORM_HEIGHT * 4) as usize];
+        // Bright summer sky/water background similar to Archer Jeanne (svt:203200) top-right
+        paint_rect(&mut card, 96, 4, 28, 26, [110, 200, 238, 255]);
+        let s = inspect_card_rois(&card).unwrap();
+        assert!(
+            !s.is_selected,
+            "bright summer sky portrait should not trigger is_selected"
+        );
     }
 
     #[test]

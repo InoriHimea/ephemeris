@@ -1,8 +1,10 @@
+import 'dart:io';
 import 'package:flutter/material.dart';
 import '../models/ephemeris_models.dart';
 import '../services/daemon_service.dart';
 
-/// Multi-instance concurrent live preview console + ROI overlay painter (`T1-14`).
+/// Multi-instance live device control, real-time capture/vision inspection with interactive ROI
+/// overlay, read-only Box inventory scanning, and wireless ADB pairing (`T1-14`).
 class DashboardPage extends StatefulWidget {
   final DaemonService daemon;
   const DashboardPage({super.key, required this.daemon});
@@ -12,100 +14,493 @@ class DashboardPage extends StatefulWidget {
 }
 
 class _DashboardPageState extends State<DashboardPage> {
-  int _selectedSessionIndex = 0;
   bool _showRoiOverlay = true;
+  String _scanContainer = 'inventory';
+  String _scanCategory = 'servant';
 
   @override
   Widget build(BuildContext context) {
-    final sessions = widget.daemon.sessions;
-    final active = sessions.isNotEmpty
-        ? sessions[_selectedSessionIndex.clamp(0, sessions.length - 1)]
-        : null;
+    final daemon = widget.daemon;
+    final devices = daemon.devices;
+    final selectedUri = daemon.selectedDeviceUri;
+    final sessions = daemon.sessions;
+    final inspect = daemon.lastInspect;
+    final previewPath = inspect?.previewImagePath;
+    final hasPreviewImage = previewPath != null && File(previewPath).existsSync();
 
     return Padding(
       padding: const EdgeInsets.all(16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          // Top control header
           Row(
             children: [
               Text('多开并发实时监控台', style: Theme.of(context).textTheme.headlineSmall),
               const Spacer(),
+              OutlinedButton.icon(
+                onPressed: daemon.connected ? daemon.discoverDevices : null,
+                icon: const Icon(Icons.devices),
+                label: const Text('刷新设备'),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                onPressed: daemon.connected ? () => _openWirelessAdbDialog(context) : null,
+                icon: const Icon(Icons.wifi),
+                label: const Text('Wi-Fi 无线调试'),
+              ),
+              const SizedBox(width: 8),
               FilterChip(
-                label: const Text('ROI 调试框叠加'),
+                label: const Text('ROI 调试框'),
                 selected: _showRoiOverlay,
                 onSelected: (v) => setState(() => _showRoiOverlay = v),
               ),
-              const SizedBox(width: 12),
+              const SizedBox(width: 10),
               FilledButton.icon(
                 style: FilledButton.styleFrom(backgroundColor: Colors.red.shade700),
-                onPressed: () => widget.daemon.triggerGlobalPanicStop('UI_F12_PANIC_BUTTON'),
+                onPressed: () => daemon.triggerGlobalPanicStop('UI_F12_PANIC_BUTTON'),
                 icon: const Icon(Icons.emergency_share),
                 label: const Text('全局急停 (F12)'),
               ),
             ],
           ),
           const SizedBox(height: 12),
-          // Multi-session concurrent tab bar
-          Wrap(
-            spacing: 8,
-            children: [
-              for (var i = 0; i < sessions.length; i++)
-                ChoiceChip(
-                  label: Text(
-                    '${sessions[i].accountProfileId} · ${sessions[i].deviceUri} [${sessions[i].state}]',
+
+          // Live discovered devices bar
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.usb, size: 18),
+                      const SizedBox(width: 6),
+                      Text(
+                        '已发现设备 (${devices.length})',
+                        style: const TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                      const Spacer(),
+                      DropdownButton<String>(
+                        value: _scanContainer,
+                        isDense: true,
+                        items: const [
+                          DropdownMenuItem(value: 'inventory', child: Text('现行所持')),
+                          DropdownMenuItem(value: 'second_archive', child: Text('灵基保管室')),
+                        ],
+                        onChanged: (v) {
+                          if (v != null) setState(() => _scanContainer = v);
+                        },
+                      ),
+                      const SizedBox(width: 8),
+                      DropdownButton<String>(
+                        value: _scanCategory,
+                        isDense: true,
+                        items: const [
+                          DropdownMenuItem(value: 'servant', child: Text('从者')),
+                          DropdownMenuItem(value: 'craft_essence', child: Text('概念礼装')),
+                        ],
+                        onChanged: (v) {
+                          if (v != null) setState(() => _scanCategory = v);
+                        },
+                      ),
+                    ],
                   ),
-                  selected: _selectedSessionIndex == i,
-                  onSelected: (_) => setState(() => _selectedSessionIndex = i),
-                ),
-            ],
-          ),
-          const SizedBox(height: 16),
-          if (active != null)
-            Expanded(
-              child: Card(
-                clipBehavior: Clip.antiAlias,
-                child: Column(
-                  children: [
-                    ListTile(
-                      leading: const Icon(Icons.videocam_outlined),
-                      title: Text('${active.deviceUri} (${active.gameId})'),
-                      subtitle: Text(
-                        '步骤：${active.currentStep} · 进度：${active.progressPct}% · Dry-Run: ${active.dryRun}',
-                      ),
-                      trailing: Chip(label: Text(active.state)),
-                    ),
-                    Expanded(
-                      child: Container(
-                        color: const Color(0xFF0F172A),
-                        width: double.infinity,
-                        child: AspectRatio(
-                          aspectRatio: 16 / 9,
-                          child: Stack(
-                            fit: StackFit.expand,
-                            children: [
-                              const Center(
-                                child: Text(
-                                  'EPHRGBA1 共享内存零编码 GPU 纹理预览画布 (1920×1080)',
-                                  style: TextStyle(color: Colors.white70),
-                                ),
-                              ),
-                              if (_showRoiOverlay)
-                                CustomPaint(
-                                  painter: _RoiOverlayPainter(widget.daemon.previewRoiBoxes),
-                                ),
-                            ],
+                  const SizedBox(height: 8),
+                  if (devices.isEmpty)
+                    const Text(
+                      '未检测到在线 MuMu 12 / 雷电 9 / Android 设备。请启动模拟器或通过 USB / Wi-Fi 无线调试连接手机后点击「刷新设备」。',
+                      style: TextStyle(color: Colors.blueGrey),
+                    )
+                  else
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: [
+                        for (final dev in devices)
+                          ChoiceChip(
+                            avatar: Icon(
+                              dev.isRunning ? Icons.check_circle : Icons.pause_circle_outline,
+                              size: 16,
+                              color: dev.isRunning ? Colors.green : Colors.grey,
+                            ),
+                            label: Text('${dev.deviceUri} · ${dev.displayName}'),
+                            selected: selectedUri == dev.deviceUri,
+                            onSelected: (_) => daemon.selectDevice(dev.deviceUri),
                           ),
-                        ),
-                      ),
+                      ],
                     ),
-                  ],
-                ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 10,
+                    runSpacing: 8,
+                    children: [
+                      FilledButton.icon(
+                        onPressed: (daemon.connected && selectedUri != null && !daemon.busy)
+                            ? () => daemon.inspectLiveDevice(selectedUri)
+                            : null,
+                        icon: daemon.busy
+                            ? const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(strokeWidth: 2),
+                              )
+                            : const Icon(Icons.camera_alt_outlined),
+                        label: const Text('实机截屏识别'),
+                      ),
+                      FilledButton.tonalIcon(
+                        onPressed: (daemon.connected && selectedUri != null)
+                            ? () => daemon.startInventoryScanSession(
+                                  selectedUri,
+                                  scroll: false,
+                                  containerId: _scanContainer,
+                                  assetCategory: _scanCategory,
+                                )
+                            : null,
+                        icon: const Icon(Icons.preview_outlined),
+                        label: const Text('单页只读盘点 (Dry-Run)'),
+                      ),
+                      FilledButton.tonalIcon(
+                        onPressed: (daemon.connected && selectedUri != null)
+                            ? () => daemon.startInventoryScanSession(
+                                  selectedUri,
+                                  scroll: true,
+                                  containerId: _scanContainer,
+                                  assetCategory: _scanCategory,
+                                )
+                            : null,
+                        icon: const Icon(Icons.auto_mode),
+                        label: const Text('自动翻页全仓盘点 (只读)'),
+                      ),
+                    ],
+                  ),
+                ],
               ),
             ),
+          ),
+          const SizedBox(height: 10),
+
+          // Active sessions strip
+          if (sessions.isNotEmpty)
+            SizedBox(
+              height: 62,
+              child: ListView.separated(
+                scrollDirection: Axis.horizontal,
+                itemCount: sessions.length,
+                separatorBuilder: (_, __) => const SizedBox(width: 8),
+                itemBuilder: (context, i) {
+                  final s = sessions[i];
+                  final active = s.state == 'RUNNING' || s.state == 'PAUSED';
+                  return Card(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Text(
+                                '${s.deviceUri} [${s.state}] ${s.progressPct}%',
+                                style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 12),
+                              ),
+                              Text(
+                                s.currentStep,
+                                style: const TextStyle(fontSize: 11, color: Colors.blueGrey),
+                              ),
+                            ],
+                          ),
+                          if (active) ...[
+                            const SizedBox(width: 8),
+                            IconButton(
+                              tooltip: '停止会话',
+                              icon: const Icon(Icons.stop_circle_outlined, color: Colors.red),
+                              onPressed: () => daemon.stopSession(s.sessionId),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          const SizedBox(height: 8),
+
+          // Live preview canvas + recognized cells sidebar
+          Expanded(
+            child: Row(
+              children: [
+                Expanded(
+                  flex: 7,
+                  child: Card(
+                    clipBehavior: Clip.antiAlias,
+                    child: Column(
+                      children: [
+                        ListTile(
+                          dense: true,
+                          leading: const Icon(Icons.videocam_outlined),
+                          title: Text(
+                            inspect != null
+                                ? '${inspect.source} (${inspect.width}×${inspect.height}, ${inspect.layout})'
+                                : (selectedUri ?? '未选择设备'),
+                          ),
+                          subtitle: Text(
+                            inspect != null
+                                ? '网格 ${inspect.cols}×${inspect.rows} · 命中 ${inspect.matchedCount} · 未知 ${inspect.unknownCount} · 锁定 ${inspect.lockedCount} · 耗时 ${inspect.visionMs}ms'
+                                : '点击上方「实机截屏识别」获取实时画面与 Fail-Closed ROI 识别叠加框',
+                          ),
+                        ),
+                        Expanded(
+                          child: Container(
+                            color: const Color(0xFF0F172A),
+                            width: double.infinity,
+                            child: Center(
+                              child: AspectRatio(
+                                aspectRatio: 16 / 9,
+                                child: Stack(
+                                  fit: StackFit.expand,
+                                  children: [
+                                    if (hasPreviewImage)
+                                      Image.file(
+                                        File(previewPath),
+                                        fit: BoxFit.fill,
+                                        gaplessPlayback: true,
+                                      )
+                                    else
+                                      const Center(
+                                        child: Text(
+                                          '等待实机画面采集 (1920×1080 规范化视口)',
+                                          style: TextStyle(color: Colors.white70),
+                                        ),
+                                      ),
+                                    if (_showRoiOverlay && inspect != null)
+                                      CustomPaint(
+                                        painter: _RoiOverlayPainter(inspect.boxes),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  flex: 3,
+                  child: Card(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.all(12),
+                          child: Text(
+                            '当前页识别明细 (${inspect?.boxes.length ?? 0})',
+                            style: const TextStyle(fontWeight: FontWeight.w600),
+                          ),
+                        ),
+                        const Divider(height: 1),
+                        Expanded(
+                          child: inspect == null || inspect.boxes.isEmpty
+                              ? const Center(
+                                  child: Padding(
+                                    padding: EdgeInsets.all(16),
+                                    child: Text(
+                                      '暂无识别结果。\n请先在模拟器中打开「灵基一览」并点击「实机截屏识别」。',
+                                      textAlign: TextAlign.center,
+                                      style: TextStyle(color: Colors.blueGrey),
+                                    ),
+                                  ),
+                                )
+                              : ListView.separated(
+                                  itemCount: inspect.boxes.length,
+                                  separatorBuilder: (_, __) => const Divider(height: 1),
+                                  itemBuilder: (context, idx) {
+                                    final b = inspect.boxes[idx];
+                                    return ListTile(
+                                      dense: true,
+                                      leading: Icon(
+                                        b.isUnknown
+                                            ? Icons.warning_amber
+                                            : (b.isLocked ? Icons.lock : Icons.check_circle),
+                                        size: 18,
+                                        color: Color(b.colorArgb),
+                                      ),
+                                      title: Text(
+                                        b.label,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(fontSize: 12),
+                                      ),
+                                      subtitle: Text(
+                                        '${b.assetId} · margin=${b.margin.toStringAsFixed(3)}',
+                                        style: const TextStyle(fontSize: 11),
+                                      ),
+                                    );
+                                  },
+                                ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
         ],
       ),
     );
+  }
+
+  Future<void> _openWirelessAdbDialog(BuildContext context) async {
+    final addrCtrl = TextEditingController();
+    final codeCtrl = TextEditingController();
+    List<AdbMdnsServiceModel> mdns = const [];
+    String feedback = '可点击「扫描局域网」自动发现 Android 11+ 无线调试，或直接输入 IP:端口连接/配对。';
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('Android Wi-Fi 无线调试管理'),
+          content: SizedBox(
+            width: 480,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    FilledButton.tonalIcon(
+                      onPressed: () async {
+                        try {
+                          final list = await widget.daemon.scanWirelessAdbMdns();
+                          setDialogState(() {
+                            mdns = list;
+                            feedback = list.isEmpty
+                                ? '未发现 mDNS 无线调试广播（请确认手机与电脑同 Wi-Fi 且已开启无线调试）'
+                                : '发现 ${list.length} 个局域网无线调试端点';
+                          });
+                        } catch (e) {
+                          setDialogState(() => feedback = '扫描失败：$e');
+                        }
+                      },
+                      icon: const Icon(Icons.radar),
+                      label: const Text('扫描局域网 mDNS'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        try {
+                          final msg = await widget.daemon.enableAdbTcpip();
+                          setDialogState(() => feedback = msg);
+                        } catch (e) {
+                          setDialogState(() => feedback = '切换 TCP/IP 失败：$e');
+                        }
+                      },
+                      icon: const Icon(Icons.usb),
+                      label: const Text('USB 一键转 Wi-Fi (5555)'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                if (mdns.isNotEmpty)
+                  SizedBox(
+                    height: 120,
+                    child: ListView(
+                      children: [
+                        for (final svc in mdns)
+                          ListTile(
+                            dense: true,
+                            leading: Chip(
+                              label: Text(svc.isPairing ? 'PAIR' : 'CONNECT',
+                                  style: const TextStyle(fontSize: 10)),
+                            ),
+                            title: Text(svc.address),
+                            subtitle: Text(svc.instanceName),
+                            trailing: svc.isPairing
+                                ? TextButton(
+                                    onPressed: () => addrCtrl.text = svc.address,
+                                    child: const Text('填入配对'),
+                                  )
+                                : FilledButton.tonal(
+                                    onPressed: () async {
+                                      try {
+                                        final msg =
+                                            await widget.daemon.connectWirelessAdb(svc.address);
+                                        setDialogState(() => feedback = msg);
+                                      } catch (e) {
+                                        setDialogState(() => feedback = '连接失败：$e');
+                                      }
+                                    },
+                                    child: const Text('直连'),
+                                  ),
+                          ),
+                      ],
+                    ),
+                  ),
+                TextField(
+                  controller: addrCtrl,
+                  decoration: const InputDecoration(
+                    labelText: '设备地址 (IP:端口)',
+                    hintText: '例如 192.168.1.42:5555 或配对端口',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: codeCtrl,
+                  decoration: const InputDecoration(
+                    labelText: '6 位配对码（仅首次配对需要）',
+                    hintText: '留空则直接连接',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Text(feedback, style: const TextStyle(fontSize: 12, color: Colors.blueGrey)),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('关闭')),
+            OutlinedButton(
+              onPressed: () async {
+                if (addrCtrl.text.trim().isEmpty || codeCtrl.text.trim().isEmpty) return;
+                try {
+                  final msg = await widget.daemon.pairWirelessAdb(addrCtrl.text, codeCtrl.text);
+                  setDialogState(() => feedback = msg);
+                } catch (e) {
+                  setDialogState(() => feedback = '配对失败：$e');
+                }
+              },
+              child: const Text('配对'),
+            ),
+            FilledButton(
+              onPressed: () async {
+                if (addrCtrl.text.trim().isEmpty) return;
+                try {
+                  final msg = await widget.daemon.connectWirelessAdb(addrCtrl.text);
+                  setDialogState(() => feedback = msg);
+                } catch (e) {
+                  setDialogState(() => feedback = '连接失败：$e');
+                }
+              },
+              child: const Text('连接'),
+            ),
+          ],
+        ),
+      ),
+    );
+    addrCtrl.dispose();
+    codeCtrl.dispose();
   }
 }
 
@@ -119,6 +514,7 @@ class _RoiOverlayPainter extends CustomPainter {
     final sy = size.height / 1080.0;
 
     for (final box in boxes) {
+      if (box.width <= 0 || box.height <= 0) continue;
       final rect = Rect.fromLTWH(box.x * sx, box.y * sy, box.width * sx, box.height * sy);
       final paint = Paint()
         ..color = Color(box.colorArgb)
@@ -131,13 +527,13 @@ class _RoiOverlayPainter extends CustomPainter {
           text: box.label,
           style: TextStyle(
             color: Color(box.colorArgb),
-            fontSize: 11,
+            fontSize: 10,
             fontWeight: FontWeight.bold,
             backgroundColor: Colors.black87,
           ),
         ),
         textDirection: TextDirection.ltr,
-      )..layout();
+      )..layout(maxWidth: rect.width.clamp(60.0, 260.0));
       tp.paint(canvas, Offset(rect.left + 2, rect.top + 2));
     }
   }

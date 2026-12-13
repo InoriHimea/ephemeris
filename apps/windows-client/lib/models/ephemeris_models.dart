@@ -1,5 +1,55 @@
 /// Core DTO models mirroring `core-ipc` and `core-ledger` JSON payloads.
 
+class DeviceModel {
+  final String deviceUri;
+  final String driver;
+  final String displayName;
+  final bool isRunning;
+  final int width;
+  final int height;
+
+  const DeviceModel({
+    required this.deviceUri,
+    required this.driver,
+    required this.displayName,
+    required this.isRunning,
+    required this.width,
+    required this.height,
+  });
+
+  factory DeviceModel.fromJson(Map<String, dynamic> j) {
+    final phys = j['physical_size'] as Map<String, dynamic>?;
+    return DeviceModel(
+      deviceUri: (j['device_uri'] as String?) ?? '',
+      driver: (j['driver'] as String?) ?? 'unknown',
+      displayName: (j['display_name'] as String?) ?? '',
+      isRunning: (j['is_running'] as bool?) ?? false,
+      width: (phys?['width'] as num?)?.toInt() ?? 0,
+      height: (phys?['height'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class AdbMdnsServiceModel {
+  final String instanceName;
+  final String address;
+  final bool isPairing;
+
+  const AdbMdnsServiceModel({
+    required this.instanceName,
+    required this.address,
+    required this.isPairing,
+  });
+
+  factory AdbMdnsServiceModel.fromJson(Map<String, dynamic> j) {
+    return AdbMdnsServiceModel(
+      instanceName: (j['instance_name'] as String?) ?? '',
+      address: (j['address'] as String?) ?? '',
+      isPairing: (j['is_pairing'] as bool?) ?? false,
+    );
+  }
+}
+
 class SessionModel {
   final String sessionId;
   final String accountProfileId;
@@ -20,6 +70,19 @@ class SessionModel {
     required this.progressPct,
     this.dryRun = false,
   });
+
+  factory SessionModel.fromJson(Map<String, dynamic> j) {
+    return SessionModel(
+      sessionId: (j['session_id'] as String?) ?? '',
+      accountProfileId: (j['account_profile_id'] as String?) ?? 'acc-main',
+      gameId: (j['game_id'] as String?) ?? 'game-fgo-cn',
+      deviceUri: (j['device_uri'] as String?) ?? '',
+      state: (j['state'] as String?) ?? 'RUNNING',
+      currentStep: (j['current_step'] as String?) ?? '',
+      progressPct: (j['progress_pct'] as num?)?.toInt() ?? 0,
+      dryRun: !((j['is_write_session'] as bool?) ?? false),
+    );
+  }
 }
 
 class RoiBoxModel {
@@ -27,29 +90,74 @@ class RoiBoxModel {
   final double y;
   final double width;
   final double height;
+  final String assetId;
   final String label;
   final int colorArgb;
   final double confidence;
+  final double margin;
+  final bool isLocked;
+  final bool isUnknown;
 
   const RoiBoxModel({
     required this.x,
     required this.y,
     required this.width,
     required this.height,
+    this.assetId = '',
     required this.label,
     required this.colorArgb,
     required this.confidence,
+    this.margin = 0.0,
+    this.isLocked = false,
+    this.isUnknown = false,
+  });
+}
+
+class InspectSummaryModel {
+  final String source;
+  final String transport;
+  final int width;
+  final int height;
+  final String layout;
+  final int captureMs;
+  final int visionMs;
+  final int cols;
+  final int rows;
+  final int matchedCount;
+  final int unknownCount;
+  final int lockedCount;
+  final String? packLoaded;
+  final String? previewImagePath;
+  final List<RoiBoxModel> boxes;
+
+  const InspectSummaryModel({
+    required this.source,
+    required this.transport,
+    required this.width,
+    required this.height,
+    required this.layout,
+    required this.captureMs,
+    required this.visionMs,
+    required this.cols,
+    required this.rows,
+    required this.matchedCount,
+    required this.unknownCount,
+    required this.lockedCount,
+    this.packLoaded,
+    this.previewImagePath,
+    required this.boxes,
   });
 }
 
 class AssetGalleryItem {
   final String assetId;
   final String displayName;
-  final String category; // "servant" | "craft_essence"
+  final String category; // "servant" | "craft_essence" | "exp" | "ce_exp"
   final int rarity;
   final int inventoryCount;
   final int secondArchiveCount;
   final bool hasLockedAnchor;
+  final int lockedCount;
   final int? maxNpLevel;
   final int lockedMlbCount;
   final bool hardProtected;
@@ -66,6 +174,7 @@ class AssetGalleryItem {
     required this.inventoryCount,
     required this.secondArchiveCount,
     required this.hasLockedAnchor,
+    this.lockedCount = 0,
     this.maxNpLevel,
     this.lockedMlbCount = 0,
     this.hardProtected = false,
@@ -74,6 +183,26 @@ class AssetGalleryItem {
     this.keepMaxedN = 2,
     this.keepExtraM = 0,
   });
+
+  factory AssetGalleryItem.fromJson(Map<String, dynamic> j) {
+    final eventsRaw = j['clairvoyance_events'] as List<dynamic>? ?? const [];
+    return AssetGalleryItem(
+      assetId: (j['asset_id'] as String?) ?? '',
+      displayName: (j['display_name'] as String?) ?? '',
+      category: (j['category'] as String?) ?? 'servant',
+      rarity: (j['rarity'] as num?)?.toInt() ?? 0,
+      inventoryCount: (j['inventory_count'] as num?)?.toInt() ?? 0,
+      secondArchiveCount: (j['second_archive_count'] as num?)?.toInt() ?? 0,
+      hasLockedAnchor: (j['has_locked_anchor'] as bool?) ?? false,
+      lockedCount: (j['locked_count'] as num?)?.toInt() ?? 0,
+      lockedMlbCount: (j['locked_mlb_count'] as num?)?.toInt() ?? 0,
+      hardProtected: (j['hard_protected'] as bool?) ?? false,
+      clairvoyanceEvents: eventsRaw.map((e) => e.toString()).toList(),
+      whitelistedForHighStarBurn: (j['whitelisted_for_high_star_burn'] as bool?) ?? false,
+      keepMaxedN: (j['keep_maxed_n'] as num?)?.toInt() ?? 2,
+      keepExtraM: (j['keep_extra_m'] as num?)?.toInt() ?? 0,
+    );
+  }
 }
 
 class PendingHighTierActionModel {
@@ -98,6 +227,21 @@ class PendingHighTierActionModel {
     required this.evidence,
     this.status = 'PENDING_USER_REVIEW',
   });
+
+  factory PendingHighTierActionModel.fromJson(Map<String, dynamic> j) {
+    final assetId = (j['asset_id'] as String?) ?? '';
+    return PendingHighTierActionModel(
+      actionId: (j['action_id'] as String?) ?? '',
+      accountProfileId: (j['account_profile_id'] as String?) ?? 'acc-main',
+      pluginId: (j['plugin_id'] as String?) ?? '',
+      actionType: (j['action_type'] as String?) ?? '',
+      assetId: assetId,
+      assetName: (j['asset_name'] as String?) ?? assetId,
+      plannedQty: (j['planned_qty'] as num?)?.toInt() ?? 1,
+      evidence: (j['evidence_json'] as Map<String, dynamic>?) ?? const {},
+      status: (j['status'] as String?) ?? 'PENDING_USER_REVIEW',
+    );
+  }
 }
 
 class AuditLogModel {
@@ -116,6 +260,18 @@ class AuditLogModel {
     required this.screenshotPath,
     required this.timestamp,
   });
+
+  factory AuditLogModel.fromJson(Map<String, dynamic> j) {
+    final ms = (j['created_at'] as num?)?.toInt() ?? 0;
+    return AuditLogModel(
+      auditId: (j['audit_id'] as num?)?.toInt() ?? 0,
+      eventType: (j['event_type'] as String?) ?? '',
+      pluginId: (j['plugin_id'] as String?) ?? '',
+      summaryText: (j['summary_text'] as String?) ?? '',
+      screenshotPath: j['screenshot_path'] as String?,
+      timestamp: DateTime.fromMillisecondsSinceEpoch(ms),
+    );
+  }
 }
 
 class CronScheduleModel {
@@ -134,4 +290,27 @@ class CronScheduleModel {
     required this.pluginPipeline,
     this.enabled = true,
   });
+
+  factory CronScheduleModel.fromJson(Map<String, dynamic> j) {
+    final pipe = (j['plugin_pipeline'] as List<dynamic>? ?? const [])
+        .map((e) => e.toString())
+        .toList();
+    return CronScheduleModel(
+      scheduleId: (j['schedule_id'] as String?) ?? '',
+      accountProfileId: (j['account_profile_id'] as String?) ?? 'acc-main',
+      cronExpr: (j['cron_expr'] as String?) ?? '0 4,16 * * *',
+      timezone: (j['timezone'] as String?) ?? 'Asia/Shanghai',
+      pluginPipeline: pipe,
+      enabled: (j['enabled'] as bool?) ?? true,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'schedule_id': scheduleId,
+        'account_profile_id': accountProfileId,
+        'cron_expr': cronExpr,
+        'timezone': timezone,
+        'plugin_pipeline': pluginPipeline,
+        'enabled': enabled,
+      };
 }

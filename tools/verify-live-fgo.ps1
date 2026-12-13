@@ -90,5 +90,10 @@ Write-Host "验收完成！输出文件位于：$OutDir" -ForegroundColor Green
 Write-Host "  1. 原始截图：live-capture.png"
 Write-Host "  2. 识别框叠加图：live-inspect-overlay.png（绿=识别未锁 / 黄=锁定保护 / 红=未知拒动）"
 Write-Host "  3. 完整结构化报告：verify-report.json"
+Write-Host ""
+Write-Host "进阶常用命令：" -ForegroundColor Cyan
+Write-Host "  - 双击运行桌面 GUI：.\ephemeris_windows_client.exe"
+Write-Host "  - 只读全自动翻页盘点并导出 CSV/JSON："
+Write-Host "    .\ephemeris-cli.exe scan --account acc-main --device $Device --scroll --out-csv verify-output\box.csv --out-json verify-output\box.json"
 Write-Host "============================================================" -ForegroundColor Green
 Read-Host "按回车键退出"

@@ -395,6 +395,20 @@ pub struct InspectedCellSummary {
     pub asset_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_category: Option<String>,
+    #[serde(default)]
+    pub rarity: u8,
+    #[serde(default)]
+    pub hard_protected: bool,
+    #[serde(default)]
+    pub bounds_x: f32,
+    #[serde(default)]
+    pub bounds_y: f32,
+    #[serde(default)]
+    pub bounds_width: f32,
+    #[serde(default)]
+    pub bounds_height: f32,
     pub confidence: f32,
     pub margin: f32,
     pub is_unknown: bool,
@@ -425,4 +439,186 @@ pub struct VisionInspectResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay_output_path: Option<String>,
     pub cells: Vec<InspectedCellSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InventoryScanParams {
+    pub account_profile_id: AccountProfileId,
+    #[serde(default = "default_fgo_game_id")]
+    pub game_id: String,
+    pub device_uri: String,
+    #[serde(default = "default_container_inventory")]
+    pub container_id: String,
+    #[serde(default = "default_category_servant")]
+    pub asset_category: String,
+    #[serde(default = "default_max_scan_pages")]
+    pub max_pages: u32,
+    /// When `true`, captures only the currently visible page without swiping.
+    #[serde(default = "default_true")]
+    pub single_page: bool,
+    #[serde(default)]
+    pub pack_path: Option<String>,
+    #[serde(default)]
+    pub output_json_path: Option<String>,
+    #[serde(default)]
+    pub output_csv_path: Option<String>,
+    #[serde(default)]
+    pub overlay_output_path: Option<String>,
+}
+
+fn default_fgo_game_id() -> String {
+    "game-fgo-cn".to_owned()
+}
+
+fn default_container_inventory() -> String {
+    "inventory".to_owned()
+}
+
+fn default_category_servant() -> String {
+    "servant".to_owned()
+}
+
+fn default_max_scan_pages() -> u32 {
+    40
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InventoryScannedItem {
+    pub grid_order_index: u32,
+    pub asset_id: String,
+    pub display_name: String,
+    pub asset_category: String,
+    pub rarity: u8,
+    pub is_locked: bool,
+    pub is_mlb: bool,
+    pub hard_protected: bool,
+    pub confidence: f32,
+    pub margin: f32,
+    pub is_unknown: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InventoryScanResult {
+    pub snapshot_id: String,
+    pub account_profile_id: AccountProfileId,
+    pub game_id: String,
+    pub device_uri: String,
+    pub transport: String,
+    pub container_id: String,
+    pub asset_category: String,
+    pub pages_scanned: u32,
+    pub reached_end: bool,
+    pub total_items: usize,
+    pub matched_count: usize,
+    pub unknown_count: usize,
+    pub locked_count: usize,
+    pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack_loaded: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_json_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_csv_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_output_path: Option<String>,
+    pub items: Vec<InventoryScannedItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InventoryExportParams {
+    pub account_profile_id: AccountProfileId,
+    #[serde(default = "default_fgo_game_id")]
+    pub game_id: String,
+    #[serde(default)]
+    pub output_json_path: Option<String>,
+    #[serde(default)]
+    pub output_csv_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InventoryExportResult {
+    pub account_profile_id: AccountProfileId,
+    pub total_records: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_json_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_csv_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerGalleryParams {
+    pub account_profile_id: AccountProfileId,
+    #[serde(default = "default_fgo_game_id")]
+    pub game_id: String,
+    #[serde(default)]
+    pub owned_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerGalleryItem {
+    pub asset_id: String,
+    pub display_name: String,
+    pub category: String,
+    pub rarity: u8,
+    pub inventory_count: u32,
+    pub second_archive_count: u32,
+    pub has_locked_anchor: bool,
+    pub locked_count: u32,
+    pub locked_mlb_count: u32,
+    pub hard_protected: bool,
+    #[serde(default)]
+    pub clairvoyance_events: Vec<String>,
+    pub whitelisted_for_high_star_burn: bool,
+    pub keep_maxed_n: u32,
+    pub keep_extra_m: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerGalleryResult {
+    pub account_profile_id: AccountProfileId,
+    pub game_id: String,
+    pub pack_version: Option<String>,
+    pub total_catalog: usize,
+    pub owned_unique: usize,
+    pub total_inventory_scanned: usize,
+    pub total_second_archive_scanned: usize,
+    pub items: Vec<LedgerGalleryItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerUpdateRetentionParams {
+    pub account_profile_id: AccountProfileId,
+    #[serde(default = "default_fgo_game_id")]
+    pub game_id: String,
+    pub asset_id: String,
+    #[serde(default)]
+    pub whitelisted_for_high_star_burn: Option<bool>,
+    #[serde(default)]
+    pub keep_maxed_n: Option<u32>,
+    #[serde(default)]
+    pub keep_extra_m: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerAuditLogsParams {
+    pub account_profile_id: AccountProfileId,
+    #[serde(default = "default_audit_limit")]
+    pub limit: usize,
+}
+
+fn default_audit_limit() -> usize {
+    100
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditLogItemDto {
+    pub audit_id: i64,
+    pub account_profile_id: AccountProfileId,
+    pub session_id: SessionId,
+    pub plugin_id: String,
+    pub event_type: String,
+    pub summary_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_path: Option<String>,
+    pub created_at: i64,
 }

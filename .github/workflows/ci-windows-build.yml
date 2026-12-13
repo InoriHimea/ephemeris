@@ -117,6 +117,7 @@ jobs:
             flutter create --platforms=windows --project-name=ephemeris_windows_client .
           }
           flutter pub get
+          flutter analyze --no-fatal-infos
           flutter build windows --release
           Copy-Item -Recurse -Force build/windows/x64/runner/Release/* ../../dist/windows-x64/
 

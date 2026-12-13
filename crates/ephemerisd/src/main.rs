@@ -1,6 +1,7 @@
 use clap::Parser;
 use core_ipc::IpcEndpoint;
 use ephemerisd::{DaemonConfig, EphemerisDaemon};
+use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -25,6 +26,25 @@ struct Cli {
     /// Log filter directive (e.g. "info", "ephemerisd=debug").
     #[arg(long, default_value = "info")]
     log_level: String,
+
+    /// Persistent SQLite ledger & audit snapshot directory (defaults to `<exe_dir>/ephemeris_data`).
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+}
+
+fn resolve_default_data_dir() -> PathBuf {
+    if let Ok(env_dir) = std::env::var("EPHEMERIS_DATA_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return dir.join("ephemeris_data");
+        }
+    }
+    PathBuf::from("ephemeris_data")
 }
 
 #[tokio::main]
@@ -40,11 +60,17 @@ async fn main() -> anyhow::Result<()> {
         None => IpcEndpoint::default_user_endpoint(),
     };
 
-    tracing::info!(managed = cli.managed, "starting ephemerisd");
+    let data_dir = cli.data_dir.unwrap_or_else(resolve_default_data_dir);
+    tracing::info!(
+        managed = cli.managed,
+        data_dir = %data_dir.display(),
+        "starting ephemerisd"
+    );
 
     let daemon = EphemerisDaemon::new(DaemonConfig {
         endpoint,
         dev_mode: cli.dev_mode,
+        data_dir: Some(data_dir),
         ..Default::default()
     });
 

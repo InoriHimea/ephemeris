@@ -1,7 +1,11 @@
 //! `ephemerisd` JSON-RPC 2.0 server, device discovery, and global event broadcast (`T1-11`).
 
 use crate::cron::CronSpec;
-use crate::live_runner::{capture_device_to_png, inspect_frame_or_device};
+use crate::live_runner::{
+    auto_discover_default_ephpack, build_ledger_gallery, capture_device_to_png,
+    ensure_account_profile, export_inventory_from_ledger, inspect_frame_or_device,
+    scan_live_inventory, LoadedFeaturePack,
+};
 use crate::notify::{send_windows_toast, NotificationMessage, NotifySeverity};
 use crate::session::{SessionError, SessionManager};
 use core_hal::{
@@ -11,14 +15,16 @@ use core_hal::{
 };
 use core_ipc::{
     error_codes, read_frame, write_frame, AdbActionResult, AdbConnectParams, AdbDisconnectParams,
-    AdbPairParams, AdbTcpipParams, AssetsSyncParams, AssetsSyncResult, DaemonPingResult,
-    DaemonShutdownParams, DeviceCaptureParams, IpcEndpoint, IpcListener, IpcStream,
-    PanicStopAllParams, PanicStopAllResult, PanicStopEvent, PreviewSubscribeParams,
-    RpcNotification, RpcRequest, RpcResponse, SessionIdParams, SessionStartParams, SessionSummary,
-    VisionInspectParams, PROTOCOL_VERSION,
+    AdbPairParams, AdbTcpipParams, AssetsSyncParams, AssetsSyncResult, AuditLogItemDto,
+    DaemonPingResult, DaemonShutdownParams, DeviceCaptureParams, InventoryExportParams,
+    InventoryScanParams, IpcEndpoint, IpcListener, IpcStream, LedgerAuditLogsParams,
+    LedgerGalleryParams, LedgerUpdateRetentionParams, PanicStopAllParams, PanicStopAllResult,
+    PanicStopEvent, PreviewSubscribeParams, RpcNotification, RpcRequest, RpcResponse,
+    SessionIdParams, SessionStartParams, SessionSummary, VisionInspectParams, PROTOCOL_VERSION,
 };
 use core_ledger::{
-    now_epoch_ms, AuditEventType, CronSchedule, LedgerStore, OperationKind, PendingActionStatus,
+    now_epoch_ms, ActionPolicy, AuditEventType, CronSchedule, LedgerStore, OperationKind,
+    PendingActionStatus, PolicyScope, RetentionPolicy,
 };
 use core_plugin_host::{load_epkg_file, LoadedEpkg, PluginTrustPolicy};
 use ephemeris_plugin_sdk::{AccountProfileId, ActionId, SessionId};
@@ -379,6 +385,206 @@ async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse 
             },
             Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
         },
+        "inventory.scan" => match serde_json::from_value::<InventoryScanParams>(req.params) {
+            Ok(params) => {
+                match scan_live_inventory(&params, &state.ledger, None, |_, _| {}).await {
+                    Ok(res) => {
+                        let _ = state.ledger.record_audit_log(
+                            &params.account_profile_id,
+                            &SessionId::new(format!("scan-{}", res.snapshot_id)),
+                            "fgo-inventory-scanner",
+                            AuditEventType::ScanCompleted,
+                            &format!(
+                            "盘点完成 [{}:{}] 共 {} 页 / {} 条资产（命中 {}，锁定 {}，未知 {}）",
+                            res.container_id,
+                            res.asset_category,
+                            res.pages_scanned,
+                            res.total_items,
+                            res.matched_count,
+                            res.locked_count,
+                            res.unknown_count
+                        ),
+                            &json!({
+                                "device_uri": params.device_uri,
+                                "single_page": params.single_page,
+                                "max_pages": params.max_pages,
+                            }),
+                            &json!({
+                                "snapshot_id": res.snapshot_id,
+                                "pages_scanned": res.pages_scanned,
+                                "total_items": res.total_items,
+                                "matched_count": res.matched_count,
+                                "locked_count": res.locked_count,
+                                "unknown_count": res.unknown_count,
+                            }),
+                            res.overlay_output_path.as_deref(),
+                            now_epoch_ms(),
+                        );
+                        RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                    }
+                    Err(err) => {
+                        RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                    }
+                }
+            }
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "inventory.export" => match serde_json::from_value::<InventoryExportParams>(req.params) {
+            Ok(mut params) => {
+                if params.output_json_path.is_none() && params.output_csv_path.is_none() {
+                    let exports_dir = state.ledger.data_root().join("exports");
+                    let ts = now_epoch_ms();
+                    params.output_json_path = Some(
+                        exports_dir
+                            .join(format!("{}_{ts}.json", params.account_profile_id.as_str()))
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                    params.output_csv_path = Some(
+                        exports_dir
+                            .join(format!("{}_{ts}.csv", params.account_profile_id.as_str()))
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+                match export_inventory_from_ledger(&params, &state.ledger) {
+                    Ok(res) => {
+                        RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                    }
+                    Err(err) => {
+                        RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                    }
+                }
+            }
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "ledger.gallery" => match serde_json::from_value::<LedgerGalleryParams>(req.params) {
+            Ok(params) => {
+                let fallback_pack = auto_discover_default_ephpack()
+                    .as_deref()
+                    .and_then(|p| LoadedFeaturePack::load(p).ok());
+                match build_ledger_gallery(&params, &state.ledger, fallback_pack.as_ref()) {
+                    Ok(res) => {
+                        RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                    }
+                    Err(err) => {
+                        RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                    }
+                }
+            }
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "ledger.update_retention" => {
+            match serde_json::from_value::<LedgerUpdateRetentionParams>(req.params) {
+                Ok(params) => {
+                    if let Err(e) = ensure_account_profile(
+                        &state.ledger,
+                        &params.account_profile_id,
+                        &params.game_id,
+                        "mumu12://0",
+                    ) {
+                        return RpcResponse::err(
+                            id,
+                            error_codes::INTERNAL_ERROR,
+                            e.to_string(),
+                            None,
+                        );
+                    }
+                    let existing = state
+                        .ledger
+                        .resolve_retention_policy(
+                            &params.account_profile_id,
+                            "craft_essence",
+                            &params.asset_id,
+                        )
+                        .ok()
+                        .flatten();
+                    let action_policy = match params.whitelisted_for_high_star_burn {
+                        Some(true) => ActionPolicy::AllowBurnOverflow,
+                        Some(false) => ActionPolicy::ProtectAlways,
+                        None => existing
+                            .as_ref()
+                            .map(|p| p.action_policy)
+                            .unwrap_or(ActionPolicy::ProtectAlways),
+                    };
+                    let keep_maxed_copies = params
+                        .keep_maxed_n
+                        .or_else(|| existing.as_ref().map(|p| p.keep_maxed_copies))
+                        .unwrap_or(2);
+                    let keep_extra_copies = params
+                        .keep_extra_m
+                        .or_else(|| existing.as_ref().map(|p| p.keep_extra_copies))
+                        .unwrap_or(0);
+                    let policy = RetentionPolicy {
+                        policy_id: format!(
+                            "ov-{}-{}",
+                            params.account_profile_id.as_str(),
+                            params.asset_id
+                        ),
+                        account_profile_id: params.account_profile_id.clone(),
+                        game_id: params.game_id,
+                        scope: PolicyScope::AssetOverride,
+                        target_key: params.asset_id,
+                        action_policy,
+                        keep_maxed_copies,
+                        keep_extra_copies,
+                        require_confirm: true,
+                        updated_at: now_epoch_ms(),
+                    };
+                    match state.ledger.upsert_retention_policy(&policy) {
+                        Ok(()) => {
+                            RpcResponse::ok(id, serde_json::to_value(policy).unwrap_or(Value::Null))
+                        }
+                        Err(e) => {
+                            RpcResponse::err(id, error_codes::INTERNAL_ERROR, e.to_string(), None)
+                        }
+                    }
+                }
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None)
+                }
+            }
+        }
+        "ledger.list_audit_logs" => {
+            let params: LedgerAuditLogsParams =
+                serde_json::from_value(req.params).unwrap_or_else(|_| LedgerAuditLogsParams {
+                    account_profile_id: AccountProfileId::new("acc-main"),
+                    limit: 100,
+                });
+            match state
+                .ledger
+                .list_audit_logs(&params.account_profile_id, params.limit.clamp(1, 500))
+            {
+                Ok(logs) => {
+                    let root = state.ledger.data_root();
+                    let dtos: Vec<AuditLogItemDto> = logs
+                        .into_iter()
+                        .map(|entry| {
+                            let abs_shot = entry.screenshot_relpath.map(|rel| {
+                                let p = PathBuf::from(&rel);
+                                if p.is_absolute() {
+                                    rel
+                                } else {
+                                    root.join(rel).to_string_lossy().into_owned()
+                                }
+                            });
+                            AuditLogItemDto {
+                                audit_id: entry.audit_id,
+                                account_profile_id: entry.account_profile_id,
+                                session_id: entry.session_id,
+                                plugin_id: entry.plugin_id,
+                                event_type: entry.event_type.as_str().to_owned(),
+                                summary_text: entry.summary_text,
+                                screenshot_path: abs_shot,
+                                created_at: entry.created_at,
+                            }
+                        })
+                        .collect();
+                    RpcResponse::ok(id, serde_json::to_value(dtos).unwrap_or(json!([])))
+                }
+                Err(e) => RpcResponse::err(id, error_codes::INTERNAL_ERROR, e.to_string(), None),
+            }
+        }
         "session.start" => match serde_json::from_value::<SessionStartParams>(req.params) {
             Ok(params) => {
                 let start_res = {
@@ -618,6 +824,14 @@ async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse 
                 if let Err(e) = CronSpec::parse(&sched.cron_expr) {
                     return RpcResponse::err(id, error_codes::INVALID_PARAMS, e, None);
                 }
+                if let Err(e) = ensure_account_profile(
+                    &state.ledger,
+                    &sched.account_profile_id,
+                    "game-fgo-cn",
+                    "mumu12://0",
+                ) {
+                    return RpcResponse::err(id, error_codes::INTERNAL_ERROR, e.to_string(), None);
+                }
                 if let Ok(spec) = CronSpec::parse(&sched.cron_expr) {
                     if let Ok(next) = spec.next_run_epoch_ms(chrono::Utc::now(), &sched.timezone) {
                         sched.next_run_at = next;
@@ -635,6 +849,10 @@ async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse 
             Err(e) => RpcResponse::err(id, error_codes::INVALID_PARAMS, e.to_string(), None),
         },
         "cron.list" => match state.ledger.list_enabled_cron_schedules() {
+            Ok(list) => RpcResponse::ok(id, serde_json::to_value(list).unwrap_or(json!([]))),
+            Err(e) => RpcResponse::err(id, error_codes::INTERNAL_ERROR, e.to_string(), None),
+        },
+        "cron.list_all" => match state.ledger.list_all_cron_schedules() {
             Ok(list) => RpcResponse::ok(id, serde_json::to_value(list).unwrap_or(json!([]))),
             Err(e) => RpcResponse::err(id, error_codes::INTERNAL_ERROR, e.to_string(), None),
         },
@@ -736,6 +954,30 @@ async fn run_live_session_worker(
     }
     update_and_emit(&state, &sid, format!("attaching:{}", params.device_uri), 15).await;
 
+    let cfg_override = params
+        .task_chain
+        .first()
+        .map(|t| t.config_override.clone())
+        .unwrap_or(Value::Null);
+    let container_id = cfg_override
+        .get("container_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("inventory")
+        .to_owned();
+    let asset_category = cfg_override
+        .get("asset_category")
+        .and_then(|v| v.as_str())
+        .unwrap_or("servant")
+        .to_owned();
+    let max_pages = cfg_override
+        .get("max_pages")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(40) as u32;
+    let scroll_enabled = cfg_override
+        .get("scroll")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(!is_dry_run);
+
     let audit_rel = format!(
         "audit_snapshots/{}/{}_live_scan.png",
         params.account_profile_id.as_str(),
@@ -743,15 +985,41 @@ async fn run_live_session_worker(
     );
     let audit_abs = state.ledger.data_root().join(&audit_rel);
 
-    let inspect_params = VisionInspectParams {
-        device_uri: Some(params.device_uri.clone()),
-        image_path: None,
+    let scan_params = InventoryScanParams {
+        account_profile_id: params.account_profile_id.clone(),
+        game_id: params.game_id.clone(),
+        device_uri: params.device_uri.clone(),
+        container_id,
+        asset_category,
+        max_pages,
+        single_page: !scroll_enabled,
         pack_path: None,
+        output_json_path: None,
+        output_csv_path: None,
         overlay_output_path: Some(audit_abs.to_string_lossy().into_owned()),
     };
 
+    let state_for_cb = Arc::clone(&state);
+    let sid_for_cb = sid.clone();
     let res = tokio::select! {
-        r = inspect_frame_or_device(&inspect_params) => Some(r),
+        r = scan_live_inventory(
+            &scan_params,
+            &state.ledger,
+            Some(cancel_rx.clone()),
+            move |step, pct| {
+                let st = Arc::clone(&state_for_cb);
+                let sid_c = sid_for_cb.clone();
+                tokio::spawn(async move {
+                    let updated = st.sessions.lock().await.update_progress(&sid_c, step, pct);
+                    if let Some(s) = updated {
+                        let _ = st.events_tx.send(RpcNotification::new(
+                            "event.session_state_changed",
+                            serde_json::to_value(&s).unwrap_or(Value::Null),
+                        ));
+                    }
+                });
+            },
+        ) => Some(r),
         _ = async {
             let mut rx = cancel_rx.clone();
             let _ = rx.changed().await;
@@ -764,15 +1032,16 @@ async fn run_live_session_worker(
 
     match res {
         Some(Ok(report)) => {
-            let mode = if is_dry_run { "dry_run" } else { "live" };
+            let mode = if scroll_enabled {
+                "scroll"
+            } else {
+                "single_page"
+            };
             let step = format!(
-                "scanned:{mode} [{} {}x{} grid={}x{} cells={} matched={} locked={}]",
+                "scanned:{mode} [{} pages={} items={} matched={} locked={}]",
                 report.transport,
-                report.width,
-                report.height,
-                report.cols,
-                report.rows,
-                report.cells.len(),
+                report.pages_scanned,
+                report.total_items,
                 report.matched_count,
                 report.locked_count
             );
@@ -782,17 +1051,17 @@ async fn run_live_session_worker(
                 &plugin_id,
                 AuditEventType::ScanCompleted,
                 &step,
-                &json!({ "device_uri": params.device_uri, "dry_run": is_dry_run }),
+                &json!({ "device_uri": params.device_uri, "dry_run": is_dry_run, "scroll": scroll_enabled }),
                 &json!({
+                    "snapshot_id": report.snapshot_id,
                     "transport": report.transport,
-                    "cols": report.cols,
-                    "rows": report.rows,
-                    "cells": report.cells.len(),
+                    "pages_scanned": report.pages_scanned,
+                    "reached_end": report.reached_end,
+                    "total_items": report.total_items,
                     "matched": report.matched_count,
                     "unknown": report.unknown_count,
                     "locked": report.locked_count,
-                    "capture_ms": report.capture_ms,
-                    "vision_ms": report.vision_ms,
+                    "elapsed_ms": report.elapsed_ms,
                 }),
                 report
                     .overlay_output_path
@@ -952,7 +1221,7 @@ mod tests {
 
         // Observer receives event.panic_stop notification
         let mut saw_panic = false;
-        for _ in 0..8 {
+        for _ in 0..32 {
             let notif = tokio::time::timeout(Duration::from_secs(2), observer.next_notification())
                 .await
                 .unwrap()
