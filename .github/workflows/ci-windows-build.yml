@@ -54,6 +54,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist/windows-x64/docs | Out-Null
           New-Item -ItemType Directory -Force -Path dist/windows-x64/platform-tools | Out-Null
+          New-Item -ItemType Directory -Force -Path dist/windows-x64/assets | Out-Null
           Copy-Item target/release/ephemerisd.exe dist/windows-x64/
           Copy-Item target/release/ephemeris-cli.exe dist/windows-x64/
           Copy-Item target/release/fgo-cn-asset-builder.exe dist/windows-x64/
@@ -61,6 +62,14 @@ jobs:
           Copy-Item LICENSE dist/windows-x64/
           Copy-Item docs/user-guide.md dist/windows-x64/docs/
           Copy-Item docs/plugin-dev-guide.md dist/windows-x64/docs/
+
+      - name: Build bundled FGO CN feature pack (assets/fgo-cn-latest.ephpack)
+        shell: pwsh
+        run: |
+          $iconsCache = Join-Path $env:RUNNER_TEMP "fgo-cn-icons"
+          .\target\release\fgo-cn-asset-builder.exe --fetch-icons --icons-dir $iconsCache --output dist/windows-x64/assets/fgo-cn-latest.ephpack
+          $hash = (Get-FileHash -Path dist/windows-x64/assets/fgo-cn-latest.ephpack -Algorithm SHA256).Hash.ToLower()
+          "$hash  fgo-cn-latest.ephpack" | Out-File -Encoding ascii dist/windows-x64/assets/fgo-cn-latest.ephpack.sha256
 
       - name: Bundle official Android Platform-Tools (adb.exe + USB DLLs)
         shell: pwsh

@@ -4,6 +4,15 @@
 
 ---
 
+## [v1.0.0-rc.5] - 2026-12-13（Windows CI `wasmtime 51` 兼容性修复、Flutter Desktop GUI + 特征包全自动打包发布）
+
+### 修复与工程优化
+- **升级 `wasmtime 27 → 51`（`Cargo.toml`）**：修复 Rust 1.100 Windows MSVC Runner 下 `wasmtime 27` 触发燃料耗尽 Trap 时的 `STATUS_STACK_BUFFER_OVERRUN (0xc0000409)` 异常；精简特性为 `cranelift + runtime + std` 显著缩短编译耗时。
+- **修复 Windows 测试条件编译告警（`crates/ephemerisd/src/server.rs`）**：将 UDS 集成测试模块整体标注 `#[cfg(all(test, unix))]`，消除 Windows CI 下的 `unused_imports` 告警。
+- **完善 Windows CI 全量打包（`.github/workflows/ci-windows-build.yml`）**：Windows Runner 自动构建并内置真实 `assets/fgo-cn-latest.ephpack`（含 4,499 枚全破/灵衣特征）、`platform-tools/adb.exe`、`verify-live-fgo.ps1` 与 Flutter Desktop Windows GUI，并自动同步发布至 GitHub Releases 与 Google Drive。
+
+---
+
 ## [v1.0.0-rc.4] - 2026-12-11（实机 FGO 国服 12/12 100% 识别校准、全破+灵衣特征索引、GitHub 公开建仓与 Flutter GUI CI 发版）
 
 ### 实机视觉校准突破（基于真实 MuMu V6.8.21 FGO 国服灵基一览截图）

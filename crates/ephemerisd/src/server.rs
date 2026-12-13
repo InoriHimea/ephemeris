@@ -810,7 +810,7 @@ async fn run_live_session_worker(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use core_ipc::{
@@ -819,7 +819,6 @@ mod tests {
     use ephemeris_plugin_sdk::AccountProfileId;
     use std::time::Duration;
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn daemon_end_to_end_concurrency_preview_and_panic_stop() {
         let sock = std::path::PathBuf::from(format!("/tmp/eph-d-{}/d.sock", std::process::id()));

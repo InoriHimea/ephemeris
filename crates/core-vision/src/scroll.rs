@@ -26,7 +26,12 @@ pub fn frame_diff_ratio(frame_a: &[u8], frame_b: &[u8], channel_tolerance: u8) -
     }
     let mut changed = 0usize;
     let total = frame_a.len() / 4;
-    for (pa, pb) in frame_a.chunks_exact(4).zip(frame_b.chunks_exact(4)) {
+    for (pa, pb) in frame_a
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(frame_b.as_chunks::<4>().0)
+    {
         if pa[0].abs_diff(pb[0]) > channel_tolerance
             || pa[1].abs_diff(pb[1]) > channel_tolerance
             || pa[2].abs_diff(pb[2]) > channel_tolerance

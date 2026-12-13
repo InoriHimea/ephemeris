@@ -20,9 +20,9 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0-rc.4"
+version = "1.0.0-rc.5"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.97"
 authors = ["Ephemeris Contributors"]
 repository = "https://github.com/ephemeris-project/ephemeris"
 license = "AGPL-3.0-only"
@@ -58,7 +58,7 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
-wasmtime = "27"
+wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime", "std", "wat"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 zstd = "0.13"
 windows-sys = { version = "0.59", features = [
