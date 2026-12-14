@@ -66,6 +66,12 @@ impl MuMu12Config {
     }
 }
 
+/// Process-wide sticky flag: once MuMu V6 `nx_device` rejects `nemu_ipc` touch injection (e.g.
+/// `nemu_input_event_touch_up` error code 2), all subsequent `MuMu12Driver` instances skip the
+/// broken IPC touch path and go straight to reliable ADB input so zero taps are ever dropped.
+#[cfg(target_os = "windows")]
+static MUMU_GLOBAL_PREFER_ADB_INPUT: AtomicBool = AtomicBool::new(false);
+
 /// MuMu 12 IPC driver handle (hybrid zero-copy `nemu_capture_display` with automatic reconnect
 /// and ADB `screencap` / `input` fallback for MuMu 12 v3/v4/v5/v6 compatibility).
 pub struct MuMu12Driver {
@@ -90,7 +96,9 @@ impl MuMu12Driver {
                 config,
                 viewport,
                 adb_fallback_port: default_adb_port,
-                prefer_adb_input: AtomicBool::new(false),
+                prefer_adb_input: AtomicBool::new(
+                    MUMU_GLOBAL_PREFER_ADB_INPUT.load(Ordering::Relaxed),
+                ),
                 ipc_handle: std::sync::Mutex::new(Some(ipc)),
             })
         }
@@ -282,12 +290,17 @@ impl DeviceDriver for MuMu12Driver {
                     .and_then(|g| g.as_ref().map(|s| s.touch_up()))
                     .transpose()
                     .is_ok();
-                if !up_ok {
-                    self.prefer_adb_input.store(true, Ordering::Relaxed);
+                if up_ok {
+                    return Ok(());
                 }
-                return Ok(());
+                // MuMu V6 `nx_device` returns error code 2 on `touch_up` and ignores the tap:
+                // persist ADB input mode and immediately execute this tap via ADB so it is never lost!
+                self.prefer_adb_input.store(true, Ordering::Relaxed);
+                MUMU_GLOBAL_PREFER_ADB_INPUT.store(true, Ordering::Relaxed);
+                return self.adb_tap_physical(phys.x as i32, phys.y as i32).await;
             }
             self.prefer_adb_input.store(true, Ordering::Relaxed);
+            MUMU_GLOBAL_PREFER_ADB_INPUT.store(true, Ordering::Relaxed);
             return self.adb_tap_physical(phys.x as i32, phys.y as i32).await;
         }
         #[cfg(not(target_os = "windows"))]
@@ -331,6 +344,7 @@ impl DeviceDriver for MuMu12Driver {
                 .is_ok();
             if !down_ok {
                 self.prefer_adb_input.store(true, Ordering::Relaxed);
+                MUMU_GLOBAL_PREFER_ADB_INPUT.store(true, Ordering::Relaxed);
                 return self
                     .adb_swipe_physical(
                         p0.x as i32,
@@ -371,6 +385,7 @@ impl DeviceDriver for MuMu12Driver {
                 // MuMu V6 `nx_device` may return code 2 on legacy `touch_up` even after the
                 // drag completed; switch subsequent inputs to reliable ADB `input swipe`.
                 self.prefer_adb_input.store(true, Ordering::Relaxed);
+                MUMU_GLOBAL_PREFER_ADB_INPUT.store(true, Ordering::Relaxed);
             }
             return Ok(());
         }

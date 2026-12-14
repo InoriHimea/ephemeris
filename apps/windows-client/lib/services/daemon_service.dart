@@ -975,13 +975,16 @@ class DaemonService extends ChangeNotifier {
     for (final c in cellsRaw.whereType<Map<String, dynamic>>()) {
       final isUnknown = (c['is_unknown'] as bool?) ?? true;
       final isLocked = (c['is_locked'] as bool?) ?? false;
+      final isSelected = (c['is_selected'] as bool?) ?? false;
+      final category = c['asset_category'] as String?;
+      final isUiAnchor = category == 'ui_anchor';
       final conf = (c['confidence'] as num?)?.toDouble() ?? 0.0;
       final margin = (c['margin'] as num?)?.toDouble() ?? 0.0;
       final assetId = (c['asset_id'] as String?) ?? '__unknown__';
       final name = (c['display_name'] as String?) ?? assetId;
-      final colorArgb = isUnknown
-          ? 0xFFEF4444
-          : (isLocked ? 0xFFF59E0B : 0xFF22C55E);
+      final colorArgb = isUiAnchor
+          ? (isSelected ? 0xFF10B981 : 0xFF06B6D4)
+          : (isUnknown ? 0xFFEF4444 : (isLocked ? 0xFFF59E0B : 0xFF22C55E));
       boxes.add(
         RoiBoxModel(
           x: (c['bounds_x'] as num?)?.toDouble() ?? 0.0,
@@ -989,9 +992,11 @@ class DaemonService extends ChangeNotifier {
           width: (c['bounds_width'] as num?)?.toDouble() ?? 0.0,
           height: (c['bounds_height'] as num?)?.toDouble() ?? 0.0,
           assetId: assetId,
-          label: isUnknown
-              ? '__unknown__ FAIL-CLOSED'
-              : '$name ${(conf * 100).toStringAsFixed(1)}%${isLocked ? ' 🔒' : ''}',
+          label: isUiAnchor
+              ? name
+              : (isUnknown
+                  ? '__unknown__ FAIL-CLOSED'
+                  : '$name ${(conf * 100).toStringAsFixed(1)}%${isLocked ? ' 🔒' : ''}'),
           colorArgb: colorArgb,
           confidence: conf,
           margin: margin,
@@ -1015,6 +1020,7 @@ class DaemonService extends ChangeNotifier {
       matchedCount: (res['matched_count'] as num?)?.toInt() ?? 0,
       unknownCount: (res['unknown_count'] as num?)?.toInt() ?? 0,
       lockedCount: (res['locked_count'] as num?)?.toInt() ?? 0,
+      screenState: res['screen_state'] as String?,
       headerCurrentCount: (res['header_current_count'] as num?)?.toInt(),
       headerCapacityLimit: (res['header_capacity_limit'] as num?)?.toInt(),
       packLoaded: res['pack_loaded'] as String?,

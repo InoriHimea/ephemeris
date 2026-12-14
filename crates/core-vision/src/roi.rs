@@ -253,17 +253,22 @@ pub fn detect_fgo_screen_state(rgba: &[u8], width: u32, height: u32) -> FgoUiScr
     let w1 = tab_warmth(1);
     let w2 = tab_warmth(2);
 
-    // Check Second Archive right sidebar (`保管室→所持` at (1730,350) vs `所持→保管室` at (1730,550))
-    let (top_r, _, top_b) = sample_avg_rgb(1730, 350, 12);
-    let (mid_r, _, mid_b) = sample_avg_rgb(1730, 550, 12);
-    let top_warm = top_r - top_b > 55.0;
-    let top_cool = top_b - top_r > 55.0;
-    let mid_warm = mid_r - mid_b > 55.0;
-    let mid_cool = mid_b - mid_r > 55.0;
+    // Check Second Archive right sidebar (`保管室→所持` at y=350 vs `所持→保管室` at y=550)
+    // Sample BOTH left (x=1640) and right (x=1820) ends of each button AND verify Tab 2 (`指令纹章`)
+    // is absent (`|w2| < 80`) so 6-column Inventory servant portraits in Col 5 can NEVER false-trigger!
+    let (tl_r, _, tl_b) = sample_avg_rgb(1640, 350, 8);
+    let (tr_r, _, tr_b) = sample_avg_rgb(1820, 350, 8);
+    let (ml_r, _, ml_b) = sample_avg_rgb(1640, 550, 8);
+    let (mr_r, _, mr_b) = sample_avg_rgb(1820, 550, 8);
+    let top_warm = (tl_r - tl_b) > 75.0 && (tr_r - tr_b) > 75.0;
+    let top_cool = (tl_b - tl_r) > 75.0 && (tr_b - tr_r) > 75.0;
+    let mid_warm = (ml_r - ml_b) > 75.0 && (mr_r - mr_b) > 75.0;
+    let mid_cool = (ml_b - ml_r) > 75.0 && (mr_b - mr_r) > 75.0;
     let has_sa_toggle_pair = (top_warm && mid_cool) || (top_cool && mid_warm);
+    let tab2_absent = w2.abs() < 80.0;
 
     let has_active_tab_01 = w0 > 55.0 || w1 > 55.0;
-    if has_active_tab_01 && has_sa_toggle_pair {
+    if has_active_tab_01 && tab2_absent && has_sa_toggle_pair {
         let active_tab = if w1 > w0 { 1 } else { 0 };
         let sa_cap = parse_tab_counter_in_rect(rgba, width, 1580, 1880, 850, 922);
         return FgoUiScreenState::SecondArchive {
@@ -798,8 +803,8 @@ mod tests {
         let mut sa = vec![40u8; 1920 * 1080 * 4];
         paint_full(&mut sa, 60, 145, 180, 30, [230, 130, 40, 255]);
         paint_full(&mut sa, 340, 145, 180, 30, [40, 120, 190, 255]);
-        paint_full(&mut sa, 1700, 330, 60, 40, [225, 125, 80, 255]);
-        paint_full(&mut sa, 1700, 530, 60, 40, [45, 118, 165, 255]);
+        paint_full(&mut sa, 1610, 330, 240, 40, [235, 140, 35, 255]);
+        paint_full(&mut sa, 1610, 530, 240, 40, [35, 125, 215, 255]);
         assert!(matches!(
             detect_fgo_screen_state(&sa, 1920, 1080),
             FgoUiScreenState::SecondArchive {

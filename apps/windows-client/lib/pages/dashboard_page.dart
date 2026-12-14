@@ -345,7 +345,8 @@ class _DashboardPageState extends State<DashboardPage> {
                           ),
                           subtitle: Text(
                             inspect != null
-                                ? '网格 ${inspect.cols}×${inspect.rows} · 命中 ${inspect.matchedCount} · 未知 ${inspect.unknownCount} · 锁定 ${inspect.lockedCount}'
+                                ? '${inspect.screenState != null ? '场景: ${inspect.screenState} · ' : ''}'
+                                    '${(inspect.cols == 0 && inspect.rows == 0) ? 'UI 热区 ${inspect.boxes.length} 个' : '网格 ${inspect.cols}×${inspect.rows} · 命中 ${inspect.matchedCount} · 未知 ${inspect.unknownCount} · 锁定 ${inspect.lockedCount}'}'
                                     '${(inspect.headerCurrentCount != null && inspect.headerCapacityLimit != null) ? ' · 实时容量 ${inspect.headerCurrentCount}/${inspect.headerCapacityLimit}' : ''}'
                                     ' · 耗时 ${inspect.visionMs}ms · 更新 ${_formatClock(inspect.capturedAt)}'
                                 : '开启自动刷新或点击「实机截屏识别」查看实时画面与 ROI 识别框',
@@ -437,7 +438,9 @@ class _DashboardPageState extends State<DashboardPage> {
                         Padding(
                           padding: const EdgeInsets.all(12),
                           child: Text(
-                            '当前页识别明细 (${inspect?.boxes.length ?? 0})',
+                            (inspect != null && inspect.cols == 0 && inspect.rows == 0)
+                                ? '当前场景 UI 热区 (${inspect.boxes.length})'
+                                : '当前页识别明细 (${inspect?.boxes.length ?? 0})',
                             style: const TextStyle(fontWeight: FontWeight.w600),
                           ),
                         ),
@@ -459,18 +462,34 @@ class _DashboardPageState extends State<DashboardPage> {
                                   separatorBuilder: (_, __) => const Divider(height: 1),
                                   itemBuilder: (context, idx) {
                                     final b = inspect.boxes[idx];
+                                    final isUi = b.assetId.startsWith('ui:');
+                                    final cx = (b.x + b.width * 0.5).round();
+                                    final cy = (b.y + b.height * 0.5).round();
                                     return ListTile(
                                       dense: true,
-                                      leading: CardPortraitAvatar(
-                                        iconPath: b.iconPath,
-                                        faceUrl: b.faceUrl,
-                                        isUnknown: b.isUnknown,
-                                        size: 36,
-                                      ),
+                                      leading: isUi
+                                          ? CircleAvatar(
+                                              radius: 18,
+                                              backgroundColor:
+                                                  Color(b.colorArgb).withValues(alpha: 0.16),
+                                              child: Icon(
+                                                Icons.my_location,
+                                                size: 18,
+                                                color: Color(b.colorArgb),
+                                              ),
+                                            )
+                                          : CardPortraitAvatar(
+                                              iconPath: b.iconPath,
+                                              faceUrl: b.faceUrl,
+                                              isUnknown: b.isUnknown,
+                                              size: 36,
+                                            ),
                                       trailing: Icon(
-                                        b.isUnknown
-                                            ? Icons.warning_amber
-                                            : (b.isLocked ? Icons.lock : Icons.check_circle),
+                                        isUi
+                                            ? Icons.touch_app_outlined
+                                            : (b.isUnknown
+                                                ? Icons.warning_amber
+                                                : (b.isLocked ? Icons.lock : Icons.check_circle)),
                                         size: 16,
                                         color: Color(b.colorArgb),
                                       ),
@@ -481,7 +500,9 @@ class _DashboardPageState extends State<DashboardPage> {
                                         style: const TextStyle(fontSize: 12),
                                       ),
                                       subtitle: Text(
-                                        '${b.assetId} · margin=${b.margin.toStringAsFixed(3)}',
+                                        isUi
+                                            ? '点击中心 ($cx, $cy) · ${b.width.round()}×${b.height.round()}'
+                                            : '${b.assetId} · margin=${b.margin.toStringAsFixed(3)}',
                                         style: const TextStyle(fontSize: 11),
                                       ),
                                     );

@@ -85,21 +85,28 @@ pub fn viewport_diff_ratio(
     changed as f32 / total.max(1) as f32
 }
 
-/// Estimates the vertical center `y` of FGO CN's bright silver/white scrollbar thumb around
-/// horizontal track center `track_x` (`1857` for `灵基一览`, `1522` for `灵基保管室`) on `1920x1080`.
-pub fn estimate_scrollbar_thumb_y_at_x(
+/// Estimates the vertical center `y` of a bright silver/white scrollbar thumb around horizontal
+/// track center `track_x` restricted to vertical scan range `[y_min, y_max)` on `1920x1080`.
+/// Use `y_min = 145, y_max = 885` for the `筛选设定` modal (`track_x = 1706`) so the bright white
+/// `决定` pill button at `y = 915..985` is never mistaken for the scrollbar thumb.
+pub fn estimate_scrollbar_thumb_y_in_range(
     rgba: &[u8],
     width: u32,
     height: u32,
     track_x: u32,
+    y_min: u32,
+    y_max: u32,
 ) -> Option<f32> {
     if width < 1900 || height < 1060 || rgba.len() != (width as usize) * (height as usize) * 4 {
         return None;
     }
     let x0 = track_x.saturating_sub(19);
     let x1 = (track_x + 19).min(width);
-    let y0 = 245u32;
-    let y1 = 1045u32.min(height);
+    let y0 = y_min.min(height);
+    let y1 = y_max.min(height);
+    if y1 <= y0 + 10 {
+        return None;
+    }
 
     let mut weighted_y = 0.0f64;
     let mut weight_sum = 0.0f64;
@@ -131,6 +138,17 @@ pub fn estimate_scrollbar_thumb_y_at_x(
     } else {
         None
     }
+}
+
+/// Estimates the vertical center `y` of FGO CN's bright silver/white scrollbar thumb around
+/// horizontal track center `track_x` (`1857` for `灵基一览`, `1522` for `灵基保管室`) on `1920x1080`.
+pub fn estimate_scrollbar_thumb_y_at_x(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    track_x: u32,
+) -> Option<f32> {
+    estimate_scrollbar_thumb_y_in_range(rgba, width, height, track_x, 245, 1045)
 }
 
 /// Estimates the vertical center `y` of FGO CN's bright silver/white right-edge scrollbar thumb

@@ -18,10 +18,10 @@ use core_ledger::{now_epoch_ms, AccountProfile, ActionPolicy, LedgerStore, Polic
 use core_vision::{
     compute_center_dhash64, compute_dynamic_scan_max_pages, crop_and_resize_rgba,
     decode_features_bin, detect_active_tab_capacity, detect_fgo_screen_state,
-    estimate_scrollbar_thumb_y_at_x, extract_center_embedding_128, inspect_card_rois,
-    viewport_diff_ratio, CellRowSignature, FeatureIndex, FgoUiScreenState, GridSegmenter,
-    ScrollDeduplicator, CARD_NORM_HEIGHT, CARD_NORM_WIDTH, FGO_GRID_VIEWPORT,
-    FGO_SECOND_ARCHIVE_VIEWPORT, SCROLL_END_HOLD_MS,
+    estimate_scrollbar_thumb_y_at_x, estimate_scrollbar_thumb_y_in_range,
+    extract_center_embedding_128, inspect_card_rois, viewport_diff_ratio, CellRowSignature,
+    FeatureIndex, FgoUiScreenState, GridSegmenter, ScrollDeduplicator, CARD_NORM_HEIGHT,
+    CARD_NORM_WIDTH, FGO_GRID_VIEWPORT, FGO_SECOND_ARCHIVE_VIEWPORT, SCROLL_END_HOLD_MS,
 };
 use ephemeris_plugin_sdk::{
     AssetRecord, CatalogEntry, LogicalPoint, LogicalRect, UNKNOWN_ASSET_ID,
@@ -378,6 +378,7 @@ struct AnalyzedPage {
     width: u32,
     height: u32,
     layout: &'static str,
+    screen_state_label: String,
     cols: usize,
     rows: usize,
     dropped_partial_rows: usize,
@@ -392,6 +393,96 @@ struct AnalyzedPage {
     vision_ms: u64,
 }
 
+fn format_fgo_screen_state_label(state: FgoUiScreenState) -> String {
+    let tab_name = |t: usize| match t {
+        0 => "从者",
+        1 => "概念礼装",
+        2 => "指令纹章",
+        _ => "未知页签",
+    };
+    match state {
+        FgoUiScreenState::FormationMenu => "编制菜单".to_owned(),
+        FgoUiScreenState::Inventory { active_tab } => {
+            format!("灵基一览 · {}", tab_name(active_tab))
+        }
+        FgoUiScreenState::SecondArchive {
+            active_tab,
+            showing_archive_contents,
+            ..
+        } => format!(
+            "灵基保管室({}) · {}",
+            if showing_archive_contents {
+                "保管室内容"
+            } else {
+                "所持→保管室"
+            },
+            tab_name(active_tab)
+        ),
+        FgoUiScreenState::FilterDialog => "筛选设定弹窗".to_owned(),
+        FgoUiScreenState::Unknown => "通用/未知界面".to_owned(),
+    }
+}
+
+fn make_ui_anchor_cell(
+    idx: usize,
+    id: &str,
+    name: String,
+    bounds: LogicalRect,
+    is_selected: bool,
+) -> InspectedCellSummary {
+    InspectedCellSummary {
+        cell_index: idx,
+        row: 0,
+        col: idx,
+        asset_id: format!("ui:{id}"),
+        display_name: Some(name),
+        asset_category: Some("ui_anchor".to_owned()),
+        rarity: 0,
+        hard_protected: false,
+        bounds_x: bounds.x,
+        bounds_y: bounds.y,
+        bounds_width: bounds.width,
+        bounds_height: bounds.height,
+        confidence: 1.0,
+        margin: 1.0,
+        is_unknown: false,
+        is_locked: false,
+        is_mlb: false,
+        is_selected,
+        is_dimmed: false,
+        gold_star_detected: false,
+        icon_path: None,
+        face_url: None,
+    }
+}
+
+/// Samples the upper-left interior of an FGO CN Filter modal option button (`从者`/`经验值`/`芙芙`).
+/// Returns `(Some(true), rgb)` if bright white selected, `(Some(false), rgb)` if blue unselected.
+fn sample_filter_button_state(
+    frame: &RgbaFrame,
+    pt: LogicalPoint,
+) -> (Option<bool>, (i32, i32, i32)) {
+    let sx = (pt.x - 100.0).round().clamp(0.0, 1919.0) as u32;
+    let sy = (pt.y - 30.0).round().clamp(0.0, 1079.0) as u32;
+    let idx = ((sy * frame.width + sx) * 4) as usize;
+    if idx + 2 >= frame.data.len() {
+        return (None, (0, 0, 0));
+    }
+    let (r, g, b) = (
+        frame.data[idx] as i32,
+        frame.data[idx + 1] as i32,
+        frame.data[idx + 2] as i32,
+    );
+    let state = if r > 185 && g > 185 && b > 180 {
+        Some(true)
+    } else if b - r > 45 {
+        Some(false)
+    } else {
+        None
+    };
+    (state, (r, g, b))
+}
+
 fn analyze_rgba_frame(
     frame: &RgbaFrame,
     loaded_pack: Option<&LoadedFeaturePack>,
@@ -402,6 +493,155 @@ fn analyze_rgba_frame(
     let cal = ViewportCalibrator::calibrate_frame(frame)?;
     let norm = ViewportCalibrator::normalize_frame_to_1080p(frame, &cal.transform)?;
     let screen_state = detect_fgo_screen_state(&norm.data, norm.width, norm.height);
+    let screen_state_label = format_fgo_screen_state_label(screen_state);
+
+    // Scene-aware ROI display: on non-grid UI screens (`FormationMenu`, `FilterDialog`), show the
+    // actual calibrated interactive UI anchors instead of running card grid segmentation over menus.
+    if matches!(
+        screen_state,
+        FgoUiScreenState::FormationMenu | FgoUiScreenState::FilterDialog
+    ) {
+        let mut anchors: Vec<InspectedCellSummary> = Vec::new();
+        let mut overlay = render_overlay.then(|| norm.clone());
+        match screen_state {
+            FgoUiScreenState::FormationMenu => {
+                let defs = [
+                    (
+                        "back",
+                        "关闭返回",
+                        LogicalRect::new(28.0, 14.0, 224.0, 88.0),
+                        false,
+                    ),
+                    (
+                        "party",
+                        "队伍编制",
+                        LogicalRect::new(1020.0, 180.0, 810.0, 156.0),
+                        false,
+                    ),
+                    (
+                        "support",
+                        "助战编制",
+                        LogicalRect::new(1020.0, 405.0, 810.0, 156.0),
+                        false,
+                    ),
+                    (
+                        "inventory",
+                        "灵基一览",
+                        LogicalRect::new(1020.0, 631.0, 810.0, 156.0),
+                        false,
+                    ),
+                    (
+                        "second_archive",
+                        "灵基保管室",
+                        LogicalRect::new(1020.0, 856.0, 620.0, 156.0),
+                        false,
+                    ),
+                ];
+                for (i, (id, name, rect, sel)) in defs.into_iter().enumerate() {
+                    if let Some(ref mut ov) = overlay {
+                        draw_rect(ov, rect, [0, 220, 140, 255], 3);
+                    }
+                    anchors.push(make_ui_anchor_cell(i, id, name.to_owned(), rect, sel));
+                }
+            }
+            FgoUiScreenState::FilterDialog => {
+                let thumb_y = estimate_scrollbar_thumb_y_in_range(
+                    &norm.data,
+                    norm.width,
+                    norm.height,
+                    1706,
+                    145,
+                    885,
+                );
+                let mut defs: Vec<(&str, String, LogicalRect, bool)> = vec![
+                    (
+                        "filter_reset",
+                        "回到初始设定".to_owned(),
+                        LogicalRect::new(172.0, 912.0, 330.0, 78.0),
+                        false,
+                    ),
+                    (
+                        "filter_all",
+                        "全选".to_owned(),
+                        LogicalRect::new(524.0, 912.0, 330.0, 78.0),
+                        false,
+                    ),
+                    (
+                        "filter_cancel",
+                        "取消".to_owned(),
+                        LogicalRect::new(1064.0, 912.0, 330.0, 78.0),
+                        false,
+                    ),
+                    (
+                        "filter_confirm",
+                        "决定".to_owned(),
+                        LogicalRect::new(1416.0, 912.0, 330.0, 78.0),
+                        false,
+                    ),
+                ];
+                if let Some(ty) = thumb_y {
+                    defs.push((
+                        "filter_scrollbar",
+                        format!("滚动条滑块 y={ty:.0}"),
+                        LogicalRect::new(1682.0, (ty - 46.0).clamp(145.0, 800.0), 48.0, 92.0),
+                        false,
+                    ));
+                    if (335.0..=415.0).contains(&ty) {
+                        for (id, label, pt) in [
+                            ("kind_servant", "种类:从者", PT_FILTER_KIND_SERVANT),
+                            ("kind_exp", "种类:经验值", PT_FILTER_KIND_EXP),
+                            ("kind_fou", "种类:芙芙", PT_FILTER_KIND_FOU),
+                        ] {
+                            let (sel_opt, _) = sample_filter_button_state(&norm, pt);
+                            let tag = match sel_opt {
+                                Some(true) => format!("{label}[已选中]"),
+                                Some(false) => format!("{label}[未选]"),
+                                None => label.to_owned(),
+                            };
+                            defs.push((
+                                id,
+                                tag,
+                                LogicalRect::new(pt.x - 140.0, pt.y - 42.0, 280.0, 84.0),
+                                sel_opt == Some(true),
+                            ));
+                        }
+                    }
+                }
+                for (i, (id, name, rect, sel)) in defs.into_iter().enumerate() {
+                    if let Some(ref mut ov) = overlay {
+                        let color = if sel {
+                            [0, 220, 90, 255]
+                        } else {
+                            [0, 200, 255, 255]
+                        };
+                        draw_rect(ov, rect, color, 3);
+                    }
+                    anchors.push(make_ui_anchor_cell(i, id, name, rect, sel));
+                }
+            }
+            _ => {}
+        }
+        let matched_count = anchors.len();
+        return Ok(AnalyzedPage {
+            width: frame.width,
+            height: frame.height,
+            layout: layout_label(cal.layout),
+            screen_state_label,
+            cols: 0,
+            rows: 0,
+            dropped_partial_rows: 0,
+            norm_frame: norm,
+            overlay_frame: overlay,
+            cells: anchors,
+            matched_count,
+            unknown_count: 0,
+            locked_count: 0,
+            header_current_count: None,
+            header_capacity_limit: None,
+            vision_ms: t_vis.elapsed().as_millis() as u64,
+        });
+    }
+
     let active_viewport = match screen_state {
         FgoUiScreenState::SecondArchive { .. } => FGO_SECOND_ARCHIVE_VIEWPORT,
         _ => FGO_GRID_VIEWPORT,
@@ -597,6 +837,7 @@ fn analyze_rgba_frame(
         width: frame.width,
         height: frame.height,
         layout: layout_label(cal.layout),
+        screen_state_label,
         cols: segmented.layout.cols,
         rows: segmented.layout.rows,
         dropped_partial_rows: segmented.layout.dropped_partial_rows,
@@ -693,6 +934,7 @@ pub async fn inspect_frame_or_device(params: &VisionInspectParams) -> Result<Vis
         matched_count: analyzed.matched_count,
         unknown_count: analyzed.unknown_count,
         locked_count: analyzed.locked_count,
+        screen_state: Some(analyzed.screen_state_label),
         header_current_count: analyzed.header_current_count,
         header_capacity_limit: analyzed.header_capacity_limit,
         overlay_output_path: overlay_saved,
@@ -1041,70 +1283,62 @@ where
     }
 
     on_progress("filter:打开游戏内「筛选」并设为仅从者".to_owned(), 3);
-    log_info(
-        "filter",
-        format!(
-            "点击「筛选」({:.0}, {:.0}) 打开筛选设定弹窗",
-            PT_FILTER_OPEN.x, PT_FILTER_OPEN.y
-        ),
-    );
-    driver.tap(PT_FILTER_OPEN, tap_hold).await?;
-    if wait_for_settle {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    if is_cancelled() {
-        anyhow::bail!("filter cancelled by stop/panic-stop");
-    }
-
-    let modal_norm = capture_norm().await?;
-    let modal_state =
-        detect_fgo_screen_state(&modal_norm.data, modal_norm.width, modal_norm.height);
-    if !matches!(modal_state, FgoUiScreenState::FilterDialog) {
+    let mut modal_norm = init;
+    let mut opened = false;
+    for open_try in 0..2u32 {
+        log_info(
+            "filter",
+            format!(
+                "点击「筛选」({:.0}, {:.0}) 打开筛选设定弹窗 (尝试 {}/2)",
+                PT_FILTER_OPEN.x,
+                PT_FILTER_OPEN.y,
+                open_try + 1
+            ),
+        );
+        driver.tap(PT_FILTER_OPEN, tap_hold).await?;
+        if wait_for_settle {
+            tokio::time::sleep(Duration::from_millis(550)).await;
+        }
+        if is_cancelled() {
+            anyhow::bail!("filter cancelled by stop/panic-stop");
+        }
+        modal_norm = capture_norm().await?;
+        let modal_state =
+            detect_fgo_screen_state(&modal_norm.data, modal_norm.width, modal_norm.height);
+        if matches!(modal_state, FgoUiScreenState::FilterDialog) {
+            opened = true;
+            break;
+        }
         log_warn(
             "filter",
-            format!("点击筛选后未检测到 FilterDialog（当前={modal_state:?}），跳过筛选操作"),
+            format!(
+                "点击筛选第 {} 次后未检测到 FilterDialog（当前={modal_state:?}）",
+                open_try + 1
+            ),
         );
+    }
+    if !opened {
+        log_warn("filter", "未能打开筛选设定弹窗，跳过本次筛选操作");
         return Ok(());
     }
 
-    // Selected button interior corner `(x - 100, y - 30)` is bright white (R,G,B > 185);
-    // unselected is blue (B > R + 45).
-    let sample_btn = |frame: &RgbaFrame, pt: LogicalPoint| -> (Option<bool>, (i32, i32, i32)) {
-        let sx = (pt.x - 100.0).round().clamp(0.0, 1919.0) as u32;
-        let sy = (pt.y - 30.0).round().clamp(0.0, 1079.0) as u32;
-        let idx = ((sy * frame.width + sx) * 4) as usize;
-        if idx + 2 >= frame.data.len() {
-            return (None, (0, 0, 0));
-        }
-        let (r, g, b) = (
-            frame.data[idx] as i32,
-            frame.data[idx + 1] as i32,
-            frame.data[idx + 2] as i32,
-        );
-        let state = if r > 185 && g > 185 && b > 180 {
-            Some(true)
-        } else if b - r > 45 {
-            Some(false)
-        } else {
-            None
-        };
-        (state, (r, g, b))
-    };
-
-    // Drag the Filter modal's right scrollbar from its current thumb Y down to y=369 to expose `种类: 从者 / 经验值 / 芙芙`
-    let modal_thumb = estimate_scrollbar_thumb_y_at_x(
+    // Read the modal scrollbar strictly within `y = 145..885` so the white `决定` button (`y=915..985`)
+    // is NEVER mistaken for the scrollbar thumb!
+    let modal_thumb = estimate_scrollbar_thumb_y_in_range(
         &modal_norm.data,
         modal_norm.width,
         modal_norm.height,
         1706,
+        145,
+        885,
     );
     let drag_start_y = modal_thumb
         .unwrap_or(PT_FILTER_SCROLL_START.y)
-        .clamp(160.0, 350.0);
+        .clamp(160.0, 340.0);
     log_info(
         "filter",
         format!(
-            "拖拽筛选弹窗滚动条 ({:.0}, {:.0}) -> ({:.0}, {:.0})（当前 thumb={:?}）",
+            "拖拽筛选弹窗滚动条 ({:.0}, {:.0}) -> ({:.0}, {:.0})（实测 thumb={:?}）",
             PT_FILTER_SCROLL_START.x,
             drag_start_y,
             PT_FILTER_SCROLL_END.x,
@@ -1117,56 +1351,66 @@ where
             LogicalPoint::new(PT_FILTER_SCROLL_START.x, drag_start_y),
             PT_FILTER_SCROLL_END,
             SwipeOptions {
-                duration_ms: 360,
+                duration_ms: 380,
                 end_hold_ms: 140,
                 steps: 18,
             },
         )
         .await?;
     if wait_for_settle {
-        tokio::time::sleep(Duration::from_millis(380)).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
     }
     if is_cancelled() {
         anyhow::bail!("filter cancelled by stop/panic-stop");
     }
 
     let mut scrolled = capture_norm().await?;
-    let mut after_thumb =
-        estimate_scrollbar_thumb_y_at_x(&scrolled.data, scrolled.width, scrolled.height, 1706);
-    // If thumb fell short of ~368px (e.g. Unity ScrollRect absorbed initial touch), nudge downward once
-    if let Some(ty) = after_thumb {
-        if ty < 345.0 {
-            log_info(
-                "filter",
-                format!("筛选滚动条当前 y={ty:.1} 尚未到达种类区 (~369)，补滑一次"),
-            );
-            driver
-                .swipe(
-                    LogicalPoint::new(PT_FILTER_SCROLL_START.x, ty.clamp(180.0, 345.0)),
-                    PT_FILTER_SCROLL_END,
-                    SwipeOptions {
-                        duration_ms: 320,
-                        end_hold_ms: 140,
-                        steps: 16,
-                    },
-                )
-                .await?;
-            if wait_for_settle {
-                tokio::time::sleep(Duration::from_millis(380)).await;
-            }
-            scrolled = capture_norm().await?;
-            after_thumb = estimate_scrollbar_thumb_y_at_x(
-                &scrolled.data,
-                scrolled.width,
-                scrolled.height,
-                1706,
-            );
+    let mut after_thumb = estimate_scrollbar_thumb_y_in_range(
+        &scrolled.data,
+        scrolled.width,
+        scrolled.height,
+        1706,
+        145,
+        885,
+    );
+    // If thin scrollbar drag didn't reach `y ≈ 369` (e.g. ADB swipe velocity or narrow thumb hit),
+    // nudge by dragging the modal interior upward as a reliable fallback.
+    if after_thumb.is_none_or(|ty| ty < 345.0) {
+        log_info(
+            "filter",
+            format!(
+                "筛选滚动条当前 {:?} 尚未到达种类区 (~369)，使用内容区上滑补调",
+                after_thumb
+            ),
+        );
+        driver
+            .swipe(
+                LogicalPoint::new(960.0, 760.0),
+                LogicalPoint::new(960.0, 360.0),
+                SwipeOptions {
+                    duration_ms: 420,
+                    end_hold_ms: 140,
+                    steps: 18,
+                },
+            )
+            .await?;
+        if wait_for_settle {
+            tokio::time::sleep(Duration::from_millis(400)).await;
         }
+        scrolled = capture_norm().await?;
+        after_thumb = estimate_scrollbar_thumb_y_in_range(
+            &scrolled.data,
+            scrolled.width,
+            scrolled.height,
+            1706,
+            145,
+            885,
+        );
     }
 
-    let (svt_sel, svt_rgb) = sample_btn(&scrolled, PT_FILTER_KIND_SERVANT);
-    let (exp_sel, exp_rgb) = sample_btn(&scrolled, PT_FILTER_KIND_EXP);
-    let (fou_sel, fou_rgb) = sample_btn(&scrolled, PT_FILTER_KIND_FOU);
+    let (svt_sel, svt_rgb) = sample_filter_button_state(&scrolled, PT_FILTER_KIND_SERVANT);
+    let (exp_sel, exp_rgb) = sample_filter_button_state(&scrolled, PT_FILTER_KIND_EXP);
+    let (fou_sel, fou_rgb) = sample_filter_button_state(&scrolled, PT_FILTER_KIND_FOU);
     log_info(
         "filter",
         format!(
@@ -1575,6 +1819,7 @@ where
             matched_count: analyzed.matched_count,
             unknown_count: analyzed.unknown_count,
             locked_count: analyzed.locked_count,
+            screen_state: Some(analyzed.screen_state_label.clone()),
             header_current_count: analyzed.header_current_count,
             header_capacity_limit: analyzed.header_capacity_limit,
             overlay_output_path: live_preview_path,

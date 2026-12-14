@@ -24,8 +24,8 @@ pub use roi::{
     FgoUiScreenState, TabCapacityReading, LOCK_DETECTION_BIAS_THRESHOLD,
 };
 pub use scroll::{
-    estimate_scrollbar_thumb_y, estimate_scrollbar_thumb_y_at_x, frame_diff_ratio,
-    is_frame_settled, row_lcs_similarity, viewport_diff_ratio, CellRowSignature,
-    ScrollDeduplicator, ROW_OVERLAP_MIN_SIMILARITY, SCROLL_END_HOLD_MS,
-    STATIC_FRAME_MAX_DIFF_RATIO,
+    estimate_scrollbar_thumb_y, estimate_scrollbar_thumb_y_at_x,
+    estimate_scrollbar_thumb_y_in_range, frame_diff_ratio, is_frame_settled, row_lcs_similarity,
+    viewport_diff_ratio, CellRowSignature, ScrollDeduplicator, ROW_OVERLAP_MIN_SIMILARITY,
+    SCROLL_END_HOLD_MS, STATIC_FRAME_MAX_DIFF_RATIO,
 };

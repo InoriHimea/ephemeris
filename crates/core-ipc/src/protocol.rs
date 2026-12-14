@@ -458,6 +458,8 @@ pub struct VisionInspectResult {
     pub unknown_count: usize,
     pub locked_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header_current_count: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header_capacity_limit: Option<u32>,
