@@ -31,10 +31,15 @@ class _AssetGalleryPageState extends State<AssetGalleryPage> {
       } else if (_categoryFilter != 'all' && item.category != _categoryFilter) {
         return false;
       }
-      if (_query.isNotEmpty &&
-          !item.displayName.toLowerCase().contains(_query.toLowerCase()) &&
-          !item.assetId.toLowerCase().contains(_query.toLowerCase())) {
-        return false;
+      if (_query.isNotEmpty) {
+        final q = _query.toLowerCase();
+        final hitName = item.displayName.toLowerCase().contains(q);
+        final hitId = item.assetId.toLowerCase().contains(q);
+        final hitClass = (item.classId ?? '').toLowerCase().contains(q);
+        final hitNo = item.collectionNo > 0 && '#${item.collectionNo}'.contains(q);
+        if (!hitName && !hitId && !hitClass && !hitNo) {
+          return false;
+        }
       }
       return true;
     }).toList();
@@ -54,6 +59,13 @@ class _AssetGalleryPageState extends State<AssetGalleryPage> {
                       style: Theme.of(context).textTheme.headlineSmall,
                     ),
                     const Spacer(),
+                    Chip(
+                      avatar: const Icon(Icons.offline_pin, size: 16, color: Colors.green),
+                      label: Text(
+                        '全量离线图鉴：${daemon.offlineIconCount}/${daemon.totalCatalogCount} 头像已本地存储',
+                      ),
+                    ),
+                    const SizedBox(width: 8),
                     Chip(
                       label: Text(
                         '已扫描：所持 ${daemon.totalInventoryScanned} · 保管室 ${daemon.totalSecondArchiveScanned}',
@@ -87,7 +99,7 @@ class _AssetGalleryPageState extends State<AssetGalleryPage> {
                       child: TextField(
                         decoration: const InputDecoration(
                           prefixIcon: Icon(Icons.search),
-                          hintText: '搜索卡名或 asset_id...',
+                          hintText: '搜索卡名、#图鉴号、职阶或 ID...',
                           isDense: true,
                           border: OutlineInputBorder(),
                         ),
@@ -206,7 +218,11 @@ class _AssetCardTile extends StatelessWidget {
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        item.assetId,
+                        '${item.collectionNo > 0 ? '#${item.collectionNo} · ' : ''}'
+                        '${item.classId != null ? '${item.classId} · ' : ''}'
+                        '${item.assetId}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: const TextStyle(fontSize: 11, color: Colors.blueGrey),
                       ),
                     ],
@@ -226,8 +242,19 @@ class _AssetCardTile extends StatelessWidget {
               runSpacing: 4,
               children: [
                 if (item.hardProtected)
-                  const Chip(
-                    label: Text('硬保护', style: TextStyle(fontSize: 10)),
+                  Tooltip(
+                    message: item.protectionReason ?? '默认硬保护资产',
+                    child: const Chip(
+                      label: Text('硬保护', style: TextStyle(fontSize: 10)),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                  ),
+                if (item.obtainSource != null && item.obtainSource != 'gacha')
+                  Chip(
+                    label: Text(
+                      _formatObtainSource(item.obtainSource!),
+                      style: const TextStyle(fontSize: 10),
+                    ),
                     visualDensity: VisualDensity.compact,
                   ),
                 if (hasClairvoyance)
@@ -252,5 +279,28 @@ class _AssetCardTile extends StatelessWidget {
         ),
       ),
     );
+  }
+
+  static String _formatObtainSource(String raw) {
+    switch (raw) {
+      case 'welfare':
+        return '活动赠送';
+      case 'fp_rare':
+        return '友情极稀有';
+      case 'fp_common':
+        return '友情池';
+      case 'bond':
+        return '羁绊礼装';
+      case 'valentine':
+        return '情人节';
+      case 'commemorative':
+        return '纪念礼装';
+      case 'event':
+        return '活动限定';
+      case 'quest':
+        return '强化素材';
+      default:
+        return raw;
+    }
   }
 }

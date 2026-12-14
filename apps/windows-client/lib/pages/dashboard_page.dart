@@ -175,6 +175,13 @@ class _DashboardPageState extends State<DashboardPage> {
                         icon: const Icon(Icons.auto_mode),
                         label: const Text('自动翻页全仓盘点 (只读)'),
                       ),
+                      OutlinedButton.icon(
+                        onPressed: (daemon.connected && selectedUri != null && !daemon.busy)
+                            ? () => daemon.scrollDeviceToTop(selectedUri)
+                            : null,
+                        icon: const Icon(Icons.vertical_align_top),
+                        label: const Text('滚动回顶'),
+                      ),
                     ],
                   ),
                 ],

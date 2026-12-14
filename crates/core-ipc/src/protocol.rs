@@ -378,6 +378,21 @@ pub struct DeviceCaptureResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceScrollTopParams {
+    pub device_uri: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeviceScrollTopResult {
+    pub device_uri: String,
+    pub transport: String,
+    pub already_at_top: bool,
+    pub actions_performed: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_thumb_y: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VisionInspectParams {
     #[serde(default)]
     pub device_uri: Option<String>,
@@ -566,6 +581,18 @@ pub struct LedgerGalleryItem {
     pub display_name: String,
     pub category: String,
     pub rarity: u8,
+    #[serde(default)]
+    pub collection_no: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obtain_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection_reason: Option<String>,
+    #[serde(default)]
+    pub burn_rare_prism: u32,
+    #[serde(default)]
+    pub burn_mana_prism: u32,
     pub inventory_count: u32,
     pub second_archive_count: u32,
     pub has_locked_anchor: bool,
@@ -589,6 +616,8 @@ pub struct LedgerGalleryResult {
     pub game_id: String,
     pub pack_version: Option<String>,
     pub total_catalog: usize,
+    #[serde(default)]
+    pub offline_icon_count: usize,
     pub owned_unique: usize,
     pub total_inventory_scanned: usize,
     pub total_second_archive_scanned: usize,

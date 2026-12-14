@@ -11,6 +11,7 @@ pub use assets_updater::{download_and_verify_pack, verify_file_sha256, AssetUpda
 pub use cron::CronSpec;
 pub use live_runner::{
     auto_discover_default_ephpack, capture_device_to_png, inspect_frame_or_device,
+    scroll_device_to_top, scroll_list_to_top, seed_offline_catalog_from_default_pack,
     LoadedFeaturePack,
 };
 pub use notify::{

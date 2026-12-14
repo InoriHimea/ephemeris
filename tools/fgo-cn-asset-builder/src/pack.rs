@@ -44,8 +44,8 @@ pub struct UnpackedEphpack {
     pub thumbs: BTreeMap<String, Vec<u8>>,
 }
 
-/// Thumbnail side length in pixels (`56x56` JPEG @ quality 80 ≈ 1.9 KB/card).
-pub const THUMB_SIZE_PX: u32 = 56;
+/// Thumbnail side length in pixels (`96x96` JPEG @ quality 82 ≈ 3.4 KB/card, crisp on Windows HiDPI).
+pub const THUMB_SIZE_PX: u32 = 96;
 
 /// Builds a `.ephpack` (`zstd` compressed tar) from normalized catalog entries, optional icon PNG
 /// directory (`<asset_id_sanitized>.png` or `<numeric_id>.png`), and optional templates map.
@@ -241,8 +241,8 @@ fn encode_rgba_thumbnail_jpeg(rgba: &[u8], src_w: u32, src_h: u32, size: u32) ->
             rgb[didx + 2] = b_sum.checked_div(cnt).unwrap_or(0) as u8;
         }
     }
-    let mut out = Vec::with_capacity(2048);
-    let encoder = jpeg_encoder::Encoder::new(&mut out, 80);
+    let mut out = Vec::with_capacity(3072);
+    let encoder = jpeg_encoder::Encoder::new(&mut out, 82);
     encoder.encode(&rgb, size as u16, size as u16, jpeg_encoder::ColorType::Rgb)?;
     Ok(out)
 }

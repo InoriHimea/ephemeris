@@ -1,10 +1,9 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
 
-/// Displays a FGO card portrait thumbnail:
-/// 1. Prefers the offline `.ephpack`-extracted JPEG thumbnail (`iconPath`, 0ms, no proxy needed).
-/// 2. Falls back to remote `faceUrl` (Atlas Academy CN CDN) if offline cache is absent.
-/// 3. Falls back cleanly to a category/rarity placeholder icon when offline or unknown.
+/// Displays an FGO card portrait thumbnail strictly from the bundled offline local cache
+/// (`ephemeris_data/icon_cache/<sanitized_asset_id>.jpg`, extracted from `.ephpack` on startup;
+/// 0ms latency, zero outbound network requests, zero proxy required).
 class CardPortraitAvatar extends StatelessWidget {
   final String? iconPath;
   final String? faceUrl;
@@ -42,10 +41,8 @@ class CardPortraitAvatar extends StatelessWidget {
           fit: BoxFit.cover,
           cacheWidth: (size * 2).round(),
           cacheHeight: (size * 2).round(),
-          errorBuilder: (_, __, ___) => _buildNetworkOrPlaceholder(),
+          errorBuilder: (_, __, ___) => _buildPlaceholder(),
         );
-      } else {
-        inner = _buildNetworkOrPlaceholder();
       }
     }
 
@@ -60,22 +57,6 @@ class CardPortraitAvatar extends StatelessWidget {
       clipBehavior: Clip.antiAlias,
       child: inner,
     );
-  }
-
-  Widget _buildNetworkOrPlaceholder() {
-    final url = faceUrl;
-    if (url != null && url.isNotEmpty) {
-      return Image.network(
-        url,
-        width: size,
-        height: size,
-        fit: BoxFit.cover,
-        cacheWidth: (size * 2).round(),
-        cacheHeight: (size * 2).round(),
-        errorBuilder: (_, __, ___) => _buildPlaceholder(),
-      );
-    }
-    return _buildPlaceholder();
   }
 
   Widget _buildPlaceholder() {

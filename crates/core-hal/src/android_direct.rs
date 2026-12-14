@@ -243,10 +243,18 @@ impl AndroidDirectDriver {
     }
 
     async fn capture_rgba_frame_via_adb(&self) -> Result<crate::driver::RgbaFrame, HalError> {
+        Self::adb_screencap_rgba(Some(&self.adb_path), &self.serial).await
+    }
+
+    /// Captures a raw PNG frame over `adb -s <serial> exec-out screencap -p` and decodes to RGBA8888.
+    pub async fn adb_screencap_rgba(
+        adb_override: Option<&str>,
+        serial: &str,
+    ) -> Result<crate::driver::RgbaFrame, HalError> {
         let mut last_err = None;
-        for candidate in resolve_adb_candidates(Some(&self.adb_path)) {
+        for candidate in resolve_adb_candidates(adb_override) {
             let mut cmd = tokio::process::Command::new(&candidate);
-            cmd.args(["-s", &self.serial, "exec-out", "screencap", "-p"]);
+            cmd.args(["-s", serial, "exec-out", "screencap", "-p"]);
             #[cfg(windows)]
             {
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -263,8 +271,8 @@ impl AndroidDirectDriver {
                 Ok(Ok(output)) => {
                     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
                     return Err(HalError::CaptureFailed(format!(
-                        "adb screencap failed on {} ({}): {}",
-                        self.serial, output.status, stderr
+                        "adb screencap failed on {serial} ({}): {stderr}",
+                        output.status
                     )));
                 }
                 Ok(Err(e)) => {
@@ -272,8 +280,7 @@ impl AndroidDirectDriver {
                 }
                 Err(_) => {
                     return Err(HalError::CaptureFailed(format!(
-                        "adb screencap timed out on {}",
-                        self.serial
+                        "adb screencap timed out on {serial}"
                     )));
                 }
             }

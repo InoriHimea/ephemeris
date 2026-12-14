@@ -66,15 +66,15 @@ impl MuMu12Config {
     }
 }
 
-/// MuMu 12 IPC driver handle (hybrid zero-copy `nemu_capture_display` + self-healing
-/// `nemu_ipc` / MuMu ADB input fallback for MuMu 12 v3/v4/v5/v6 compatibility).
+/// MuMu 12 IPC driver handle (hybrid zero-copy `nemu_capture_display` with automatic reconnect
+/// and ADB `screencap` / `input` fallback for MuMu 12 v3/v4/v5/v6 compatibility).
 pub struct MuMu12Driver {
     config: MuMu12Config,
     viewport: ViewportTransform,
     adb_fallback_port: u16,
     prefer_adb_input: AtomicBool,
     #[cfg(target_os = "windows")]
-    ipc_handle: Option<windows_impl::NemuSession>,
+    ipc_handle: std::sync::Mutex<Option<windows_impl::NemuSession>>,
 }
 
 impl MuMu12Driver {
@@ -91,7 +91,7 @@ impl MuMu12Driver {
                 viewport,
                 adb_fallback_port: default_adb_port,
                 prefer_adb_input: AtomicBool::new(false),
-                ipc_handle: Some(ipc),
+                ipc_handle: std::sync::Mutex::new(Some(ipc)),
             })
         }
         #[cfg(not(target_os = "windows"))]
@@ -212,8 +212,43 @@ impl DeviceDriver for MuMu12Driver {
     async fn capture_rgba_frame(&self) -> Result<RgbaFrame, HalError> {
         #[cfg(target_os = "windows")]
         {
-            if let Some(ref session) = self.ipc_handle {
-                return session.capture_rgba();
+            let mut last_err = None;
+            // Try zero-copy `nemu_capture_display` up to 3 times; on transient error code 2
+            // (GPU buffer busy or stale IPC handle on MuMu V6), reconnect the IPC session once.
+            for attempt in 0..4u32 {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_millis(60 * u64::from(attempt))).await;
+                }
+                if attempt == 2 {
+                    if let Ok(mut guard) = self.ipc_handle.lock() {
+                        *guard = None;
+                        if let Ok(reopened) = windows_impl::NemuSession::open(&self.config) {
+                            *guard = Some(reopened);
+                        }
+                    }
+                }
+                let res = self
+                    .ipc_handle
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|s| s.capture_rgba()));
+                match res {
+                    Some(Ok(frame)) => return Ok(frame),
+                    Some(Err(e)) => last_err = Some(e),
+                    None => {}
+                }
+            }
+            // Self-healing fallback: capture via MuMu's local ADB screencap so long scans never abort.
+            if let Ok(serial) = self.resolve_mumu_adb_serial().await {
+                if let Ok(frame) =
+                    crate::android_direct::AndroidDirectDriver::adb_screencap_rgba(None, &serial)
+                        .await
+                {
+                    return Ok(frame);
+                }
+            }
+            if let Some(err) = last_err {
+                return Err(err);
             }
         }
         Err(HalError::DriverUnavailable(
@@ -228,22 +263,40 @@ impl DeviceDriver for MuMu12Driver {
         }
         #[cfg(target_os = "windows")]
         {
-            if let Some(ref session) = self.ipc_handle {
-                if session.touch_down(phys.x as i32, phys.y as i32).is_ok() {
-                    tokio::time::sleep(hold).await;
-                    if session.touch_up().is_err() {
-                        self.prefer_adb_input.store(true, Ordering::Relaxed);
-                    }
-                    return Ok(());
+            let down_ok = self
+                .ipc_handle
+                .lock()
+                .ok()
+                .and_then(|g| {
+                    g.as_ref()
+                        .map(|s| s.touch_down(phys.x as i32, phys.y as i32))
+                })
+                .transpose()
+                .is_ok();
+            if down_ok {
+                tokio::time::sleep(hold).await;
+                let up_ok = self
+                    .ipc_handle
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|s| s.touch_up()))
+                    .transpose()
+                    .is_ok();
+                if !up_ok {
+                    self.prefer_adb_input.store(true, Ordering::Relaxed);
                 }
-                self.prefer_adb_input.store(true, Ordering::Relaxed);
-                return self.adb_tap_physical(phys.x as i32, phys.y as i32).await;
+                return Ok(());
             }
+            self.prefer_adb_input.store(true, Ordering::Relaxed);
+            return self.adb_tap_physical(phys.x as i32, phys.y as i32).await;
         }
-        let _ = hold;
-        Err(HalError::DriverUnavailable(
-            "MuMu 12 IPC session is not connected".into(),
-        ))
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = hold;
+            Err(HalError::DriverUnavailable(
+                "MuMu 12 IPC session is not connected".into(),
+            ))
+        }
     }
 
     async fn swipe(
@@ -267,41 +320,61 @@ impl DeviceDriver for MuMu12Driver {
         }
         #[cfg(target_os = "windows")]
         {
-            if let Some(ref session) = self.ipc_handle {
-                let steps = options.steps.max(2);
-                let step_sleep = Duration::from_millis((options.duration_ms / steps as u64).max(4));
-                if session.touch_down(p0.x as i32, p0.y as i32).is_err() {
-                    self.prefer_adb_input.store(true, Ordering::Relaxed);
-                    return self
-                        .adb_swipe_physical(
-                            p0.x as i32,
-                            p0.y as i32,
-                            p1.x as i32,
-                            p1.y as i32,
-                            options.duration_ms + options.end_hold_ms,
-                        )
-                        .await;
-                }
-                for i in 1..=steps {
-                    let t = i as f32 / steps as f32;
-                    let x = (p0.x as f32 + (p1.x as f32 - p0.x as f32) * t).round() as i32;
-                    let y = (p0.y as f32 + (p1.y as f32 - p0.y as f32) * t).round() as i32;
-                    tokio::time::sleep(step_sleep).await;
-                    if session.touch_down(x, y).is_err() {
-                        break;
-                    }
-                }
-                if options.end_hold_ms > 0 {
-                    tokio::time::sleep(Duration::from_millis(options.end_hold_ms)).await;
-                }
-                if session.touch_up().is_err() {
-                    // MuMu V6 `nx_device` may return code 2 on legacy `touch_up` even after the
-                    // drag completed; switch subsequent inputs to reliable ADB `input swipe`.
-                    self.prefer_adb_input.store(true, Ordering::Relaxed);
-                }
-                return Ok(());
+            let steps = options.steps.max(2);
+            let step_sleep = Duration::from_millis((options.duration_ms / steps as u64).max(4));
+            let down_ok = self
+                .ipc_handle
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|s| s.touch_down(p0.x as i32, p0.y as i32)))
+                .transpose()
+                .is_ok();
+            if !down_ok {
+                self.prefer_adb_input.store(true, Ordering::Relaxed);
+                return self
+                    .adb_swipe_physical(
+                        p0.x as i32,
+                        p0.y as i32,
+                        p1.x as i32,
+                        p1.y as i32,
+                        options.duration_ms + options.end_hold_ms,
+                    )
+                    .await;
             }
+            for i in 1..=steps {
+                let t = i as f32 / steps as f32;
+                let x = (p0.x as f32 + (p1.x as f32 - p0.x as f32) * t).round() as i32;
+                let y = (p0.y as f32 + (p1.y as f32 - p0.y as f32) * t).round() as i32;
+                tokio::time::sleep(step_sleep).await;
+                let step_ok = self
+                    .ipc_handle
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|s| s.touch_down(x, y)))
+                    .transpose()
+                    .is_ok();
+                if !step_ok {
+                    break;
+                }
+            }
+            if options.end_hold_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(options.end_hold_ms)).await;
+            }
+            let up_ok = self
+                .ipc_handle
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|s| s.touch_up()))
+                .transpose()
+                .is_ok();
+            if !up_ok {
+                // MuMu V6 `nx_device` may return code 2 on legacy `touch_up` even after the
+                // drag completed; switch subsequent inputs to reliable ADB `input swipe`.
+                self.prefer_adb_input.store(true, Ordering::Relaxed);
+            }
+            return Ok(());
         }
+        #[cfg(not(target_os = "windows"))]
         Err(HalError::DriverUnavailable(
             "MuMu 12 IPC session is not connected".into(),
         ))
@@ -319,35 +392,51 @@ impl DeviceDriver for MuMu12Driver {
         }
         #[cfg(target_os = "windows")]
         {
-            if let Some(ref session) = self.ipc_handle {
-                let first = self.viewport.logical_to_physical(waypoints[0]);
-                session.touch_down(first.x as i32, first.y as i32)?;
-                tokio::time::sleep(Duration::from_millis(options.initial_hold_ms)).await;
-                for window in waypoints.windows(2) {
-                    let a = self.viewport.logical_to_physical(window[0]);
-                    let b = self.viewport.logical_to_physical(window[1]);
-                    let steps = 8u32;
-                    let dt =
-                        Duration::from_millis((options.segment_duration_ms / steps as u64).max(4));
-                    for i in 1..=steps {
-                        let t = i as f32 / steps as f32;
-                        let x = (a.x as f32 + (b.x as f32 - a.x as f32) * t).round() as i32;
-                        let y = (a.y as f32 + (b.y as f32 - a.y as f32) * t).round() as i32;
-                        tokio::time::sleep(dt).await;
-                        session.touch_down(x, y)?;
+            let first = self.viewport.logical_to_physical(waypoints[0]);
+            if let Ok(guard) = self.ipc_handle.lock() {
+                if let Some(ref session) = *guard {
+                    session.touch_down(first.x as i32, first.y as i32)?;
+                } else {
+                    return Err(HalError::DriverUnavailable(
+                        "MuMu 12 IPC session is not connected".into(),
+                    ));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(options.initial_hold_ms)).await;
+            for window in waypoints.windows(2) {
+                let a = self.viewport.logical_to_physical(window[0]);
+                let b = self.viewport.logical_to_physical(window[1]);
+                let steps = 8u32;
+                let dt = Duration::from_millis((options.segment_duration_ms / steps as u64).max(4));
+                for i in 1..=steps {
+                    let t = i as f32 / steps as f32;
+                    let x = (a.x as f32 + (b.x as f32 - a.x as f32) * t).round() as i32;
+                    let y = (a.y as f32 + (b.y as f32 - a.y as f32) * t).round() as i32;
+                    tokio::time::sleep(dt).await;
+                    if let Ok(guard) = self.ipc_handle.lock() {
+                        if let Some(ref session) = *guard {
+                            session.touch_down(x, y)?;
+                        }
                     }
                 }
-                if options.end_hold_ms > 0 {
-                    tokio::time::sleep(Duration::from_millis(options.end_hold_ms)).await;
-                }
-                session.touch_up()?;
-                return Ok(());
             }
+            if options.end_hold_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(options.end_hold_ms)).await;
+            }
+            if let Ok(guard) = self.ipc_handle.lock() {
+                if let Some(ref session) = *guard {
+                    session.touch_up()?;
+                }
+            }
+            return Ok(());
         }
-        let _ = options;
-        Err(HalError::DriverUnavailable(
-            "MuMu 12 IPC session is not connected".into(),
-        ))
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = options;
+            Err(HalError::DriverUnavailable(
+                "MuMu 12 IPC session is not connected".into(),
+            ))
+        }
     }
 
     fn device_info(&self) -> DeviceInfo {

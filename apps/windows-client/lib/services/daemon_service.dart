@@ -28,6 +28,7 @@ class DaemonService extends ChangeNotifier {
 
   String? packVersion;
   int totalCatalogCount = 0;
+  int offlineIconCount = 0;
   int ownedUniqueCount = 0;
   int totalInventoryScanned = 0;
   int totalSecondArchiveScanned = 0;
@@ -792,6 +793,7 @@ class DaemonService extends ChangeNotifier {
       }) as Map<String, dynamic>;
       packVersion = gal['pack_version'] as String?;
       totalCatalogCount = (gal['total_catalog'] as num?)?.toInt() ?? 0;
+      offlineIconCount = (gal['offline_icon_count'] as num?)?.toInt() ?? 0;
       ownedUniqueCount = (gal['owned_unique'] as num?)?.toInt() ?? 0;
       totalInventoryScanned = (gal['total_inventory_scanned'] as num?)?.toInt() ?? 0;
       totalSecondArchiveScanned =
@@ -840,6 +842,33 @@ class DaemonService extends ChangeNotifier {
           .toList();
       notifyListeners();
     } catch (_) {}
+  }
+
+  Future<void> scrollDeviceToTop(String deviceUri) async {
+    if (!connected) return;
+    busy = true;
+    lastError = null;
+    statusMessage = '正在将 $deviceUri 列表滚动条重置到顶部...';
+    notifyListeners();
+    try {
+      final res = await _call(
+        'device.scroll_to_top',
+        {'device_uri': deviceUri},
+        timeout: const Duration(seconds: 20),
+      ) as Map<String, dynamic>;
+      final alreadyTop = (res['already_at_top'] as bool?) ?? false;
+      final actions = (res['actions_performed'] as num?)?.toInt() ?? 0;
+      statusMessage = alreadyTop
+          ? '滚动条已在顶部，无需复位'
+          : '已将滚动条重置回顶部（执行 $actions 次复位操作）';
+      await inspectLiveDevice(deviceUri, silent: true);
+    } catch (e) {
+      lastError = '滚动回顶失败：$e';
+      statusMessage = '滚动回顶失败';
+    } finally {
+      busy = false;
+      notifyListeners();
+    }
   }
 
   void setAutoRefreshPreview(bool enabled, {int? intervalSec}) {

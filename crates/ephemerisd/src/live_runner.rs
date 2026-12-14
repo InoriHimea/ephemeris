@@ -8,10 +8,10 @@ use core_hal::{
     SwipeOptions, ViewportCalibrator, ViewportLayout,
 };
 use core_ipc::{
-    DeviceCaptureParams, DeviceCaptureResult, InspectedCellSummary, InventoryExportParams,
-    InventoryExportResult, InventoryScanParams, InventoryScanResult, InventoryScannedItem,
-    LedgerGalleryItem, LedgerGalleryParams, LedgerGalleryResult, VisionInspectParams,
-    VisionInspectResult,
+    DeviceCaptureParams, DeviceCaptureResult, DeviceScrollTopParams, DeviceScrollTopResult,
+    InspectedCellSummary, InventoryExportParams, InventoryExportResult, InventoryScanParams,
+    InventoryScanResult, InventoryScannedItem, LedgerGalleryItem, LedgerGalleryParams,
+    LedgerGalleryResult, VisionInspectParams, VisionInspectResult,
 };
 use core_ledger::{now_epoch_ms, AccountProfile, ActionPolicy, LedgerStore, PolicyScope};
 use core_vision::{
@@ -29,8 +29,19 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::sync::watch;
+
+/// Canonical FGO CN right-edge scrollbar track X coordinate on `1920x1080`.
+const SCROLLBAR_TRACK_X: f32 = 1857.0;
+/// Top resting Y coordinate of the FGO CN scrollbar thumb on `1920x1080` (`<= 295px` means at top).
+const SCROLLBAR_TOP_Y: f32 = 252.0;
+const SCROLLBAR_AT_TOP_MAX_Y: f32 = 295.0;
+
+#[allow(clippy::type_complexity)]
+static PACK_CACHE: OnceLock<Mutex<HashMap<PathBuf, (u64, u64, Arc<LoadedFeaturePack>)>>> =
+    OnceLock::new();
 
 /// Verified in-memory `.ephpack` loaded by `ephemerisd` for live visual matching.
 #[derive(Debug, Clone)]
@@ -149,6 +160,63 @@ impl LoadedFeaturePack {
         let _ = std::fs::write(&marker_path, &self.pack_version);
         Some(cache_dir.to_path_buf())
     }
+
+    /// Loads an `.ephpack` via an in-process `(path, len, mtime)` cache so repeated 3-second
+    /// live previews and gallery refreshes never re-decompress or re-hash the archive from disk.
+    pub fn load_cached(path: &Path) -> Result<Arc<Self>> {
+        let meta = std::fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+        let file_len = meta.len();
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let key = path.to_path_buf();
+        let cache = PACK_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock() {
+            if let Some((cached_len, cached_mtime, pack)) = guard.get(&key) {
+                if *cached_len == file_len && *cached_mtime == mtime_ms {
+                    return Ok(Arc::clone(pack));
+                }
+            }
+        }
+        let loaded = Arc::new(Self::load(path)?);
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(key, (file_len, mtime_ms, Arc::clone(&loaded)));
+        }
+        Ok(loaded)
+    }
+}
+
+/// Immediately seeds the local SQLite `catalog_entries` table and extracts all bundled offline
+/// `96x96` JPEG portraits into `<data_dir>/icon_cache/` from the bundled `.ephpack` on daemon
+/// startup so the entire FGO CN catalog works 100% offline from the very first millisecond.
+pub fn seed_offline_catalog_from_default_pack(
+    ledger: &LedgerStore,
+) -> Option<(String, usize, usize)> {
+    let pack_path = auto_discover_default_ephpack()?;
+    let pack = LoadedFeaturePack::load_cached(&pack_path).ok()?;
+    let cache_dir = ledger.data_root().join("icon_cache");
+    pack.ensure_thumb_cache(&cache_dir);
+
+    let existing = ledger
+        .list_catalog_entries("game-fgo-cn")
+        .unwrap_or_default();
+    let needs_import = existing.is_empty()
+        || existing.len() < pack.catalog_order.len()
+        || existing
+            .first()
+            .map(|c| c.pack_version != pack.pack_version)
+            .unwrap_or(true);
+    if needs_import {
+        let _ = ledger.import_catalog_entries(&pack.catalog_order);
+    }
+    Some((
+        pack.pack_version.clone(),
+        pack.catalog_order.len(),
+        pack.thumbs.len(),
+    ))
 }
 
 /// Resolves the local cached thumbnail path (`<cache_dir>/<sanitized_asset_id>.jpg`) if present.
@@ -480,10 +548,10 @@ pub async fn inspect_frame_or_device(params: &VisionInspectParams) -> Result<Vis
     };
 
     let loaded_pack = match &params.pack_path {
-        Some(p) => Some(LoadedFeaturePack::load(Path::new(p))?),
+        Some(p) => Some(LoadedFeaturePack::load_cached(Path::new(p))?),
         None => auto_discover_default_ephpack()
             .as_deref()
-            .and_then(|p| LoadedFeaturePack::load(p).ok()),
+            .and_then(|p| LoadedFeaturePack::load_cached(p).ok()),
     };
 
     let icon_cache_dir = loaded_pack.as_ref().and_then(|pack| {
@@ -499,7 +567,7 @@ pub async fn inspect_frame_or_device(params: &VisionInspectParams) -> Result<Vis
 
     let analyzed = analyze_rgba_frame(
         &frame,
-        loaded_pack.as_ref(),
+        loaded_pack.as_deref(),
         icon_cache_dir.as_deref(),
         params.overlay_output_path.is_some(),
     )?;
@@ -538,6 +606,104 @@ pub async fn inspect_frame_or_device(params: &VisionInspectParams) -> Result<Vis
     })
 }
 
+/// Scrolls an FGO CN warehouse list (`灵基一览`) cleanly back to the top by dragging the
+/// right-edge scrollbar thumb directly to `y = 252`, with fast upward swipe fallback if needed.
+/// Returns `(already_at_top, actions_performed, final_thumb_y)`.
+pub async fn scroll_list_to_top(
+    driver: &dyn DeviceDriver,
+    wait_for_settle: bool,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+) -> Result<(bool, u32, Option<f32>)> {
+    let is_cancelled = || cancel_rx.is_some_and(|rx| *rx.borrow());
+    let capture_norm = || async {
+        let frame = driver.capture_rgba_frame().await?;
+        let cal = ViewportCalibrator::calibrate_frame(&frame)?;
+        let norm = ViewportCalibrator::normalize_frame_to_1080p(&frame, &cal.transform)?;
+        Ok::<RgbaFrame, anyhow::Error>(norm)
+    };
+
+    let mut norm = capture_norm().await?;
+    let mut thumb_y = estimate_scrollbar_thumb_y(&norm.data, norm.width, norm.height);
+    if thumb_y.is_none_or(|y| y <= SCROLLBAR_AT_TOP_MAX_Y) {
+        return Ok((true, 0, thumb_y));
+    }
+
+    let mut actions = 0u32;
+    for attempt in 0..5u32 {
+        if is_cancelled() {
+            anyhow::bail!("scroll-to-top cancelled by stop/panic-stop");
+        }
+        let Some(cur_y) = thumb_y else {
+            break;
+        };
+        if cur_y <= SCROLLBAR_AT_TOP_MAX_Y {
+            break;
+        }
+
+        // First two attempts: drag the right-edge scrollbar thumb straight to the top of the track.
+        // Remaining attempts: fast downward finger swipe across the grid center as fallback.
+        if attempt < 2 {
+            let start = LogicalPoint::new(SCROLLBAR_TRACK_X, cur_y.clamp(280.0, 1020.0));
+            let end = LogicalPoint::new(SCROLLBAR_TRACK_X, SCROLLBAR_TOP_Y);
+            let opts = SwipeOptions {
+                duration_ms: 320,
+                end_hold_ms: 120,
+                steps: 16,
+            };
+            driver.swipe(start, end, opts).await?;
+        } else {
+            let start = LogicalPoint::new(960.0, 360.0);
+            let end = LogicalPoint::new(960.0, 960.0);
+            let opts = SwipeOptions {
+                duration_ms: 200,
+                end_hold_ms: 0,
+                steps: 10,
+            };
+            driver.swipe(start, end, opts).await?;
+        }
+        actions += 1;
+
+        if wait_for_settle {
+            tokio::time::sleep(Duration::from_millis(340)).await;
+        }
+        let next_norm = capture_norm().await?;
+        let next_thumb =
+            estimate_scrollbar_thumb_y(&next_norm.data, next_norm.width, next_norm.height);
+        let vp_diff = viewport_diff_ratio(
+            &norm.data,
+            &next_norm.data,
+            next_norm.width,
+            next_norm.height,
+            FGO_GRID_VIEWPORT,
+            18,
+        );
+        norm = next_norm;
+        thumb_y = next_thumb;
+        if thumb_y.is_none_or(|y| y <= SCROLLBAR_AT_TOP_MAX_Y) {
+            break;
+        }
+        if attempt >= 2 && vp_diff < 0.025 {
+            break;
+        }
+    }
+
+    Ok((false, actions, thumb_y))
+}
+
+/// RPC helper for `device.scroll_to_top`.
+pub async fn scroll_device_to_top(params: &DeviceScrollTopParams) -> Result<DeviceScrollTopResult> {
+    let opened = open_live_driver(&params.device_uri).await?;
+    let (already_at_top, actions_performed, final_thumb_y) =
+        scroll_list_to_top(opened.driver.as_ref(), true, None).await?;
+    Ok(DeviceScrollTopResult {
+        device_uri: params.device_uri.clone(),
+        transport: opened.transport,
+        already_at_top,
+        actions_performed,
+        final_thumb_y,
+    })
+}
+
 /// Runs a read-only single-page or multi-page auto-scrolling FGO Box inventory scan against a live
 /// device, deduplicates overlapping rows via `ScrollDeduplicator`, commits the snapshot to
 /// `core-ledger` SQLite, streams per-page live preview snapshots, and optionally writes JSON + CSV.
@@ -554,16 +720,16 @@ where
 {
     let opened = open_live_driver(&params.device_uri).await?;
     let loaded_pack = match &params.pack_path {
-        Some(p) => Some(LoadedFeaturePack::load(Path::new(p))?),
+        Some(p) => Some(LoadedFeaturePack::load_cached(Path::new(p))?),
         None => auto_discover_default_ephpack()
             .as_deref()
-            .and_then(|p| LoadedFeaturePack::load(p).ok()),
+            .and_then(|p| LoadedFeaturePack::load_cached(p).ok()),
     };
 
     scan_inventory_with_driver(
         opened.driver.as_ref(),
         opened.transport,
-        loaded_pack.as_ref(),
+        loaded_pack.as_deref(),
         params,
         ledger,
         cancel_rx,
@@ -611,6 +777,19 @@ where
     let preview_dir = ledger.data_root().join("live_preview");
     let icon_cache_dir = loaded_pack
         .and_then(|pack| pack.ensure_thumb_cache(&ledger.data_root().join("icon_cache")));
+
+    // Before a full multi-page scan, automatically reset the scrollbar to the very top so every
+    // scan starts cleanly from Row 0 regardless of where the user or an earlier scan stopped.
+    if !params.single_page {
+        on_progress(
+            format!(
+                "resetting_top:{}:{}",
+                params.container_id, params.asset_category
+            ),
+            2,
+        );
+        let _ = scroll_list_to_top(driver, wait_for_settle, cancel_rx.as_ref()).await?;
+    }
 
     for page_idx in 0..max_pages {
         if is_cancelled() {
@@ -766,6 +945,19 @@ where
         }
         prev_page_norm = Some(curr_norm);
         prev_thumb_y = curr_thumb_y;
+    }
+
+    // After a full multi-page scan finishes normally (and was not cancelled), smoothly return
+    // the scrollbar thumb back to the top so the game list is left cleanly at Row 0.
+    if !params.single_page && !is_cancelled() && pages_scanned > 1 {
+        on_progress(
+            format!(
+                "returning_top:{}:{}",
+                params.container_id, params.asset_category
+            ),
+            94,
+        );
+        let _ = scroll_list_to_top(driver, wait_for_settle, cancel_rx.as_ref()).await;
     }
 
     let reached_end = dedup.is_at_end() || reached_pixel_end;
@@ -1136,6 +1328,7 @@ pub fn build_ledger_gallery(
     let mut items = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
     let mut owned_unique = 0usize;
+    let mut offline_icon_count = 0usize;
 
     for cat in &catalog {
         seen_ids.insert(cat.asset_id.clone());
@@ -1145,6 +1338,10 @@ pub fn build_ledger_gallery(
         let total_owned = inv_count + sa_count;
         if total_owned > 0 {
             owned_unique += 1;
+        }
+        let icon_path = resolve_cached_icon_path(icon_cache_dir.as_deref(), &cat.asset_id);
+        if icon_path.is_some() {
+            offline_icon_count += 1;
         }
         if params.owned_only && total_owned == 0 {
             continue;
@@ -1175,6 +1372,36 @@ pub fn build_ledger_gallery(
             display_name: localize_cn_display_name(&cat.asset_id, &cat.display_name),
             category: cat.asset_category.clone(),
             rarity: cat.rarity,
+            collection_no: cat
+                .meta_json
+                .get("collection_no")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32,
+            class_id: cat
+                .meta_json
+                .get("class_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            obtain_source: cat
+                .meta_json
+                .get("obtain_source")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            protection_reason: cat.protection_reason.clone(),
+            burn_rare_prism: cat
+                .meta_json
+                .get("burn_rare_prism")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32,
+            burn_mana_prism: cat
+                .meta_json
+                .get("burn_mana_prism")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32,
             inventory_count: inv_count,
             second_archive_count: sa_count,
             has_locked_anchor: c.map(|x| x.locked > 0).unwrap_or(false),
@@ -1185,7 +1412,7 @@ pub fn build_ledger_gallery(
             whitelisted_for_high_star_burn: whitelisted,
             keep_maxed_n: keep_n,
             keep_extra_m: keep_m,
-            icon_path: resolve_cached_icon_path(icon_cache_dir.as_deref(), &cat.asset_id),
+            icon_path,
             face_url: catalog_face_url(&cat.meta_json),
         });
     }
@@ -1204,6 +1431,12 @@ pub fn build_ledger_gallery(
                 .clone()
                 .unwrap_or_else(|| "servant".to_owned()),
             rarity: c.fallback_rarity,
+            collection_no: 0,
+            class_id: None,
+            obtain_source: None,
+            protection_reason: None,
+            burn_rare_prism: 0,
+            burn_mana_prism: 0,
             inventory_count: c.inv,
             second_archive_count: c.sa,
             has_locked_anchor: c.locked > 0,
@@ -1238,6 +1471,7 @@ pub fn build_ledger_gallery(
         game_id: params.game_id.clone(),
         pack_version,
         total_catalog: catalog.len(),
+        offline_icon_count,
         owned_unique,
         total_inventory_scanned: inv_assets.len(),
         total_second_archive_scanned: sa_assets.len(),

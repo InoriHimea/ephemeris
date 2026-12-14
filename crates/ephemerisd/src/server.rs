@@ -4,7 +4,8 @@ use crate::cron::CronSpec;
 use crate::live_runner::{
     auto_discover_default_ephpack, build_ledger_gallery, capture_device_to_png,
     ensure_account_profile, export_inventory_from_ledger, inspect_frame_or_device,
-    scan_live_inventory, LoadedFeaturePack,
+    scan_live_inventory, scroll_device_to_top, seed_offline_catalog_from_default_pack,
+    LoadedFeaturePack,
 };
 use crate::notify::{send_windows_toast, NotificationMessage, NotifySeverity};
 use crate::session::{SessionError, SessionManager};
@@ -17,13 +18,13 @@ use core_hal::{
 use core_ipc::{
     error_codes, read_frame, write_frame, AdbActionResult, AdbConnectParams, AdbDisconnectParams,
     AdbPairParams, AdbTcpipParams, AssetsSyncParams, AssetsSyncResult, AuditLogItemDto,
-    DaemonPingResult, DaemonShutdownParams, DeviceCaptureParams, InventoryExportParams,
-    InventoryScanParams, IpcEndpoint, IpcListener, IpcStream, LedgerAuditLogsParams,
-    LedgerGalleryParams, LedgerUpdateRetentionParams, ManagedProcessInfo, PanicStopAllParams,
-    PanicStopAllResult, PanicStopEvent, PreviewSubscribeParams, ProcessListResult,
-    ProcessStopAllParams, ProcessStopAllResult, RpcNotification, RpcRequest, RpcResponse,
-    SessionIdParams, SessionStartParams, SessionState, SessionSummary, VisionInspectParams,
-    PROTOCOL_VERSION,
+    DaemonPingResult, DaemonShutdownParams, DeviceCaptureParams, DeviceScrollTopParams,
+    InventoryExportParams, InventoryScanParams, IpcEndpoint, IpcListener, IpcStream,
+    LedgerAuditLogsParams, LedgerGalleryParams, LedgerUpdateRetentionParams, ManagedProcessInfo,
+    PanicStopAllParams, PanicStopAllResult, PanicStopEvent, PreviewSubscribeParams,
+    ProcessListResult, ProcessStopAllParams, ProcessStopAllResult, RpcNotification, RpcRequest,
+    RpcResponse, SessionIdParams, SessionStartParams, SessionState, SessionSummary,
+    VisionInspectParams, PROTOCOL_VERSION,
 };
 use core_ledger::{
     now_epoch_ms, ActionPolicy, AuditEventType, CronSchedule, LedgerStore, OperationKind,
@@ -92,6 +93,16 @@ impl EphemerisDaemon {
                 .unwrap_or_else(|_| LedgerStore::open_in_memory(dir).expect("in-memory ledger")),
             None => LedgerStore::open_in_memory(std::env::temp_dir()).expect("in-memory ledger"),
         };
+
+        // Pre-seed full offline catalog into SQLite & extract bundled 96x96 offline portraits once
+        if let Some((ver, cat_cnt, thumb_cnt)) = seed_offline_catalog_from_default_pack(&ledger) {
+            tracing::info!(
+                pack_version = %ver,
+                catalog_count = cat_cnt,
+                offline_thumbs = thumb_cnt,
+                "pre-seeded full offline catalog and portrait cache"
+            );
+        }
 
         let (events_tx, _) = broadcast::channel(256);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -567,13 +578,50 @@ async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse 
             },
             Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
         },
-        "vision.inspect" => match serde_json::from_value::<VisionInspectParams>(req.params) {
-            Ok(params) => match inspect_frame_or_device(&params).await {
-                Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null)),
+        "device.scroll_to_top" => {
+            match serde_json::from_value::<DeviceScrollTopParams>(req.params) {
+                Ok(params) => match scroll_device_to_top(&params).await {
+                    Ok(res) => {
+                        RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                    }
+                    Err(err) => {
+                        RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                    }
+                },
                 Err(err) => {
-                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                    RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None)
                 }
-            },
+            }
+        }
+        "vision.inspect" => match serde_json::from_value::<VisionInspectParams>(req.params) {
+            Ok(params) => {
+                // Prevent periodic background `vision.inspect` from opening a competing
+                // `nemu_connect` IPC handle while an active scan session owns the same device.
+                if let Some(ref uri) = params.device_uri {
+                    let device_busy = {
+                        let mgr = state.sessions.lock().await;
+                        mgr.list_sessions()
+                            .into_iter()
+                            .any(|s| s.device_uri == *uri && s.state == SessionState::Running)
+                    };
+                    if device_busy {
+                        return RpcResponse::err(
+                            id,
+                            error_codes::DEVICE_BUSY,
+                            format!("device {uri} is busy with an active scan session"),
+                            None,
+                        );
+                    }
+                }
+                match inspect_frame_or_device(&params).await {
+                    Ok(res) => {
+                        RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                    }
+                    Err(err) => {
+                        RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                    }
+                }
+            }
             Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
         },
         "inventory.scan" => match serde_json::from_value::<InventoryScanParams>(req.params) {
@@ -667,8 +715,8 @@ async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse 
             Ok(params) => {
                 let fallback_pack = auto_discover_default_ephpack()
                     .as_deref()
-                    .and_then(|p| LoadedFeaturePack::load(p).ok());
-                match build_ledger_gallery(&params, &state.ledger, fallback_pack.as_ref()) {
+                    .and_then(|p| LoadedFeaturePack::load_cached(p).ok());
+                match build_ledger_gallery(&params, &state.ledger, fallback_pack.as_deref()) {
                     Ok(res) => {
                         RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
                     }

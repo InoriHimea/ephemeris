@@ -164,6 +164,12 @@ class AssetGalleryItem {
   final String displayName;
   final String category; // "servant" | "craft_essence" | "exp" | "fou" | "ce_exp" | "command_code"
   final int rarity;
+  final int collectionNo;
+  final String? classId;
+  final String? obtainSource;
+  final String? protectionReason;
+  final int burnRarePrism;
+  final int burnManaPrism;
   final int inventoryCount;
   final int secondArchiveCount;
   final bool hasLockedAnchor;
@@ -183,6 +189,12 @@ class AssetGalleryItem {
     required this.displayName,
     required this.category,
     required this.rarity,
+    this.collectionNo = 0,
+    this.classId,
+    this.obtainSource,
+    this.protectionReason,
+    this.burnRarePrism = 0,
+    this.burnManaPrism = 0,
     required this.inventoryCount,
     required this.secondArchiveCount,
     required this.hasLockedAnchor,
@@ -205,6 +217,12 @@ class AssetGalleryItem {
       displayName: (j['display_name'] as String?) ?? '',
       category: (j['category'] as String?) ?? 'servant',
       rarity: (j['rarity'] as num?)?.toInt() ?? 0,
+      collectionNo: (j['collection_no'] as num?)?.toInt() ?? 0,
+      classId: j['class_id'] as String?,
+      obtainSource: j['obtain_source'] as String?,
+      protectionReason: j['protection_reason'] as String?,
+      burnRarePrism: (j['burn_rare_prism'] as num?)?.toInt() ?? 0,
+      burnManaPrism: (j['burn_mana_prism'] as num?)?.toInt() ?? 0,
       inventoryCount: (j['inventory_count'] as num?)?.toInt() ?? 0,
       secondArchiveCount: (j['second_archive_count'] as num?)?.toInt() ?? 0,
       hasLockedAnchor: (j['has_locked_anchor'] as bool?) ?? false,
