@@ -9,8 +9,9 @@ use crate::live_runner::{
 use crate::notify::{send_windows_toast, NotificationMessage, NotifySeverity};
 use crate::session::{SessionError, SessionManager};
 use core_hal::{
-    adb_connect_wireless, adb_disconnect_wireless, adb_enable_tcpip, adb_list_mdns_services,
-    adb_mdns_check, adb_pair_wireless, AndroidDirectEnumerator, CompositeEnumerator,
+    adb_connect_wireless, adb_disconnect_wireless, adb_enable_tcpip, adb_kill_server,
+    adb_list_mdns_services, adb_mdns_check, adb_pair_wireless, adb_resolved_binary_path,
+    adb_server_is_running, adb_start_server, AndroidDirectEnumerator, CompositeEnumerator,
     LdPlayer9Enumerator, MuMu12Enumerator,
 };
 use core_ipc::{
@@ -18,9 +19,11 @@ use core_ipc::{
     AdbPairParams, AdbTcpipParams, AssetsSyncParams, AssetsSyncResult, AuditLogItemDto,
     DaemonPingResult, DaemonShutdownParams, DeviceCaptureParams, InventoryExportParams,
     InventoryScanParams, IpcEndpoint, IpcListener, IpcStream, LedgerAuditLogsParams,
-    LedgerGalleryParams, LedgerUpdateRetentionParams, PanicStopAllParams, PanicStopAllResult,
-    PanicStopEvent, PreviewSubscribeParams, RpcNotification, RpcRequest, RpcResponse,
-    SessionIdParams, SessionStartParams, SessionSummary, VisionInspectParams, PROTOCOL_VERSION,
+    LedgerGalleryParams, LedgerUpdateRetentionParams, ManagedProcessInfo, PanicStopAllParams,
+    PanicStopAllResult, PanicStopEvent, PreviewSubscribeParams, ProcessListResult,
+    ProcessStopAllParams, ProcessStopAllResult, RpcNotification, RpcRequest, RpcResponse,
+    SessionIdParams, SessionStartParams, SessionState, SessionSummary, VisionInspectParams,
+    PROTOCOL_VERSION,
 };
 use core_ledger::{
     now_epoch_ms, ActionPolicy, AuditEventType, CronSchedule, LedgerStore, OperationKind,
@@ -31,6 +34,7 @@ use ephemeris_plugin_sdk::{AccountProfileId, ActionId, SessionId};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{broadcast, watch, Mutex};
@@ -66,6 +70,7 @@ struct SharedState {
     enumerator: CompositeEnumerator,
     events_tx: broadcast::Sender<RpcNotification>,
     shutdown_tx: watch::Sender<bool>,
+    active_ipc_clients: AtomicUsize,
 }
 
 /// Headless Ephemeris daemon process server.
@@ -103,6 +108,7 @@ impl EphemerisDaemon {
             enumerator,
             events_tx,
             shutdown_tx,
+            active_ipc_clients: AtomicUsize::new(0),
         });
 
         Self {
@@ -162,6 +168,15 @@ async fn handle_client(
     state: Arc<SharedState>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
+    struct ClientCountGuard(Arc<SharedState>);
+    impl Drop for ClientCountGuard {
+        fn drop(&mut self) {
+            self.0.active_ipc_clients.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    state.active_ipc_clients.fetch_add(1, Ordering::Relaxed);
+    let _client_guard = ClientCountGuard(Arc::clone(&state));
+
     let (mut reader, mut writer) = tokio::io::split(stream);
     let mut events_rx = state.events_tx.subscribe();
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<serde_json::Value>(64);
@@ -220,9 +235,18 @@ async fn handle_client(
 
         match req {
             Ok(request) => {
-                let is_shutdown = request.method == "daemon.shutdown";
+                let is_shutdown_method = request.method == "daemon.shutdown";
+                let is_stop_all_method = request.method == "process.stop_all";
                 let response = dispatch_rpc(&state, request).await;
-                let ok_shutdown = is_shutdown && response.error.is_none();
+                let ok_shutdown = response.error.is_none()
+                    && (is_shutdown_method
+                        || (is_stop_all_method
+                            && response
+                                .result
+                                .as_ref()
+                                .and_then(|r| r.get("daemon_shutting_down"))
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false)));
                 if let Ok(val) = serde_json::to_value(&response) {
                     if out_tx.send(val).await.is_err() {
                         break;
@@ -275,7 +299,174 @@ async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse 
                     None,
                 );
             }
-            RpcResponse::ok(id, json!({ "shutting_down": true }))
+            let stopped = state
+                .sessions
+                .lock()
+                .await
+                .panic_stop_all("daemon_shutdown");
+            for sid in &stopped {
+                let _ = state.ledger.revoke_session_tokens(sid);
+            }
+            RpcResponse::ok(
+                id,
+                json!({ "shutting_down": true, "stopped_sessions": stopped.len() }),
+            )
+        }
+        "process.list" => {
+            let sessions_snapshot = state.sessions.lock().await.list_sessions();
+            let active_sessions = sessions_snapshot
+                .iter()
+                .filter(|s| matches!(s.state, SessionState::Running | SessionState::Paused))
+                .count();
+            let active_write_sessions = sessions_snapshot
+                .iter()
+                .filter(|s| {
+                    matches!(s.state, SessionState::Running | SessionState::Paused)
+                        && s.is_write_session
+                })
+                .count();
+            let connected_ipc_clients = state.active_ipc_clients.load(Ordering::Relaxed);
+            let daemon_exe = std::env::current_exe()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned());
+            let adb_running = adb_server_is_running().await;
+            let adb_bin = adb_resolved_binary_path(None);
+
+            let processes = vec![
+                ManagedProcessInfo {
+                    id: "ephemerisd".to_owned(),
+                    name: "ephemerisd 后台守护进程".to_owned(),
+                    kind: "daemon".to_owned(),
+                    pid: Some(std::process::id()),
+                    status: "RUNNING".to_owned(),
+                    uptime_ms: Some(state.started_at.elapsed().as_millis() as u64),
+                    executable_path: daemon_exe,
+                    detail: format!(
+                        "v{} · {} 个活跃会话 · {} 个 IPC 连接 · 数据目录 {}",
+                        env!("CARGO_PKG_VERSION"),
+                        active_sessions,
+                        connected_ipc_clients,
+                        state.ledger.data_root().display()
+                    ),
+                    can_start: false,
+                    can_stop: true,
+                    can_restart: true,
+                },
+                ManagedProcessInfo {
+                    id: "adb-server".to_owned(),
+                    name: "Android 调试桥服务 (adb)".to_owned(),
+                    kind: "adb_server".to_owned(),
+                    pid: None,
+                    status: if adb_running { "RUNNING" } else { "STOPPED" }.to_owned(),
+                    uptime_ms: None,
+                    executable_path: adb_bin.clone(),
+                    detail: if adb_running {
+                        format!(
+                            "监听 127.0.0.1:5037 · {}",
+                            adb_bin.as_deref().unwrap_or("adb")
+                        )
+                    } else {
+                        "未启动（仅在连接手机或 ADB 模拟器时按需启用）".to_owned()
+                    },
+                    can_start: !adb_running,
+                    can_stop: adb_running,
+                    can_restart: true,
+                },
+            ];
+
+            let res = ProcessListResult {
+                daemon_pid: std::process::id(),
+                active_sessions,
+                active_write_sessions,
+                connected_ipc_clients,
+                processes,
+            };
+            RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+        }
+        "process.adb_start" => match adb_start_server(None).await {
+            Ok(message) => RpcResponse::ok(
+                id,
+                serde_json::to_value(AdbActionResult {
+                    ok: true,
+                    message,
+                    suggested_address: None,
+                })
+                .unwrap_or(Value::Null),
+            ),
+            Err(err) => RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None),
+        },
+        "process.adb_kill" => match adb_kill_server(None).await {
+            Ok(message) => RpcResponse::ok(
+                id,
+                serde_json::to_value(AdbActionResult {
+                    ok: true,
+                    message,
+                    suggested_address: None,
+                })
+                .unwrap_or(Value::Null),
+            ),
+            Err(err) => RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None),
+        },
+        "process.adb_restart" => {
+            let _ = adb_kill_server(None).await;
+            match adb_start_server(None).await {
+                Ok(message) => RpcResponse::ok(
+                    id,
+                    serde_json::to_value(AdbActionResult {
+                        ok: true,
+                        message,
+                        suggested_address: None,
+                    })
+                    .unwrap_or(Value::Null),
+                ),
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                }
+            }
+        }
+        "process.stop_all" => {
+            let params: ProcessStopAllParams =
+                serde_json::from_value(req.params).unwrap_or(ProcessStopAllParams {
+                    stop_daemon: true,
+                    stop_adb: false,
+                    force: false,
+                    reason: None,
+                });
+            let has_write = state.sessions.lock().await.has_active_write_session();
+            if has_write && !params.force {
+                return RpcResponse::err(
+                    id,
+                    error_codes::ACTIVE_WRITE_SESSION,
+                    "cannot stop processes while an active write session is running; pass force=true to override",
+                    None,
+                );
+            }
+            let reason = params
+                .reason
+                .as_deref()
+                .unwrap_or("process_stop_all")
+                .to_owned();
+            let stopped = state.sessions.lock().await.panic_stop_all(&reason);
+            for sid in &stopped {
+                let _ = state.ledger.revoke_session_tokens(sid);
+            }
+
+            let (adb_stopped, adb_message) = if params.stop_adb {
+                match adb_kill_server(None).await {
+                    Ok(msg) => (true, Some(msg)),
+                    Err(err) => (false, Some(err.to_string())),
+                }
+            } else {
+                (false, None)
+            };
+
+            let res = ProcessStopAllResult {
+                stopped_sessions: stopped.len(),
+                adb_stopped,
+                adb_message,
+                daemon_shutting_down: params.stop_daemon,
+            };
+            RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
         }
         "device.discover" => {
             let devices = state.enumerator.discover_all().await;

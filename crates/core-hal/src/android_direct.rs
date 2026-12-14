@@ -801,6 +801,54 @@ pub async fn adb_mdns_check(explicit_adb: Option<&str>) -> Result<String, HalErr
     .await
 }
 
+/// Probes `127.0.0.1:5037` to check whether an ADB background server is currently running.
+pub async fn adb_server_is_running() -> bool {
+    tokio::time::timeout(
+        std::time::Duration::from_millis(180),
+        tokio::net::TcpStream::connect("127.0.0.1:5037"),
+    )
+    .await
+    .is_ok_and(|res| res.is_ok())
+}
+
+/// Returns the preferred resolved `adb` executable path (bundled `platform-tools/adb.exe` first).
+pub fn adb_resolved_binary_path(explicit_adb: Option<&str>) -> Option<String> {
+    resolve_adb_candidates(explicit_adb)
+        .into_iter()
+        .find(|p| p.is_file() || p.as_os_str() == "adb" || p.as_os_str() == "adb.exe")
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Starts the background ADB server (`adb start-server`).
+pub async fn adb_start_server(explicit_adb: Option<&str>) -> Result<String, HalError> {
+    let out = run_adb_command(
+        explicit_adb,
+        &["start-server"],
+        std::time::Duration::from_secs(12),
+    )
+    .await?;
+    Ok(if out.is_empty() {
+        "ADB server started".to_owned()
+    } else {
+        out
+    })
+}
+
+/// Stops the background ADB server (`adb kill-server`).
+pub async fn adb_kill_server(explicit_adb: Option<&str>) -> Result<String, HalError> {
+    let out = run_adb_command(
+        explicit_adb,
+        &["kill-server"],
+        std::time::Duration::from_secs(10),
+    )
+    .await?;
+    Ok(if out.is_empty() {
+        "ADB server stopped".to_owned()
+    } else {
+        out
+    })
+}
+
 /// Switches a USB-connected Android phone into Wi-Fi TCP/IP ADB mode (`adb tcpip <port>`),
 /// automatically ignoring local emulators when `serial` is omitted, queries the phone's LAN Wi-Fi IP,
 /// and attempts to auto-connect over Wi-Fi so the user can unplug USB immediately.

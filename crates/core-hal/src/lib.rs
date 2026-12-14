@@ -14,8 +14,9 @@ pub mod mumu12;
 pub mod viewport;
 
 pub use android_direct::{
-    adb_connect_wireless, adb_disconnect_wireless, adb_enable_tcpip, adb_list_mdns_services,
-    adb_mdns_check, adb_pair_wireless, encode_scrcpy_touch_event, is_emulator_adb_serial,
+    adb_connect_wireless, adb_disconnect_wireless, adb_enable_tcpip, adb_kill_server,
+    adb_list_mdns_services, adb_mdns_check, adb_pair_wireless, adb_resolved_binary_path,
+    adb_server_is_running, adb_start_server, encode_scrcpy_touch_event, is_emulator_adb_serial,
     is_wireless_adb_serial, parse_adb_devices_long, parse_adb_mdns_services, parse_android_wifi_ip,
     select_physical_usb_serial, AdbDeviceEntry, AdbMdnsService, AdbTcpipResult,
     AndroidDirectDriver, AndroidDirectEnumerator,

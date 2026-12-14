@@ -622,3 +622,51 @@ pub struct AuditLogItemDto {
     pub screenshot_path: Option<String>,
     pub created_at: i64,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedProcessInfo {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uptime_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_path: Option<String>,
+    pub detail: String,
+    pub can_start: bool,
+    pub can_stop: bool,
+    pub can_restart: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessListResult {
+    pub daemon_pid: u32,
+    pub active_sessions: usize,
+    pub active_write_sessions: usize,
+    pub connected_ipc_clients: usize,
+    pub processes: Vec<ManagedProcessInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessStopAllParams {
+    #[serde(default = "default_true")]
+    pub stop_daemon: bool,
+    #[serde(default)]
+    pub stop_adb: bool,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessStopAllResult {
+    pub stopped_sessions: usize,
+    pub adb_stopped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adb_message: Option<String>,
+    pub daemon_shutting_down: bool,
+}

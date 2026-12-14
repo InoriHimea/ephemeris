@@ -4,6 +4,23 @@
 
 ---
 
+## [v1.0.0-rc.7] - 2026-12-14（客户端退出关联进程提醒与一并终止、桌面端内置「进程管理」控制台）
+
+### 新增功能
+- **退出客户端智能提醒与关联进程联停（`apps/windows-client/lib/main.dart`）**：
+  - 接入 `AppLifecycleListener.onExitRequested` 拦截 Windows 原生关闭按钮（`X` / `Alt+F4`）以及顶部退出按钮；
+  - 退出前自动刷新并列出当前仍在运行的关联后台进程（`ephemerisd`、`ephemeris-cli stdio-bridge`、`adb.exe` 及 Windows 残留旧守护进程）与活跃会话提示；
+  - 支持用户按需勾选是否同时终止 `ephemerisd` 与 `adb kill-server`，或一键选择 **「仅退出界面（后台继续驻留）」** / **「退出并终止所选进程」**。
+- **客户端内置「进程管理」页面（`apps/windows-client/lib/pages/process_manager_page.dart`）**：
+  - 实时展示桌面 GUI、IPC 桥接子进程、`ephemerisd` 守护进程、`adb` 调试桥及残留 `ephemerisd.exe` 的 PID、运行时长、路径与在线状态；
+  - 支持在客户端内直接对各关联进程执行 **启动 / 重启 / 停止 / 强制终止**，支持对守护进程内任务会话执行 **暂停 / 恢复 / 终止 / 全部急停**，且在 `ephemerisd` 已停止状态下仍可离线探测并重新拉起或管理 `adb`。
+- **守护进程与 CLI 进程管理接口（`core-hal` / `core-ipc` / `ephemerisd` / `ephemeris-cli`）**：
+  - 新增 `process.list`、`process.stop_all`、`process.adb_start`、`process.adb_kill`、`process.adb_restart` RPC；
+  - `daemon.shutdown` 与 `process.stop_all` 关闭前先安全急停所有活跃会话并吊销未用 Quota Token；
+  - CLI 新增 `ephemeris-cli process {list, stop-all, adb-start, adb-kill, adb-restart}` 子命令。
+
+---
+
 ## [v1.0.0-rc.6] - 2026-12-13（Flutter Desktop GUI 全量接通真实 `ephemerisd`、多页无惯性自动翻页盘点与 CSV/JSON 导出、实机 ROI 精度校准）
 
 ### 新增功能

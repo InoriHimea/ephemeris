@@ -314,3 +314,47 @@ class CronScheduleModel {
         'enabled': enabled,
       };
 }
+
+class ManagedProcessModel {
+  final String id;
+  final String name;
+  final String kind; // "client" | "bridge" | "daemon" | "adb_server" | "orphan"
+  final int? pid;
+  final String status; // "RUNNING" | "STOPPED"
+  final int? uptimeMs;
+  final String? executablePath;
+  final String detail;
+  final bool canStart;
+  final bool canStop;
+  final bool canRestart;
+
+  const ManagedProcessModel({
+    required this.id,
+    required this.name,
+    required this.kind,
+    this.pid,
+    required this.status,
+    this.uptimeMs,
+    this.executablePath,
+    required this.detail,
+    this.canStart = false,
+    this.canStop = false,
+    this.canRestart = false,
+  });
+
+  factory ManagedProcessModel.fromJson(Map<String, dynamic> j) {
+    return ManagedProcessModel(
+      id: (j['id'] as String?) ?? '',
+      name: (j['name'] as String?) ?? '',
+      kind: (j['kind'] as String?) ?? 'daemon',
+      pid: (j['pid'] as num?)?.toInt(),
+      status: (j['status'] as String?) ?? 'STOPPED',
+      uptimeMs: (j['uptime_ms'] as num?)?.toInt(),
+      executablePath: j['executable_path'] as String?,
+      detail: (j['detail'] as String?) ?? '',
+      canStart: (j['can_start'] as bool?) ?? false,
+      canStop: (j['can_stop'] as bool?) ?? false,
+      canRestart: (j['can_restart'] as bool?) ?? false,
+    );
+  }
+}

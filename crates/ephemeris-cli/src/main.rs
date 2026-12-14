@@ -7,8 +7,8 @@ use core_ipc::{
     AdbTcpipParams, AssetsSyncParams, AssetsSyncResult, DaemonPingResult, DeviceCaptureParams,
     DeviceCaptureResult, InventoryExportParams, InventoryExportResult, InventoryScanParams,
     InventoryScanResult, IpcClient, IpcEndpoint, PanicStopAllParams, PanicStopAllResult,
-    PluginTaskSpec, RpcRequest, SessionIdParams, SessionStartParams, SessionSummary,
-    VisionInspectParams, VisionInspectResult,
+    PluginTaskSpec, ProcessListResult, ProcessStopAllParams, ProcessStopAllResult, RpcRequest,
+    SessionIdParams, SessionStartParams, SessionSummary, VisionInspectParams, VisionInspectResult,
 };
 use ephemeris_plugin_sdk::{AccountProfileId, SessionId};
 use serde_json::{json, Value};
@@ -149,6 +149,35 @@ enum Commands {
     },
     /// Persistent newline-delimited JSON-RPC 2.0 stdin/stdout bridge for desktop GUI clients.
     StdioBridge,
+    /// Inspect and manage related background processes (`ephemerisd`, `adb` server, active sessions).
+    Process {
+        #[command(subcommand)]
+        action: ProcessAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ProcessAction {
+    /// List status of `ephemerisd`, `adb` server, and active sessions.
+    List,
+    /// Stop all active sessions and optionally shut down `ephemerisd` and `adb` server.
+    StopAll {
+        /// Also stop the `adb` background server (`adb kill-server`).
+        #[arg(long, default_value_t = false)]
+        stop_adb: bool,
+        /// Keep `ephemerisd` running (only stop sessions / adb).
+        #[arg(long, default_value_t = false)]
+        keep_daemon: bool,
+        /// Force stop even if an active write session is running.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+    /// Start the bundled `adb` background server.
+    AdbStart,
+    /// Stop the `adb` background server (`adb kill-server`).
+    AdbKill,
+    /// Restart the `adb` background server (`kill-server` + `start-server`).
+    AdbRestart,
 }
 
 #[derive(Debug, Subcommand)]
@@ -625,6 +654,78 @@ async fn main() -> anyhow::Result<()> {
         Commands::StdioBridge => {
             run_stdio_bridge(client).await?;
         }
+        Commands::Process { action } => match action {
+            ProcessAction::List => {
+                let res: ProcessListResult = client.call("process.list", &json!({})).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!(
+                        "Managed processes (daemon_pid={}, active_sessions={}, ipc_clients={}):",
+                        res.daemon_pid, res.active_sessions, res.connected_ipc_clients
+                    );
+                    for p in res.processes {
+                        let pid_s = p
+                            .pid
+                            .map(|v| format!("pid={v}"))
+                            .unwrap_or_else(|| "pid=-".into());
+                        println!("  - [{}] {} ({}) :: {}", p.status, p.name, pid_s, p.detail);
+                    }
+                }
+            }
+            ProcessAction::StopAll {
+                stop_adb,
+                keep_daemon,
+                force,
+            } => {
+                let res: ProcessStopAllResult = client
+                    .call(
+                        "process.stop_all",
+                        &ProcessStopAllParams {
+                            stop_daemon: !keep_daemon,
+                            stop_adb,
+                            force,
+                            reason: Some("cli_process_stop_all".into()),
+                        },
+                    )
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!(
+                        "Stopped {} session(s), adb_stopped={}, daemon_shutting_down={}",
+                        res.stopped_sessions, res.adb_stopped, res.daemon_shutting_down
+                    );
+                    if let Some(msg) = res.adb_message {
+                        println!("ADB: {msg}");
+                    }
+                }
+            }
+            ProcessAction::AdbStart => {
+                let res: AdbActionResult = client.call("process.adb_start", &json!({})).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!("{}", res.message);
+                }
+            }
+            ProcessAction::AdbKill => {
+                let res: AdbActionResult = client.call("process.adb_kill", &json!({})).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!("{}", res.message);
+                }
+            }
+            ProcessAction::AdbRestart => {
+                let res: AdbActionResult = client.call("process.adb_restart", &json!({})).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!("{}", res.message);
+                }
+            }
+        },
         Commands::PackInfo { .. } => unreachable!("handled before daemon connect"),
     }
 
@@ -1049,6 +1150,16 @@ mod tests {
         ])
         .is_ok());
         assert!(Cli::try_parse_from(["ephemeris-cli", "stdio-bridge"]).is_ok());
+        assert!(Cli::try_parse_from(["ephemeris-cli", "process", "list"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "ephemeris-cli",
+            "process",
+            "stop-all",
+            "--stop-adb",
+            "--force"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from(["ephemeris-cli", "process", "adb-kill"]).is_ok());
         let qr = render_qr_for_dark_terminal(&build_adb_qr_payload("ADB_WIFI_test", "abc1234567"))
             .unwrap();
         // Top row is quiet zone -> must be white foreground blocks ('█') on dark terminals

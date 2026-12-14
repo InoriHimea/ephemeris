@@ -6,7 +6,8 @@ import '../models/ephemeris_models.dart';
 
 /// Live RPC bridge connecting the Flutter Desktop console to local `ephemerisd`
 /// over OS-scoped Named Pipe / Unix Domain Socket via `ephemeris-cli stdio-bridge`
-/// (zero open TCP ports, zero firewall prompts, auto-spawns `ephemerisd` on demand).
+/// (zero open TCP ports, zero firewall prompts, auto-spawns `ephemerisd` on demand,
+/// and provides full lifecycle management for `ephemerisd`, `stdio-bridge`, and `adb`).
 class DaemonService extends ChangeNotifier {
   static const String defaultAccountId = 'acc-main';
   static const String defaultGameId = 'game-fgo-cn';
@@ -20,6 +21,11 @@ class DaemonService extends ChangeNotifier {
   String daemonVersion = '-';
   int daemonPid = 0;
   int daemonUptimeMs = 0;
+  int connectedIpcClients = 0;
+  int activeSessionsCount = 0;
+  int activeWriteSessionsCount = 0;
+  bool adbServerRunning = false;
+
   String? packVersion;
   int totalCatalogCount = 0;
   int ownedUniqueCount = 0;
@@ -31,6 +37,7 @@ class DaemonService extends ChangeNotifier {
   List<DeviceModel> devices = [];
   String? selectedDeviceUri;
   List<SessionModel> sessions = [];
+  List<ManagedProcessModel> managedProcesses = [];
   InspectSummaryModel? lastInspect;
   List<AssetGalleryItem> gallery = [];
   List<PendingHighTierActionModel> pendingActions = [];
@@ -48,6 +55,8 @@ class DaemonService extends ChangeNotifier {
     unawaited(connectAndSync());
   }
 
+  int? get bridgePid => _bridgeProcess?.pid;
+
   String _siblingBinaryPath(String baseName) {
     final exeDir = File(Platform.resolvedExecutable).parent;
     final name = Platform.isWindows ? '$baseName.exe' : baseName;
@@ -55,6 +64,17 @@ class DaemonService extends ChangeNotifier {
     if (direct.existsSync()) {
       return direct.path;
     }
+    return name;
+  }
+
+  String _bundledAdbPath() {
+    final exeDir = File(Platform.resolvedExecutable).parent;
+    final name = Platform.isWindows ? 'adb.exe' : 'adb';
+    final sep = Platform.pathSeparator;
+    final bundled = File('${exeDir.path}${sep}platform-tools$sep$name');
+    if (bundled.existsSync()) return bundled.path;
+    final direct = File('${exeDir.path}$sep$name');
+    if (direct.existsSync()) return direct.path;
     return name;
   }
 
@@ -86,12 +106,14 @@ class DaemonService extends ChangeNotifier {
       } else {
         connected = false;
         lastError = '无法连接 ephemerisd，请确认 ephemerisd.exe 与 ephemeris-cli.exe 位于同目录。';
-        statusMessage = '未连接守护进程（点击右上角重连）';
+        statusMessage = '未连接守护进程（可在「进程管理」或右上角启动/重连）';
+        await refreshProcesses();
       }
     } catch (e) {
       connected = false;
       lastError = '连接守护进程失败：$e';
       statusMessage = '连接失败';
+      await refreshProcesses();
     } finally {
       connecting = false;
       notifyListeners();
@@ -194,9 +216,12 @@ class DaemonService extends ChangeNotifier {
       }
     }
     _pending.clear();
+    _bridgeProcess = null;
     if (connected) {
       connected = false;
-      statusMessage = '与 ephemerisd 断开连接（点击重连恢复）';
+      daemonPid = 0;
+      statusMessage = '与 ephemerisd 断开连接（可在「进程管理」重新启动）';
+      unawaited(refreshProcesses());
       notifyListeners();
     }
   }
@@ -204,8 +229,14 @@ class DaemonService extends ChangeNotifier {
   Future<void> _closeBridge() async {
     await _stdoutSub?.cancel();
     _stdoutSub = null;
-    _bridgeProcess?.kill();
+    final proc = _bridgeProcess;
     _bridgeProcess = null;
+    if (proc != null) {
+      try {
+        await proc.stdin.close();
+      } catch (_) {}
+      proc.kill();
+    }
     for (final c in _pending.values) {
       if (!c.isCompleted) {
         c.completeError(Exception('IPC bridge closed'));
@@ -228,6 +259,7 @@ class DaemonService extends ChangeNotifier {
       final ping = await _call('daemon.ping', const {}) as Map<String, dynamic>;
       daemonUptimeMs = (ping['uptime_ms'] as num?)?.toInt() ?? daemonUptimeMs;
       await refreshSessions();
+      await refreshProcesses();
     } catch (_) {
       // Handled by bridge close callback
     }
@@ -261,17 +293,411 @@ class DaemonService extends ChangeNotifier {
     });
   }
 
-  /// Refreshes devices, sessions, gallery, pending actions, audit logs, and Cron schedules.
+  /// Refreshes devices, sessions, processes, gallery, pending actions, audit logs, and Cron schedules.
   Future<void> refreshAll() async {
-    if (!connected) return;
+    if (!connected) {
+      await refreshProcesses();
+      return;
+    }
     await Future.wait([
       discoverDevices(),
       refreshSessions(),
+      refreshProcesses(),
       refreshGalleryAndAudit(),
       refreshPendingActions(),
       refreshCronSchedules(),
     ]);
   }
+
+  // ============================================================================
+  // Process Lifecycle & Management (GUI + stdio-bridge + ephemerisd + adb)
+  // ============================================================================
+
+  /// Refreshes the complete live list of related processes, working both when `ephemerisd`
+  /// is running and when it is stopped.
+  Future<void> refreshProcesses() async {
+    final list = <ManagedProcessModel>[
+      ManagedProcessModel(
+        id: 'ephemeris-client',
+        name: 'Ephemeris 桌面客户端 (GUI)',
+        kind: 'client',
+        pid: pid,
+        status: 'RUNNING',
+        executablePath: Platform.resolvedExecutable,
+        detail: '当前图形控制台进程（支持关闭时选择后台驻留或一并终止关联进程）',
+      ),
+      ManagedProcessModel(
+        id: 'ephemeris-bridge',
+        name: 'IPC 桥接子进程 (ephemeris-cli stdio-bridge)',
+        kind: 'bridge',
+        pid: _bridgeProcess?.pid,
+        status: _bridgeProcess != null ? 'RUNNING' : 'STOPPED',
+        executablePath: _siblingBinaryPath('ephemeris-cli'),
+        detail: _bridgeProcess != null
+            ? '已连接本地 Named Pipe / UDS（无开放端口，随 GUI 退出自动回收）'
+            : '未运行（连接守护进程时自动启动）',
+        canStart: _bridgeProcess == null && connected,
+        canStop: _bridgeProcess != null,
+        canRestart: connected,
+      ),
+    ];
+
+    int? activeDaemonPid;
+    if (connected) {
+      try {
+        final raw = await _call('process.list', const {}) as Map<String, dynamic>;
+        activeDaemonPid = (raw['daemon_pid'] as num?)?.toInt();
+        daemonPid = activeDaemonPid ?? daemonPid;
+        activeSessionsCount = (raw['active_sessions'] as num?)?.toInt() ?? 0;
+        activeWriteSessionsCount = (raw['active_write_sessions'] as num?)?.toInt() ?? 0;
+        connectedIpcClients = (raw['connected_ipc_clients'] as num?)?.toInt() ?? 0;
+
+        final remoteProcs = (raw['processes'] as List<dynamic>? ?? const [])
+            .whereType<Map<String, dynamic>>()
+            .map(ManagedProcessModel.fromJson)
+            .toList();
+        for (final p in remoteProcs) {
+          if (p.id == 'adb-server') {
+            adbServerRunning = p.status == 'RUNNING';
+          }
+          list.add(p);
+        }
+      } catch (_) {
+        // Fall through to local offline probe below
+      }
+    }
+
+    if (!list.any((p) => p.id == 'ephemerisd')) {
+      activeSessionsCount = 0;
+      activeWriteSessionsCount = 0;
+      connectedIpcClients = 0;
+      list.add(
+        ManagedProcessModel(
+          id: 'ephemerisd',
+          name: 'ephemerisd 后台守护进程',
+          kind: 'daemon',
+          pid: null,
+          status: 'STOPPED',
+          executablePath: _siblingBinaryPath('ephemerisd'),
+          detail: '未运行（点击「启动」拉起后台引擎与 SQLite 账本）',
+          canStart: true,
+          canStop: false,
+          canRestart: false,
+        ),
+      );
+    }
+
+    if (!list.any((p) => p.id == 'adb-server')) {
+      final adbUp = await _probeAdbPort5037();
+      adbServerRunning = adbUp;
+      final adbPath = _bundledAdbPath();
+      list.add(
+        ManagedProcessModel(
+          id: 'adb-server',
+          name: 'Android 调试桥服务 (adb)',
+          kind: 'adb_server',
+          pid: null,
+          status: adbUp ? 'RUNNING' : 'STOPPED',
+          executablePath: adbPath,
+          detail: adbUp
+              ? '监听 127.0.0.1:5037 · $adbPath'
+              : '未启动（仅在连接手机或 ADB 模拟器时按需启用）',
+          canStart: !adbUp,
+          canStop: adbUp,
+          canRestart: true,
+        ),
+      );
+    }
+
+    // Detect any extra/orphan ephemerisd.exe instances on Windows so users can clean them up in-app
+    final osDaemonPids = await _findOsDaemonPids();
+    for (final orphanPid in osDaemonPids) {
+      if (activeDaemonPid != null && orphanPid == activeDaemonPid) continue;
+      list.add(
+        ManagedProcessModel(
+          id: 'ephemerisd-orphan-$orphanPid',
+          name: '残留 ephemerisd 进程 (PID $orphanPid)',
+          kind: 'orphan',
+          pid: orphanPid,
+          status: 'RUNNING',
+          detail: '检测到未受当前 GUI 管理的旧版或重复守护进程，可直接在此终止',
+          canStop: true,
+        ),
+      );
+    }
+
+    managedProcesses = list;
+    notifyListeners();
+  }
+
+  Future<bool> _probeAdbPort5037() async {
+    try {
+      final sock = await Socket.connect(
+        '127.0.0.1',
+        5037,
+        timeout: const Duration(milliseconds: 180),
+      );
+      sock.destroy();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<List<int>> _findOsDaemonPids() async {
+    if (!Platform.isWindows) return const [];
+    try {
+      final res = await Process.run(
+        'tasklist',
+        const ['/FI', 'IMAGENAME eq ephemerisd.exe', '/FO', 'CSV', '/NH'],
+      );
+      if (res.exitCode != 0) return const [];
+      final out = res.stdout.toString();
+      final pids = <int>[];
+      for (final line in const LineSplitter().convert(out)) {
+        final trimmed = line.trim();
+        if (!trimmed.startsWith('"ephemerisd.exe"')) continue;
+        final parts = trimmed.split('","');
+        if (parts.length >= 2) {
+          final parsed = int.tryParse(parts[1].replaceAll('"', '').trim());
+          if (parsed != null && parsed > 0) {
+            pids.add(parsed);
+          }
+        }
+      }
+      return pids;
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  Future<void> startDaemon() async {
+    await connectAndSync();
+  }
+
+  Future<void> stopDaemon({bool force = true}) async {
+    busy = true;
+    lastError = null;
+    statusMessage = '正在停止后台守护进程 ephemerisd...';
+    notifyListeners();
+
+    final knownPid = daemonPid;
+    try {
+      if (connected) {
+        await _call('daemon.shutdown', {'force': force});
+      }
+    } catch (e) {
+      lastError = '优雅关闭守护进程返回提示：$e';
+    } finally {
+      _pollTimer?.cancel();
+      await _closeBridge();
+      connected = false;
+      daemonPid = 0;
+      sessions = [];
+      await Future<void>.delayed(const Duration(milliseconds: 350));
+      if (knownPid > 0) {
+        final stillAlive = (await _findOsDaemonPids()).contains(knownPid);
+        if (stillAlive) {
+          await killProcessByPid(knownPid, label: 'ephemerisd', refreshAfter: false);
+        }
+      }
+      statusMessage = '已停止 ephemerisd 后台守护进程';
+      busy = false;
+      await refreshProcesses();
+      notifyListeners();
+    }
+  }
+
+  Future<void> restartDaemon() async {
+    await stopDaemon(force: true);
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    await connectAndSync();
+  }
+
+  Future<void> restartBridge() async {
+    if (!connected) {
+      await connectAndSync();
+      return;
+    }
+    statusMessage = '正在重建 IPC 桥接子进程...';
+    notifyListeners();
+    final ok = await _openBridgeAndPing();
+    if (ok) {
+      connected = true;
+      statusMessage = 'IPC 桥接子进程已重建 (PID ${_bridgeProcess?.pid ?? '-'})';
+      await refreshProcesses();
+    } else {
+      connected = false;
+      statusMessage = '重建 IPC 桥接失败，请检查 ephemerisd 是否在线';
+      await refreshProcesses();
+    }
+    notifyListeners();
+  }
+
+  Future<void> startAdbServer() async {
+    busy = true;
+    lastError = null;
+    statusMessage = '正在启动 ADB 调试桥服务...';
+    notifyListeners();
+    try {
+      if (connected) {
+        final res = await _call('process.adb_start', const {}) as Map<String, dynamic>;
+        statusMessage = (res['message'] as String?) ?? 'ADB 服务已启动';
+      } else {
+        final res = await Process.run(_bundledAdbPath(), const ['start-server']);
+        if (res.exitCode != 0) {
+          throw Exception(res.stderr.toString().trim());
+        }
+        statusMessage = 'ADB 服务已启动';
+      }
+    } catch (e) {
+      lastError = '启动 ADB 服务失败：$e';
+      statusMessage = '启动 ADB 服务失败';
+    } finally {
+      busy = false;
+      await refreshProcesses();
+      if (connected) await discoverDevices();
+      notifyListeners();
+    }
+  }
+
+  Future<void> stopAdbServer() async {
+    busy = true;
+    lastError = null;
+    statusMessage = '正在停止 ADB 调试桥服务 (adb kill-server)...';
+    notifyListeners();
+    try {
+      if (connected) {
+        final res = await _call('process.adb_kill', const {}) as Map<String, dynamic>;
+        statusMessage = (res['message'] as String?) ?? 'ADB 服务已停止';
+      } else {
+        await Process.run(_bundledAdbPath(), const ['kill-server']);
+        statusMessage = 'ADB 服务已停止';
+      }
+    } catch (e) {
+      lastError = '停止 ADB 服务失败：$e';
+      statusMessage = '停止 ADB 服务失败';
+    } finally {
+      busy = false;
+      await refreshProcesses();
+      notifyListeners();
+    }
+  }
+
+  Future<void> restartAdbServer() async {
+    busy = true;
+    lastError = null;
+    statusMessage = '正在重启 ADB 调试桥服务...';
+    notifyListeners();
+    try {
+      if (connected) {
+        final res = await _call('process.adb_restart', const {}) as Map<String, dynamic>;
+        statusMessage = (res['message'] as String?) ?? 'ADB 服务已重启';
+      } else {
+        await Process.run(_bundledAdbPath(), const ['kill-server']);
+        await Process.run(_bundledAdbPath(), const ['start-server']);
+        statusMessage = 'ADB 服务已重启';
+      }
+    } catch (e) {
+      lastError = '重启 ADB 服务失败：$e';
+      statusMessage = '重启 ADB 服务失败';
+    } finally {
+      busy = false;
+      await refreshProcesses();
+      if (connected) await discoverDevices();
+      notifyListeners();
+    }
+  }
+
+  Future<void> killProcessByPid(
+    int targetPid, {
+    String label = '进程',
+    bool refreshAfter = true,
+  }) async {
+    try {
+      if (Platform.isWindows) {
+        await Process.run('taskkill', ['/PID', '$targetPid', '/F']);
+      } else {
+        Process.killPid(targetPid, ProcessSignal.sigterm);
+      }
+      statusMessage = '已终止 $label (PID $targetPid)';
+    } catch (e) {
+      lastError = '终止 $label (PID $targetPid) 失败：$e';
+    }
+    if (refreshAfter) {
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      await refreshProcesses();
+    }
+  }
+
+  /// Stops selected background processes cleanly (used both by Process Manager and Exit Confirmation).
+  Future<void> stopSelectedProcesses({
+    required bool stopDaemon,
+    required bool stopAdb,
+    bool stopOrphans = true,
+    bool force = true,
+    String reason = 'user_requested_stop',
+  }) async {
+    busy = true;
+    lastError = null;
+    statusMessage = '正在终止所选关联进程...';
+    notifyListeners();
+
+    final knownDaemonPid = daemonPid;
+    try {
+      if (connected && (stopDaemon || stopAdb)) {
+        try {
+          await _call('process.stop_all', {
+            'stop_daemon': stopDaemon,
+            'stop_adb': stopAdb,
+            'force': force,
+            'reason': reason,
+          });
+        } catch (_) {
+          // Fallback handled below
+          if (stopAdb) {
+            try {
+              await Process.run(_bundledAdbPath(), const ['kill-server']);
+            } catch (_) {}
+          }
+        }
+      } else if (!connected && stopAdb) {
+        try {
+          await Process.run(_bundledAdbPath(), const ['kill-server']);
+        } catch (_) {}
+      }
+
+      if (stopDaemon) {
+        _pollTimer?.cancel();
+        await _closeBridge();
+        connected = false;
+        daemonPid = 0;
+        sessions = [];
+        await Future<void>.delayed(const Duration(milliseconds: 350));
+        if (knownDaemonPid > 0 && (await _findOsDaemonPids()).contains(knownDaemonPid)) {
+          await killProcessByPid(knownDaemonPid, label: 'ephemerisd', refreshAfter: false);
+        }
+      }
+
+      if (stopOrphans) {
+        final leftovers = await _findOsDaemonPids();
+        for (final opid in leftovers) {
+          if (!stopDaemon && opid == knownDaemonPid) continue;
+          await killProcessByPid(opid, label: '残留 ephemerisd', refreshAfter: false);
+        }
+      }
+
+      statusMessage = '已终止所选关联进程';
+    } finally {
+      busy = false;
+      await refreshProcesses();
+      notifyListeners();
+    }
+  }
+
+  // ============================================================================
+  // Device Discovery, Live Inspect, Inventory Scan & Sessions
+  // ============================================================================
 
   Future<void> discoverDevices() async {
     if (!connected) return;
@@ -308,8 +734,35 @@ class DaemonService extends ChangeNotifier {
           .whereType<Map<String, dynamic>>()
           .map(SessionModel.fromJson)
           .toList();
+      activeSessionsCount = sessions
+          .where((s) => s.state == 'RUNNING' || s.state == 'PAUSED')
+          .length;
       notifyListeners();
     } catch (_) {}
+  }
+
+  Future<void> pauseSession(String sessionId) async {
+    if (!connected) return;
+    try {
+      await _call('session.pause', {'session_id': sessionId});
+      statusMessage = '已暂停会话 $sessionId';
+      await refreshSessions();
+    } catch (e) {
+      lastError = '暂停会话失败：$e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> resumeSession(String sessionId) async {
+    if (!connected) return;
+    try {
+      await _call('session.resume', {'session_id': sessionId});
+      statusMessage = '已恢复会话 $sessionId';
+      await refreshSessions();
+    } catch (e) {
+      lastError = '恢复会话失败：$e';
+      notifyListeners();
+    }
   }
 
   Future<void> refreshGalleryAndAudit() async {
@@ -388,7 +841,6 @@ class DaemonService extends ChangeNotifier {
       final rawPath =
           '${Directory.systemTemp.path}${Platform.pathSeparator}ephemeris_raw_$ts.png';
 
-      // Capture clean normalized 1920x1080 raw frame for crisp UI display (CustomPaint draws ROI)
       await _call(
         'device.capture',
         {
@@ -439,7 +891,6 @@ class DaemonService extends ChangeNotifier {
         );
       }
 
-      // Clean up older temporary preview PNG
       final oldFile = _lastTempPreviewFile;
       if (oldFile != null && oldFile != rawPath) {
         try {
@@ -512,6 +963,7 @@ class DaemonService extends ChangeNotifier {
         ],
       });
       await refreshSessions();
+      await refreshProcesses();
     } catch (e) {
       lastError = '启动盘点会话失败：$e';
       statusMessage = '启动会话失败';
@@ -525,6 +977,7 @@ class DaemonService extends ChangeNotifier {
       await _call('session.stop', {'session_id': sessionId});
       statusMessage = '已停止会话 $sessionId';
       await refreshSessions();
+      await refreshProcesses();
     } catch (e) {
       lastError = '停止会话失败：$e';
       notifyListeners();
@@ -543,6 +996,7 @@ class DaemonService extends ChangeNotifier {
       final stopped = (res['stopped_sessions'] as List<dynamic>? ?? const []).length;
       statusMessage = '全局急停已生效（$reason），立即中止 $stopped 个会话并撤销未用配额。';
       await refreshSessions();
+      await refreshProcesses();
       await refreshGalleryAndAudit();
     } catch (e) {
       lastError = '急停广播失败：$e';
