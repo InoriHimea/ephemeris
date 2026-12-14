@@ -651,7 +651,7 @@ pub fn resolve_adb_candidates(explicit: Option<&str>) -> Vec<std::path::PathBuf>
     out
 }
 
-async fn run_adb_command(
+pub(crate) async fn run_adb_command(
     explicit_adb: Option<&str>,
     args: &[&str],
     timeout: std::time::Duration,

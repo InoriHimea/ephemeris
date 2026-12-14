@@ -11,6 +11,7 @@ use crate::viewport::ViewportCalibrator;
 use async_trait::async_trait;
 use ephemeris_plugin_sdk::{LogicalPoint, PhysicalSize, ViewportTransform};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// Configuration for connecting to a MuMu Player 12 instance.
@@ -65,10 +66,13 @@ impl MuMu12Config {
     }
 }
 
-/// MuMu 12 IPC driver handle.
+/// MuMu 12 IPC driver handle (hybrid zero-copy `nemu_capture_display` + self-healing
+/// `nemu_ipc` / MuMu ADB input fallback for MuMu 12 v3/v4/v5/v6 compatibility).
 pub struct MuMu12Driver {
     config: MuMu12Config,
     viewport: ViewportTransform,
+    adb_fallback_port: u16,
+    prefer_adb_input: AtomicBool,
     #[cfg(target_os = "windows")]
     ipc_handle: Option<windows_impl::NemuSession>,
 }
@@ -81,9 +85,12 @@ impl MuMu12Driver {
             let ipc = windows_impl::NemuSession::open(&config)?;
             let (viewport, _) =
                 ViewportCalibrator::from_resolution(PhysicalSize::new(ipc.width, ipc.height))?;
+            let default_adb_port = 16384 + (config.instance_index as u16) * 32;
             Ok(Self {
                 config,
                 viewport,
+                adb_fallback_port: default_adb_port,
+                prefer_adb_input: AtomicBool::new(false),
                 ipc_handle: Some(ipc),
             })
         }
@@ -94,6 +101,78 @@ impl MuMu12Driver {
                 "MuMu 12 nemu_ipc driver is only available on Windows".into(),
             ))
         }
+    }
+
+    /// Sets the discovered MuMu ADB port used for automatic touch/swipe fallback if `nemu_ipc`
+    /// touch injection fails on newer MuMu V5/V6 builds.
+    pub fn with_adb_fallback_port(mut self, port: u16) -> Self {
+        self.adb_fallback_port = port;
+        self
+    }
+
+    async fn resolve_mumu_adb_serial(&self) -> Result<String, HalError> {
+        let tcp_serial = format!("127.0.0.1:{}", self.adb_fallback_port);
+        let emu_serial = format!("emulator-{}", 5554 + self.config.instance_index * 2);
+
+        if let Ok(devices_out) =
+            crate::android_direct::run_adb_command(None, &["devices", "-l"], Duration::from_secs(5))
+                .await
+        {
+            let entries = crate::android_direct::parse_adb_devices_long(&devices_out);
+            if entries
+                .iter()
+                .any(|e| e.serial == tcp_serial && e.state == "device")
+            {
+                return Ok(tcp_serial);
+            }
+            if entries
+                .iter()
+                .any(|e| e.serial == emu_serial && e.state == "device")
+            {
+                return Ok(emu_serial);
+            }
+        }
+
+        let _ = crate::android_direct::adb_connect_wireless(None, &tcp_serial).await;
+        Ok(tcp_serial)
+    }
+
+    async fn adb_swipe_physical(
+        &self,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        duration_ms: u64,
+    ) -> Result<(), HalError> {
+        let serial = self.resolve_mumu_adb_serial().await?;
+        let sx0 = x0.to_string();
+        let sy0 = y0.to_string();
+        let sx1 = x1.to_string();
+        let sy1 = y1.to_string();
+        let sdur = duration_ms.max(80).to_string();
+        crate::android_direct::run_adb_command(
+            None,
+            &[
+                "-s", &serial, "shell", "input", "swipe", &sx0, &sy0, &sx1, &sy1, &sdur,
+            ],
+            Duration::from_secs(10),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn adb_tap_physical(&self, x: i32, y: i32) -> Result<(), HalError> {
+        let serial = self.resolve_mumu_adb_serial().await?;
+        let sx = x.to_string();
+        let sy = y.to_string();
+        crate::android_direct::run_adb_command(
+            None,
+            &["-s", &serial, "shell", "input", "tap", &sx, &sy],
+            Duration::from_secs(10),
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Creates a metadata-only `DeviceInfo` entry for an enumerated MuMu 12 instance.
@@ -143,17 +222,25 @@ impl DeviceDriver for MuMu12Driver {
     }
 
     async fn tap(&self, point: LogicalPoint, hold: Duration) -> Result<(), HalError> {
+        let phys = self.viewport.logical_to_physical(point);
+        if self.prefer_adb_input.load(Ordering::Relaxed) {
+            return self.adb_tap_physical(phys.x as i32, phys.y as i32).await;
+        }
         #[cfg(target_os = "windows")]
         {
-            let phys = self.viewport.logical_to_physical(point);
             if let Some(ref session) = self.ipc_handle {
-                session.touch_down(phys.x as i32, phys.y as i32)?;
-                tokio::time::sleep(hold).await;
-                session.touch_up()?;
-                return Ok(());
+                if session.touch_down(phys.x as i32, phys.y as i32).is_ok() {
+                    tokio::time::sleep(hold).await;
+                    if session.touch_up().is_err() {
+                        self.prefer_adb_input.store(true, Ordering::Relaxed);
+                    }
+                    return Ok(());
+                }
+                self.prefer_adb_input.store(true, Ordering::Relaxed);
+                return self.adb_tap_physical(phys.x as i32, phys.y as i32).await;
             }
         }
-        let _ = (point, hold);
+        let _ = hold;
         Err(HalError::DriverUnavailable(
             "MuMu 12 IPC session is not connected".into(),
         ))
@@ -165,29 +252,56 @@ impl DeviceDriver for MuMu12Driver {
         end: LogicalPoint,
         options: SwipeOptions,
     ) -> Result<(), HalError> {
+        let p0 = self.viewport.logical_to_physical(start);
+        let p1 = self.viewport.logical_to_physical(end);
+        if self.prefer_adb_input.load(Ordering::Relaxed) {
+            return self
+                .adb_swipe_physical(
+                    p0.x as i32,
+                    p0.y as i32,
+                    p1.x as i32,
+                    p1.y as i32,
+                    options.duration_ms + options.end_hold_ms,
+                )
+                .await;
+        }
         #[cfg(target_os = "windows")]
         {
-            let p0 = self.viewport.logical_to_physical(start);
-            let p1 = self.viewport.logical_to_physical(end);
             if let Some(ref session) = self.ipc_handle {
                 let steps = options.steps.max(2);
                 let step_sleep = Duration::from_millis((options.duration_ms / steps as u64).max(4));
-                session.touch_down(p0.x as i32, p0.y as i32)?;
+                if session.touch_down(p0.x as i32, p0.y as i32).is_err() {
+                    self.prefer_adb_input.store(true, Ordering::Relaxed);
+                    return self
+                        .adb_swipe_physical(
+                            p0.x as i32,
+                            p0.y as i32,
+                            p1.x as i32,
+                            p1.y as i32,
+                            options.duration_ms + options.end_hold_ms,
+                        )
+                        .await;
+                }
                 for i in 1..=steps {
                     let t = i as f32 / steps as f32;
                     let x = (p0.x as f32 + (p1.x as f32 - p0.x as f32) * t).round() as i32;
                     let y = (p0.y as f32 + (p1.y as f32 - p0.y as f32) * t).round() as i32;
                     tokio::time::sleep(step_sleep).await;
-                    session.touch_down(x, y)?;
+                    if session.touch_down(x, y).is_err() {
+                        break;
+                    }
                 }
                 if options.end_hold_ms > 0 {
                     tokio::time::sleep(Duration::from_millis(options.end_hold_ms)).await;
                 }
-                session.touch_up()?;
+                if session.touch_up().is_err() {
+                    // MuMu V6 `nx_device` may return code 2 on legacy `touch_up` even after the
+                    // drag completed; switch subsequent inputs to reliable ADB `input swipe`.
+                    self.prefer_adb_input.store(true, Ordering::Relaxed);
+                }
                 return Ok(());
             }
         }
-        let _ = (start, end, options);
         Err(HalError::DriverUnavailable(
             "MuMu 12 IPC session is not connected".into(),
         ))
@@ -587,6 +701,8 @@ mod windows_impl {
     type FnCaptureDisplay = unsafe extern "C" fn(i32, u32, i32, *mut i32, *mut i32, *mut u8) -> i32;
     type FnTouchDown = unsafe extern "C" fn(i32, i32, i32, i32) -> i32;
     type FnTouchUp = unsafe extern "C" fn(i32, i32) -> i32;
+    type FnFingerTouchDown = unsafe extern "C" fn(i32, i32, i32, i32, i32) -> i32;
+    type FnFingerTouchUp = unsafe extern "C" fn(i32, i32, i32) -> i32;
 
     pub struct NemuSession {
         module: HMODULE,
@@ -598,6 +714,8 @@ mod windows_impl {
         fn_capture: FnCaptureDisplay,
         fn_touch_down: FnTouchDown,
         fn_touch_up: FnTouchUp,
+        fn_finger_touch_down: Option<FnFingerTouchDown>,
+        fn_finger_touch_up: Option<FnFingerTouchUp>,
     }
 
     // SAFETY: MuMu external_renderer_ipc handle is thread-safe per instance or serialized by caller.
@@ -647,6 +765,12 @@ mod windows_impl {
                     std::mem::transmute(load_sym(b"nemu_input_event_touch_down\0")?);
                 let fn_touch_up: FnTouchUp =
                     std::mem::transmute(load_sym(b"nemu_input_event_touch_up\0")?);
+                let fn_finger_touch_down: Option<FnFingerTouchDown> =
+                    GetProcAddress(module, b"nemu_input_event_finger_touch_down\0".as_ptr())
+                        .map(|p| std::mem::transmute(p as *const std::ffi::c_void));
+                let fn_finger_touch_up: Option<FnFingerTouchUp> =
+                    GetProcAddress(module, b"nemu_input_event_finger_touch_up\0".as_ptr())
+                        .map(|p| std::mem::transmute(p as *const std::ffi::c_void));
 
                 // MuMu 12 v3/v4 expects <install_dir>, while MuMu v5/v6 (nx_device) may expect
                 // <install_dir>\nx_device\12.0 or <install_dir>. Try both cleanly.
@@ -702,6 +826,8 @@ mod windows_impl {
                     fn_capture,
                     fn_touch_down,
                     fn_touch_up,
+                    fn_finger_touch_down,
+                    fn_finger_touch_up,
                 })
             }
         }
@@ -740,7 +866,11 @@ mod windows_impl {
         }
 
         pub fn touch_down(&self, x: i32, y: i32) -> Result<(), HalError> {
-            let rc = unsafe { (self.fn_touch_down)(self.handle, self.display_id, x, y) };
+            let rc = if let Some(f) = self.fn_finger_touch_down {
+                unsafe { f(self.handle, self.display_id, 1, x, y) }
+            } else {
+                unsafe { (self.fn_touch_down)(self.handle, self.display_id, x, y) }
+            };
             if rc != 0 {
                 return Err(HalError::InputFailed(format!(
                     "nemu_input_event_touch_down failed: {rc}"
@@ -750,7 +880,11 @@ mod windows_impl {
         }
 
         pub fn touch_up(&self) -> Result<(), HalError> {
-            let rc = unsafe { (self.fn_touch_up)(self.handle, self.display_id) };
+            let rc = if let Some(f) = self.fn_finger_touch_up {
+                unsafe { f(self.handle, self.display_id, 1) }
+            } else {
+                unsafe { (self.fn_touch_up)(self.handle, self.display_id) }
+            };
             if rc != 0 {
                 return Err(HalError::InputFailed(format!(
                     "nemu_input_event_touch_up failed: {rc}"

@@ -578,7 +578,21 @@ async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse 
         },
         "inventory.scan" => match serde_json::from_value::<InventoryScanParams>(req.params) {
             Ok(params) => {
-                match scan_live_inventory(&params, &state.ledger, None, |_, _| {}).await {
+                let events_tx = state.events_tx.clone();
+                match scan_live_inventory(
+                    &params,
+                    &state.ledger,
+                    None,
+                    |_, _| {},
+                    move |preview| {
+                        let _ = events_tx.send(RpcNotification::new(
+                            "event.preview_updated",
+                            serde_json::to_value(&preview).unwrap_or(Value::Null),
+                        ));
+                    },
+                )
+                .await
+                {
                     Ok(res) => {
                         let _ = state.ledger.record_audit_log(
                             &params.account_profile_id,
@@ -1197,6 +1211,7 @@ async fn run_live_session_worker(
 
     let state_for_cb = Arc::clone(&state);
     let sid_for_cb = sid.clone();
+    let events_for_preview = state.events_tx.clone();
     let res = tokio::select! {
         r = scan_live_inventory(
             &scan_params,
@@ -1214,6 +1229,12 @@ async fn run_live_session_worker(
                         ));
                     }
                 });
+            },
+            move |preview| {
+                let _ = events_for_preview.send(RpcNotification::new(
+                    "event.preview_updated",
+                    serde_json::to_value(&preview).unwrap_or(Value::Null),
+                ));
             },
         ) => Some(r),
         _ = async {

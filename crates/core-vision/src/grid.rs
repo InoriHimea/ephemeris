@@ -8,8 +8,9 @@ use ephemeris_plugin_sdk::LogicalRect;
 use serde::{Deserialize, Serialize};
 
 /// Canonical FGO CN warehouse grid viewport on `1920x1080` calibrated against live FGO CN frames
-/// (clears left sidebar buttons at `x < 110` and right scrollbar at `x > 1796`, 6-col pitch = 281px).
-pub const FGO_GRID_VIEWPORT: LogicalRect = LogicalRect::new(110.0, 277.0, 1686.0, 778.0);
+/// (clears left sidebar buttons at `x < 110` and right scrollbar at `x > 1796`, 6-col pitch = 281px,
+/// extending to `y = 1069` so scrolled second rows remain unclipped).
+pub const FGO_GRID_VIEWPORT: LogicalRect = LogicalRect::new(110.0, 277.0, 1686.0, 792.0);
 /// Maximum allowed vertical clipping ratio before a partial row is discarded (`6%` of row pitch,
 /// ensuring clipped top/bottom cards after arbitrary scrolling never distort portrait aspect ratio).
 pub const MAX_ROW_CLIP_RATIO: f32 = 0.06;
@@ -197,40 +198,77 @@ impl GridSegmenter {
 }
 
 /// Detects row vertical intervals `[y0, y1)` within the viewport regardless of arbitrary vertical
-/// scroll offset. Uses normalized per-boundary scoring so 2-hit and 3-hit phases are comparable:
-/// vertical card borders (`row_gx`) collapse inside inter-row gaps while horizontal card borders
-/// (`proj_y`) peak immediately adjacent to the gap.
+/// scroll offset.
+///
+/// - On real FGO CN frames (cards separated by ~20–28px smooth inter-row background gaps),
+///   BOTH `row_gx` and `proj_y` collapse simultaneously ONLY inside the true inter-row gap
+///   (rejecting smooth horizontal gold bottom bars where `row_gx` is low but `proj_y` is high!),
+///   while card top/bottom borders peak ~12..16px above and below the gap center.
+/// - On zero-gap synthetic grids (where card interiors have `proj_y == 0` and borders touch at
+///   single lines), falls back cleanly to normalized `-row_gx + 0.15 * peak_gy`.
 fn detect_row_spans(proj_y: &[f32], row_gx: &[f32], nominal_row_h: f32) -> Vec<(usize, usize)> {
     let vh = proj_y.len();
     let pitch = nominal_row_h.round().max(16.0) as usize;
     let border_search = ((pitch as f32 * 0.075).round() as usize).clamp(4, 24);
 
+    // Detect whether the viewport has real card interior texture (`median(proj_y) > 0`).
+    let mut sorted_y: Vec<f32> = proj_y.to_vec();
+    sorted_y.sort_by(|a, b| a.total_cmp(b));
+    let median_gy = sorted_y.get(sorted_y.len() / 2).copied().unwrap_or(0.0);
+    let has_textured_cards = median_gy > 1.0;
+
     let mut best_phase = 0usize;
     let mut best_score = f32::NEG_INFINITY;
     for phase in 0..pitch.min(vh) {
-        let mut gx_gap_sum = 0.0f32;
-        let mut gy_border_sum = 0.0f32;
+        let mut score_sum = 0.0f32;
         let mut hits = 0usize;
         let mut y = phase;
         while y < vh {
-            let lo = y.saturating_sub(2).max(1);
-            let hi = (y + 2).min(vh.saturating_sub(2));
-            if hi >= lo {
-                let gap_mean = row_gx[lo..=hi].iter().sum::<f32>() / (hi - lo + 1) as f32;
-                gx_gap_sum += gap_mean;
-            }
-            let blo = y.saturating_sub(border_search).max(1);
-            let bhi = (y + border_search).min(vh.saturating_sub(2));
-            if bhi >= blo {
-                let border_peak = proj_y[blo..=bhi].iter().copied().fold(0.0f32, f32::max);
-                gy_border_sum += border_peak;
+            if has_textured_cards {
+                // Real FGO frame: minimize BOTH gx and gy in a ~9px band around gap center,
+                // rewarded by strong card top/bottom horizontal borders 12..16px outside the gap.
+                let lo = y.saturating_sub(4).max(1);
+                let hi = (y + 4).min(vh.saturating_sub(2));
+                let gap_mean = if hi >= lo {
+                    (lo..=hi).map(|i| row_gx[i] + 0.85 * proj_y[i]).sum::<f32>()
+                        / (hi - lo + 1) as f32
+                } else {
+                    0.0
+                };
+                let mut b_sum = 0.0f32;
+                let mut b_cnt = 0usize;
+                for dy in [-16isize, -12, 12, 16] {
+                    let by = y as isize + dy;
+                    if by >= 1 && (by as usize) + 1 < vh {
+                        b_sum += proj_y[by as usize];
+                        b_cnt += 1;
+                    }
+                }
+                let border_mean = if b_cnt > 0 { b_sum / b_cnt as f32 } else { 0.0 };
+                score_sum += -gap_mean + 0.35 * border_mean;
+            } else {
+                // Zero-gap synthetic grid fallback
+                let lo = y.saturating_sub(2).max(1);
+                let hi = (y + 2).min(vh.saturating_sub(2));
+                let gx_mean = if hi >= lo {
+                    row_gx[lo..=hi].iter().sum::<f32>() / (hi - lo + 1) as f32
+                } else {
+                    0.0
+                };
+                let blo = y.saturating_sub(border_search).max(1);
+                let bhi = (y + border_search).min(vh.saturating_sub(2));
+                let gy_peak = if bhi >= blo {
+                    proj_y[blo..=bhi].iter().copied().fold(0.0f32, f32::max)
+                } else {
+                    0.0
+                };
+                score_sum += -gx_mean + 0.15 * gy_peak;
             }
             hits += 1;
             y += pitch;
         }
         if hits > 0 {
-            let hits_f = hits as f32;
-            let score = -(gx_gap_sum / hits_f) + 0.15 * (gy_border_sum / hits_f);
+            let score = score_sum / hits as f32;
             if score > best_score {
                 best_score = score;
                 best_phase = phase;

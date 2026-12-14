@@ -25,8 +25,9 @@ class _DashboardPageState extends State<DashboardPage> {
     final selectedUri = daemon.selectedDeviceUri;
     final sessions = daemon.sessions;
     final inspect = daemon.lastInspect;
+    final previewBytes = inspect?.previewImageBytes;
     final previewPath = inspect?.previewImagePath;
-    final hasPreviewImage = previewPath != null && File(previewPath).existsSync();
+    final hasPreviewFile = previewPath != null && File(previewPath).existsSync();
 
     return Padding(
       padding: const EdgeInsets.all(16),
@@ -268,8 +269,41 @@ class _DashboardPageState extends State<DashboardPage> {
                           ),
                           subtitle: Text(
                             inspect != null
-                                ? '网格 ${inspect.cols}×${inspect.rows} · 命中 ${inspect.matchedCount} · 未知 ${inspect.unknownCount} · 锁定 ${inspect.lockedCount} · 耗时 ${inspect.visionMs}ms'
-                                : '点击上方「实机截屏识别」获取实时画面与 Fail-Closed ROI 识别叠加框',
+                                ? '网格 ${inspect.cols}×${inspect.rows} · 命中 ${inspect.matchedCount} · 未知 ${inspect.unknownCount} · 锁定 ${inspect.lockedCount} · 耗时 ${inspect.visionMs}ms · 更新 ${_formatClock(inspect.capturedAt)}'
+                                : '开启自动刷新或点击「实机截屏识别」查看实时画面与 ROI 识别框',
+                          ),
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              FilterChip(
+                                label: Text(
+                                  daemon.autoRefreshPreview
+                                      ? '定时刷新 ${daemon.previewRefreshIntervalSec}s'
+                                      : '定时刷新已关',
+                                  style: const TextStyle(fontSize: 11),
+                                ),
+                                selected: daemon.autoRefreshPreview,
+                                visualDensity: VisualDensity.compact,
+                                onSelected: (v) => daemon.setAutoRefreshPreview(v),
+                              ),
+                              const SizedBox(width: 6),
+                              DropdownButton<int>(
+                                value: daemon.previewRefreshIntervalSec,
+                                isDense: true,
+                                underline: const SizedBox.shrink(),
+                                items: const [
+                                  DropdownMenuItem(value: 2, child: Text('2秒')),
+                                  DropdownMenuItem(value: 3, child: Text('3秒')),
+                                  DropdownMenuItem(value: 5, child: Text('5秒')),
+                                  DropdownMenuItem(value: 10, child: Text('10秒')),
+                                ],
+                                onChanged: (sec) {
+                                  if (sec != null) {
+                                    daemon.setAutoRefreshPreview(true, intervalSec: sec);
+                                  }
+                                },
+                              ),
+                            ],
                           ),
                         ),
                         Expanded(
@@ -282,7 +316,13 @@ class _DashboardPageState extends State<DashboardPage> {
                                 child: Stack(
                                   fit: StackFit.expand,
                                   children: [
-                                    if (hasPreviewImage)
+                                    if (previewBytes != null)
+                                      Image.memory(
+                                        previewBytes,
+                                        fit: BoxFit.fill,
+                                        gaplessPlayback: true,
+                                      )
+                                    else if (hasPreviewFile)
                                       Image.file(
                                         File(previewPath),
                                         fit: BoxFit.fill,
@@ -520,6 +560,14 @@ class _DashboardPageState extends State<DashboardPage> {
     );
     addrCtrl.dispose();
     codeCtrl.dispose();
+  }
+
+  String _formatClock(DateTime dt) {
+    final l = dt.toLocal();
+    final hh = l.hour.toString().padLeft(2, '0');
+    final mm = l.minute.toString().padLeft(2, '0');
+    final ss = l.second.toString().padLeft(2, '0');
+    return '$hh:$mm:$ss';
   }
 }
 

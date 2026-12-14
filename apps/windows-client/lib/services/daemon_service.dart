@@ -44,6 +44,11 @@ class DaemonService extends ChangeNotifier {
   List<AuditLogModel> auditLogs = [];
   List<CronScheduleModel> cronSchedules = [];
 
+  bool autoRefreshPreview = true;
+  int previewRefreshIntervalSec = 3;
+  bool _previewRefreshInFlight = false;
+  Timer? _previewTimer;
+
   Process? _bridgeProcess;
   StreamSubscription<String>? _stdoutSub;
   final Map<int, Completer<dynamic>> _pending = {};
@@ -103,6 +108,7 @@ class DaemonService extends ChangeNotifier {
         statusMessage = '已连接 ephemerisd v$daemonVersion (PID $daemonPid)';
         _startPollTimer();
         await refreshAll();
+        _restartPreviewTimer();
       } else {
         connected = false;
         lastError = '无法连接 ephemerisd，请确认 ephemerisd.exe 与 ephemeris-cli.exe 位于同目录。';
@@ -207,6 +213,8 @@ class DaemonService extends ChangeNotifier {
           unawaited(refreshProcesses());
         }
         notifyListeners();
+      } else if (method == 'event.preview_updated' && params is Map<String, dynamic>) {
+        unawaited(_applyPreviewPayload(params));
       } else if (method == 'event.panic_stop') {
         panicActive = true;
         statusMessage = '已收到全局急停广播！所有活跃会话已冻结。';
@@ -834,19 +842,126 @@ class DaemonService extends ChangeNotifier {
     } catch (_) {}
   }
 
+  void setAutoRefreshPreview(bool enabled, {int? intervalSec}) {
+    autoRefreshPreview = enabled;
+    if (intervalSec != null && intervalSec > 0) {
+      previewRefreshIntervalSec = intervalSec;
+    }
+    _restartPreviewTimer();
+    notifyListeners();
+  }
+
+  void _restartPreviewTimer() {
+    _previewTimer?.cancel();
+    _previewTimer = null;
+    if (!autoRefreshPreview || !connected) return;
+    _previewTimer = Timer.periodic(
+      Duration(seconds: previewRefreshIntervalSec.clamp(1, 30)),
+      (_) {
+        if (!connected || busy || _previewRefreshInFlight || activeSessionsCount > 0) {
+          return;
+        }
+        final uri = selectedDeviceUri;
+        if (uri == null) return;
+        final isRunning = devices.any((d) => d.deviceUri == uri && d.isRunning);
+        if (!isRunning) return;
+        unawaited(inspectLiveDevice(uri, silent: true));
+      },
+    );
+  }
+
+  Future<void> _applyPreviewPayload(Map<String, dynamic> res) async {
+    final path = res['overlay_output_path'] as String?;
+    Uint8List? bytes;
+    if (path != null && path.isNotEmpty) {
+      try {
+        final f = File(path);
+        if (await f.exists()) {
+          bytes = await f.readAsBytes();
+        }
+      } catch (_) {}
+    }
+    lastInspect = _parseInspectSummary(
+      res,
+      sourceOverride: (res['source'] as String?) ?? selectedDeviceUri ?? '',
+      previewPath: path,
+      previewBytes: bytes,
+    );
+    notifyListeners();
+  }
+
+  InspectSummaryModel _parseInspectSummary(
+    Map<String, dynamic> res, {
+    required String sourceOverride,
+    String? previewPath,
+    Uint8List? previewBytes,
+  }) {
+    final cellsRaw = res['cells'] as List<dynamic>? ?? const [];
+    final boxes = <RoiBoxModel>[];
+    for (final c in cellsRaw.whereType<Map<String, dynamic>>()) {
+      final isUnknown = (c['is_unknown'] as bool?) ?? true;
+      final isLocked = (c['is_locked'] as bool?) ?? false;
+      final conf = (c['confidence'] as num?)?.toDouble() ?? 0.0;
+      final margin = (c['margin'] as num?)?.toDouble() ?? 0.0;
+      final assetId = (c['asset_id'] as String?) ?? '__unknown__';
+      final name = (c['display_name'] as String?) ?? assetId;
+      final colorArgb = isUnknown
+          ? 0xFFEF4444
+          : (isLocked ? 0xFFF59E0B : 0xFF22C55E);
+      boxes.add(
+        RoiBoxModel(
+          x: (c['bounds_x'] as num?)?.toDouble() ?? 0.0,
+          y: (c['bounds_y'] as num?)?.toDouble() ?? 0.0,
+          width: (c['bounds_width'] as num?)?.toDouble() ?? 0.0,
+          height: (c['bounds_height'] as num?)?.toDouble() ?? 0.0,
+          assetId: assetId,
+          label: isUnknown
+              ? '__unknown__ FAIL-CLOSED'
+              : '$name ${(conf * 100).toStringAsFixed(1)}%${isLocked ? ' 🔒' : ''}',
+          colorArgb: colorArgb,
+          confidence: conf,
+          margin: margin,
+          isLocked: isLocked,
+          isUnknown: isUnknown,
+        ),
+      );
+    }
+    return InspectSummaryModel(
+      source: sourceOverride,
+      transport: (res['transport'] as String?) ?? 'live',
+      width: (res['width'] as num?)?.toInt() ?? 1920,
+      height: (res['height'] as num?)?.toInt() ?? 1080,
+      layout: (res['layout'] as String?) ?? '16:9',
+      captureMs: (res['capture_ms'] as num?)?.toInt() ?? 0,
+      visionMs: (res['vision_ms'] as num?)?.toInt() ?? 0,
+      cols: (res['cols'] as num?)?.toInt() ?? 0,
+      rows: (res['rows'] as num?)?.toInt() ?? 0,
+      matchedCount: (res['matched_count'] as num?)?.toInt() ?? 0,
+      unknownCount: (res['unknown_count'] as num?)?.toInt() ?? 0,
+      lockedCount: (res['locked_count'] as num?)?.toInt() ?? 0,
+      packLoaded: res['pack_loaded'] as String?,
+      previewImagePath: previewPath,
+      previewImageBytes: previewBytes,
+      capturedAt: DateTime.now(),
+      boxes: boxes,
+    );
+  }
+
   /// Captures a live frame from `deviceUri`, runs `core-vision` grid segmentation + `.ephpack`
   /// matching, and updates the Dashboard's live image canvas & interactive ROI boxes.
-  Future<void> inspectLiveDevice(String deviceUri) async {
+  Future<void> inspectLiveDevice(String deviceUri, {bool silent = false}) async {
     if (!connected) return;
-    busy = true;
-    lastError = null;
-    statusMessage = '正在对 $deviceUri 执行实机截屏与网格识别...';
-    notifyListeners();
+    if (_previewRefreshInFlight) return;
+    _previewRefreshInFlight = true;
+    if (!silent) {
+      busy = true;
+      lastError = null;
+      statusMessage = '正在对 $deviceUri 执行实机截屏与网格识别...';
+      notifyListeners();
+    }
 
     try {
       final ts = DateTime.now().millisecondsSinceEpoch;
-      final previewPath =
-          '${Directory.systemTemp.path}${Platform.pathSeparator}ephemeris_preview_$ts.png';
       final rawPath =
           '${Directory.systemTemp.path}${Platform.pathSeparator}ephemeris_raw_$ts.png';
 
@@ -864,41 +979,14 @@ class DaemonService extends ChangeNotifier {
         'vision.inspect',
         {
           'image_path': rawPath,
-          'overlay_output_path': previewPath,
         },
         timeout: const Duration(seconds: 25),
       ) as Map<String, dynamic>;
 
-      final cellsRaw = res['cells'] as List<dynamic>? ?? const [];
-      final boxes = <RoiBoxModel>[];
-      for (final c in cellsRaw.whereType<Map<String, dynamic>>()) {
-        final isUnknown = (c['is_unknown'] as bool?) ?? true;
-        final isLocked = (c['is_locked'] as bool?) ?? false;
-        final conf = (c['confidence'] as num?)?.toDouble() ?? 0.0;
-        final margin = (c['margin'] as num?)?.toDouble() ?? 0.0;
-        final assetId = (c['asset_id'] as String?) ?? '__unknown__';
-        final name = (c['display_name'] as String?) ?? assetId;
-        final colorArgb = isUnknown
-            ? 0xFFEF4444
-            : (isLocked ? 0xFFF59E0B : 0xFF22C55E);
-        boxes.add(
-          RoiBoxModel(
-            x: (c['bounds_x'] as num?)?.toDouble() ?? 0.0,
-            y: (c['bounds_y'] as num?)?.toDouble() ?? 0.0,
-            width: (c['bounds_width'] as num?)?.toDouble() ?? 0.0,
-            height: (c['bounds_height'] as num?)?.toDouble() ?? 0.0,
-            assetId: assetId,
-            label: isUnknown
-                ? '__unknown__ FAIL-CLOSED'
-                : '$name ${(conf * 100).toStringAsFixed(1)}%${isLocked ? ' 🔒' : ''}',
-            colorArgb: colorArgb,
-            confidence: conf,
-            margin: margin,
-            isLocked: isLocked,
-            isUnknown: isUnknown,
-          ),
-        );
-      }
+      Uint8List? bytes;
+      try {
+        bytes = await File(rawPath).readAsBytes();
+      } catch (_) {}
 
       final oldFile = _lastTempPreviewFile;
       if (oldFile != null && oldFile != rawPath) {
@@ -908,30 +996,26 @@ class DaemonService extends ChangeNotifier {
       }
       _lastTempPreviewFile = rawPath;
 
-      lastInspect = InspectSummaryModel(
-        source: deviceUri,
-        transport: (res['transport'] as String?) ?? 'live',
-        width: (res['width'] as num?)?.toInt() ?? 1920,
-        height: (res['height'] as num?)?.toInt() ?? 1080,
-        layout: (res['layout'] as String?) ?? '16:9',
-        captureMs: (res['capture_ms'] as num?)?.toInt() ?? 0,
-        visionMs: (res['vision_ms'] as num?)?.toInt() ?? 0,
-        cols: (res['cols'] as num?)?.toInt() ?? 0,
-        rows: (res['rows'] as num?)?.toInt() ?? 0,
-        matchedCount: (res['matched_count'] as num?)?.toInt() ?? 0,
-        unknownCount: (res['unknown_count'] as num?)?.toInt() ?? 0,
-        lockedCount: (res['locked_count'] as num?)?.toInt() ?? 0,
-        packLoaded: res['pack_loaded'] as String?,
-        previewImagePath: rawPath,
-        boxes: boxes,
+      lastInspect = _parseInspectSummary(
+        res,
+        sourceOverride: deviceUri,
+        previewPath: rawPath,
+        previewBytes: bytes,
       );
-      statusMessage =
-          '实机识别完成：命中 ${lastInspect!.matchedCount} / 未知 ${lastInspect!.unknownCount} / 锁定 ${lastInspect!.lockedCount}（耗时 ${lastInspect!.visionMs}ms）';
+      if (!silent) {
+        statusMessage =
+            '实机识别完成：命中 ${lastInspect!.matchedCount} / 未知 ${lastInspect!.unknownCount} / 锁定 ${lastInspect!.lockedCount}（耗时 ${lastInspect!.visionMs}ms）';
+      }
     } catch (e) {
-      lastError = '实机识别失败：$e';
-      statusMessage = '实机识别失败';
+      if (!silent) {
+        lastError = '实机识别失败：$e';
+        statusMessage = '实机识别失败';
+      }
     } finally {
-      busy = false;
+      _previewRefreshInFlight = false;
+      if (!silent) {
+        busy = false;
+      }
       notifyListeners();
     }
   }
@@ -1140,6 +1224,7 @@ class DaemonService extends ChangeNotifier {
       }
     } catch (_) {}
     _pollTimer?.cancel();
+    _previewTimer?.cancel();
     await _closeBridge();
     connected = false;
     notifyListeners();
@@ -1148,6 +1233,7 @@ class DaemonService extends ChangeNotifier {
   @override
   void dispose() {
     _pollTimer?.cancel();
+    _previewTimer?.cancel();
     unawaited(_closeBridge());
     super.dispose();
   }

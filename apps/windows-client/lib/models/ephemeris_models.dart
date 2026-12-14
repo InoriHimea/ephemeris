@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 /// Core DTO models mirroring `core-ipc` and `core-ledger` JSON payloads.
 
 class DeviceModel {
@@ -128,6 +130,8 @@ class InspectSummaryModel {
   final int lockedCount;
   final String? packLoaded;
   final String? previewImagePath;
+  final Uint8List? previewImageBytes;
+  final DateTime capturedAt;
   final List<RoiBoxModel> boxes;
 
   const InspectSummaryModel({
@@ -145,6 +149,8 @@ class InspectSummaryModel {
     required this.lockedCount,
     this.packLoaded,
     this.previewImagePath,
+    this.previewImageBytes,
+    required this.capturedAt,
     required this.boxes,
   });
 }

@@ -280,6 +280,14 @@ pub async fn open_live_driver(device_uri: &str) -> Result<OpenedLiveDriver, HalE
             .parse()
             .map_err(|_| HalError::InvalidConfig(format!("invalid mumu12 URI: {device_uri}")))?;
 
+        let adb_port = crate::mumu12::MuMu12Enumerator
+            .discover_instances()
+            .await
+            .ok()
+            .and_then(|list| list.into_iter().find(|i| i.index == index))
+            .map(|i| i.adb_port)
+            .unwrap_or(16384 + (index as u16) * 32);
+
         let mut nemu_err = None;
         if let Some(install_dir) = crate::mumu12::MuMu12Enumerator::resolve_install_dir() {
             let cfg = crate::mumu12::MuMu12Config {
@@ -290,7 +298,7 @@ pub async fn open_live_driver(device_uri: &str) -> Result<OpenedLiveDriver, HalE
             match crate::mumu12::MuMu12Driver::connect(cfg) {
                 Ok(drv) => {
                     return Ok(OpenedLiveDriver {
-                        driver: Arc::new(drv),
+                        driver: Arc::new(drv.with_adb_fallback_port(adb_port)),
                         transport: "mumu12_nemu_ipc".into(),
                     });
                 }
@@ -301,13 +309,6 @@ pub async fn open_live_driver(device_uri: &str) -> Result<OpenedLiveDriver, HalE
         }
 
         // Graceful fallback to MuMu instance's ADB TCP port (`127.0.0.1:<adb_port>`).
-        let adb_port = crate::mumu12::MuMu12Enumerator
-            .discover_instances()
-            .await
-            .ok()
-            .and_then(|list| list.into_iter().find(|i| i.index == index))
-            .map(|i| i.adb_port)
-            .unwrap_or(16384 + (index as u16) * 32);
         let addr = format!("127.0.0.1:{adb_port}");
         let _ = crate::android_direct::adb_connect_wireless(None, &addr).await;
         let drv = crate::android_direct::AndroidDirectDriver::connect_auto(&addr)

@@ -4,6 +4,20 @@
 
 ---
 
+## [v1.0.0-rc.9] - 2026-12-14（修复 MuMu V6 `nemu_input_event_touch_up failed: 2`、修复常规金底卡翻页相位偏移、新增实时画面定期自动刷新与扫描逐页实时推流）
+
+### 实机修复与体验升级
+- **修复 MuMu V6.8.21 翻页触发 `nemu_input_event_touch_up failed: 2`（`core-hal/src/mumu12.rs`）**：
+  - 优先尝试加载 MuMu 12 v4.1+/V5/V6 多指接口 `nemu_input_event_finger_touch_down` / `nemu_input_event_finger_touch_up`；
+  - 保留 `nemu_capture_display` 超低延迟零拷贝抓帧（~40ms），当 `nemu_ipc` 触控注入返回非零错误码时自动平滑降级并切换至 MuMu 实例本地 ADB 端口（`127.0.0.1:<adb_port>` / `emulator-5554`）执行 `input swipe / tap`，彻底消除翻页报错中断。
+- **修复常规金底「从者」卡翻页后红框偏高 26px 导致 `__unknown__`（`core-vision/src/grid.rs`）**：
+  - 针对普通金卡底栏（平滑金色横条 `row_gx` 偏低但 `proj_y` 偏高），升级 `detect_row_spans` 同时最小化行间空白带内的 `row_gx + 0.85 * proj_y` 并对齐上下 12..16px 卡框边缘，同时将 `FGO_GRID_VIEWPORT` 高度扩展至 `792px`（`y=277..1069`），确保翻页后的第二行卡面也不被底缘截断。
+- **实时画面定期自动刷新 + 扫描期间逐页实时推流（`ephemerisd` / `windows-client`）**：
+  - `ephemerisd` 在每扫完一页时立即广播 `event.preview_updated` 通知，桌面端实时刷新当前页画面与 ROI 识别框；
+  - 桌面端监控台新增 **「定时刷新画面」** 开关与周期选择（默认开启 `3秒`，支持 `2秒 / 3秒 / 5秒 / 10秒 / 关闭`），改用内存纹理 `Image.memory` + `gaplessPlayback` 无闪烁渲染，避免 Windows 文件锁与缓存滞留。
+
+---
+
 ## [v1.0.0-rc.8] - 2026-12-14（修复 Dry-Run 100% 后会话未自动结束、修复翻页后网格垂直偏移导致 `__unknown__` 误拒与提前停扫）
 
 ### 实机问题修复

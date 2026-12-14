@@ -442,15 +442,17 @@ pub async fn inspect_frame_or_device(params: &VisionInspectParams) -> Result<Vis
 
 /// Runs a read-only single-page or multi-page auto-scrolling FGO Box inventory scan against a live
 /// device, deduplicates overlapping rows via `ScrollDeduplicator`, commits the snapshot to
-/// `core-ledger` SQLite, and optionally writes JSON + UTF-8 BOM CSV exports.
-pub async fn scan_live_inventory<F>(
+/// `core-ledger` SQLite, streams per-page live preview snapshots, and optionally writes JSON + CSV.
+pub async fn scan_live_inventory<F, P>(
     params: &InventoryScanParams,
     ledger: &LedgerStore,
     cancel_rx: Option<watch::Receiver<bool>>,
     on_progress: F,
+    on_page_preview: P,
 ) -> Result<InventoryScanResult>
 where
     F: FnMut(String, u8),
+    P: FnMut(VisionInspectResult),
 {
     let opened = open_live_driver(&params.device_uri).await?;
     let loaded_pack = match &params.pack_path {
@@ -469,12 +471,13 @@ where
         cancel_rx,
         true,
         on_progress,
+        on_page_preview,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn scan_inventory_with_driver<F>(
+pub async fn scan_inventory_with_driver<F, P>(
     driver: &dyn DeviceDriver,
     transport: String,
     loaded_pack: Option<&LoadedFeaturePack>,
@@ -483,9 +486,11 @@ pub async fn scan_inventory_with_driver<F>(
     cancel_rx: Option<watch::Receiver<bool>>,
     wait_for_settle: bool,
     mut on_progress: F,
+    mut on_page_preview: P,
 ) -> Result<InventoryScanResult>
 where
     F: FnMut(String, u8),
+    P: FnMut(VisionInspectResult),
 {
     let started = Instant::now();
     let max_pages = if params.single_page {
@@ -500,8 +505,11 @@ where
     let mut pages_scanned = 0u32;
     let mut first_overlay: Option<RgbaFrame> = None;
     let mut prev_page_norm: Option<RgbaFrame> = None;
+    let mut prev_live_preview_file: Option<PathBuf> = None;
     let mut consecutive_unmoved_pages = 0u32;
     let mut reached_pixel_end = false;
+    let pack_label = loaded_pack.map(|p| format!("{} ({})", p.pack_version, p.path.display()));
+    let preview_dir = ledger.data_root().join("live_preview");
 
     for page_idx in 0..max_pages {
         if is_cancelled() {
@@ -524,13 +532,47 @@ where
             pct,
         );
 
+        let t_cap = Instant::now();
         let frame = driver.capture_rgba_frame().await?;
+        let capture_ms = t_cap.elapsed().as_millis() as u64;
         let render_ov = page_idx == 0 && params.overlay_output_path.is_some();
         let analyzed = analyze_rgba_frame(&frame, loaded_pack, render_ov)?;
         if page_idx == 0 {
             first_overlay = analyzed.overlay_frame;
         }
         pages_scanned += 1;
+
+        // Write normalized live preview PNG and stream page inspection snapshot to subscribers
+        let live_preview_path = {
+            let p = preview_dir.join(format!("scan_{}_{}.png", now_epoch_ms(), page_idx));
+            if write_parent_dir(&p).is_ok() && encode_rgba_to_png(&analyzed.norm_frame, &p).is_ok()
+            {
+                if let Some(old) = prev_live_preview_file.replace(p.clone()) {
+                    let _ = std::fs::remove_file(old);
+                }
+                Some(p.to_string_lossy().into_owned())
+            } else {
+                None
+            }
+        };
+        on_page_preview(VisionInspectResult {
+            source: params.device_uri.clone(),
+            transport: transport.clone(),
+            width: analyzed.norm_frame.width,
+            height: analyzed.norm_frame.height,
+            layout: analyzed.layout.to_owned(),
+            capture_ms,
+            vision_ms: analyzed.vision_ms,
+            cols: analyzed.cols,
+            rows: analyzed.rows,
+            dropped_partial_rows: analyzed.dropped_partial_rows,
+            pack_loaded: pack_label.clone(),
+            matched_count: analyzed.matched_count,
+            unknown_count: analyzed.unknown_count,
+            locked_count: analyzed.locked_count,
+            overlay_output_path: live_preview_path,
+            cells: analyzed.cells.clone(),
+        });
 
         // Pixel-level bottom-of-list check: if swiping no longer changes the viewport twice in a row,
         // the list scrollbar has reached the end (immune to unknown or duplicate cards on the last screen).
@@ -1291,6 +1333,7 @@ mod tests {
             None,
             false,
             |step, pct| progress_steps.push((step, pct)),
+            |_| {},
         )
         .await
         .unwrap();
