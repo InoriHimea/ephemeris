@@ -517,3 +517,40 @@ class AiBoxAdvisorResultModel {
     );
   }
 }
+
+class RuntimeLogEntryModel {
+  final int id;
+  final int timestampMs;
+  final String level; // DEBUG | INFO | WARN | ERROR
+  final String category; // daemon | nav | filter | scan | vision | device | ai | rpc
+  final String message;
+
+  const RuntimeLogEntryModel({
+    required this.id,
+    required this.timestampMs,
+    required this.level,
+    required this.category,
+    required this.message,
+  });
+
+  factory RuntimeLogEntryModel.fromJson(Map<String, dynamic> j) {
+    return RuntimeLogEntryModel(
+      id: (j['id'] as num?)?.toInt() ?? 0,
+      timestampMs: (j['timestamp_ms'] as num?)?.toInt() ?? 0,
+      level: ((j['level'] as String?) ?? 'INFO').toUpperCase(),
+      category: (j['category'] as String?) ?? 'daemon',
+      message: (j['message'] as String?) ?? '',
+    );
+  }
+
+  String formattedTime() {
+    final dt = DateTime.fromMillisecondsSinceEpoch(timestampMs);
+    final h = dt.hour.toString().padLeft(2, '0');
+    final m = dt.minute.toString().padLeft(2, '0');
+    final s = dt.second.toString().padLeft(2, '0');
+    final ms = dt.millisecond.toString().padLeft(3, '0');
+    return '$h:$m:$s.$ms';
+  }
+
+  String formattedLine() => '${formattedTime()} [$level] [$category] $message';
+}

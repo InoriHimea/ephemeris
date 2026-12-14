@@ -8,6 +8,7 @@ import 'pages/audit_and_cron_page.dart';
 import 'pages/dashboard_page.dart';
 import 'pages/high_tier_review_page.dart';
 import 'pages/process_manager_page.dart';
+import 'pages/runtime_logs_page.dart';
 import 'pages/schema_form_page.dart';
 import 'services/daemon_service.dart';
 
@@ -88,6 +89,7 @@ class _EphemerisShellState extends State<EphemerisShell> {
               SchemaFormPage(daemon: _daemon),
               AuditAndCronPage(daemon: _daemon),
               AiAssistantPage(daemon: _daemon),
+              RuntimeLogsPage(daemon: _daemon),
               ProcessManagerPage(daemon: _daemon),
             ];
 
@@ -117,7 +119,7 @@ class _EphemerisShellState extends State<EphemerisShell> {
                             : (_daemon.connecting ? '连接中...' : '未连接守护进程'),
                         style: const TextStyle(fontSize: 12),
                       ),
-                      onPressed: () => setState(() => _navIndex = 6),
+                      onPressed: () => setState(() => _navIndex = 7),
                     ),
                   ),
                   if (!_daemon.connected && !_daemon.connecting)
@@ -162,90 +164,119 @@ class _EphemerisShellState extends State<EphemerisShell> {
                   Expanded(
                     child: Row(
                       children: [
-                        NavigationRail(
-                          selectedIndex: _navIndex,
-                          onDestinationSelected: (i) => setState(() => _navIndex = i),
-                          labelType: NavigationRailLabelType.all,
-                          destinations: [
-                            const NavigationRailDestination(
-                              icon: Icon(Icons.monitor_heart_outlined),
-                              label: Text('多开监控'),
-                            ),
-                            const NavigationRailDestination(
-                              icon: Icon(Icons.grid_view),
-                              label: Text('资产图鉴'),
-                            ),
-                            NavigationRailDestination(
-                              icon: Badge(
-                                isLabelVisible: pendingCount > 0,
-                                label: Text('$pendingCount'),
-                                child: const Icon(Icons.verified_user_outlined),
+                        LayoutBuilder(
+                          builder: (context, constraints) {
+                            return SingleChildScrollView(
+                              child: ConstrainedBox(
+                                constraints: BoxConstraints(minHeight: constraints.maxHeight),
+                                child: IntrinsicHeight(
+                                  child: NavigationRail(
+                                    selectedIndex: _navIndex,
+                                    onDestinationSelected: (i) => setState(() => _navIndex = i),
+                                    labelType: NavigationRailLabelType.all,
+                                    destinations: [
+                                      const NavigationRailDestination(
+                                        icon: Icon(Icons.monitor_heart_outlined),
+                                        label: Text('多开监控'),
+                                      ),
+                                      const NavigationRailDestination(
+                                        icon: Icon(Icons.grid_view),
+                                        label: Text('资产图鉴'),
+                                      ),
+                                      NavigationRailDestination(
+                                        icon: Badge(
+                                          isLabelVisible: pendingCount > 0,
+                                          label: Text('$pendingCount'),
+                                          child: const Icon(Icons.verified_user_outlined),
+                                        ),
+                                        label: const Text('高阶审阅'),
+                                      ),
+                                      const NavigationRailDestination(
+                                        icon: Icon(Icons.tune),
+                                        label: Text('插件配置'),
+                                      ),
+                                      const NavigationRailDestination(
+                                        icon: Icon(Icons.history),
+                                        label: Text('审计/定时'),
+                                      ),
+                                      const NavigationRailDestination(
+                                        icon: Icon(Icons.auto_awesome_outlined),
+                                        label: Text('AI 辅助'),
+                                      ),
+                                      NavigationRailDestination(
+                                        icon: Badge(
+                                          isLabelVisible: _daemon.unreadErrorLogCount > 0,
+                                          label: Text('${_daemon.unreadErrorLogCount}'),
+                                          child: const Icon(Icons.terminal_outlined),
+                                        ),
+                                        label: const Text('运行日志'),
+                                      ),
+                                      NavigationRailDestination(
+                                        icon: Badge(
+                                          isLabelVisible: runningBgCount > 0,
+                                          label: Text('$runningBgCount'),
+                                          child: const Icon(Icons.memory_outlined),
+                                        ),
+                                        label: const Text('进程管理'),
+                                      ),
+                                    ],
+                                  ),
+                                ),
                               ),
-                              label: const Text('高阶审阅'),
-                            ),
-                            const NavigationRailDestination(
-                              icon: Icon(Icons.tune),
-                              label: Text('插件配置'),
-                            ),
-                            const NavigationRailDestination(
-                              icon: Icon(Icons.history),
-                              label: Text('审计/定时'),
-                            ),
-                            const NavigationRailDestination(
-                              icon: Icon(Icons.auto_awesome_outlined),
-                              label: Text('AI 辅助'),
-                            ),
-                            NavigationRailDestination(
-                              icon: Badge(
-                                isLabelVisible: runningBgCount > 0,
-                                label: Text('$runningBgCount'),
-                                child: const Icon(Icons.memory_outlined),
-                              ),
-                              label: const Text('进程管理'),
-                            ),
-                          ],
+                            );
+                          },
                         ),
                         const VerticalDivider(thickness: 1, width: 1),
                         Expanded(child: pages[_navIndex]),
                       ],
                     ),
                   ),
-                  // Live status footer bar
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-                    color: _daemon.lastError != null
-                        ? Colors.red.shade50
-                        : Theme.of(context).colorScheme.surfaceContainerHighest,
-                    child: Row(
-                      children: [
-                        Icon(
-                          _daemon.lastError != null
-                              ? Icons.error_outline
-                              : Icons.info_outline,
-                          size: 16,
-                          color: _daemon.lastError != null
-                              ? Colors.red.shade700
-                              : Theme.of(context).colorScheme.primary,
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            _daemon.lastError ?? _daemon.statusMessage,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: _daemon.lastError != null ? Colors.red.shade800 : null,
+                  // Live status footer bar (click to jump straight to Live Runtime Logs)
+                  InkWell(
+                    onTap: () => setState(() => _navIndex = 6),
+                    child: Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+                      color: _daemon.lastError != null
+                          ? Colors.red.shade50
+                          : Theme.of(context).colorScheme.surfaceContainerHighest,
+                      child: Row(
+                        children: [
+                          Icon(
+                            _daemon.lastError != null
+                                ? Icons.error_outline
+                                : Icons.info_outline,
+                            size: 16,
+                            color: _daemon.lastError != null
+                                ? Colors.red.shade700
+                                : Theme.of(context).colorScheme.primary,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              _daemon.lastError ?? _daemon.statusMessage,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: _daemon.lastError != null ? Colors.red.shade800 : null,
+                              ),
                             ),
                           ),
-                        ),
-                        if (_daemon.packVersion != null)
-                          Text(
-                            '特征包: ${_daemon.packVersion} · 图鉴 ${_daemon.totalCatalogCount} 条',
-                            style: const TextStyle(fontSize: 12),
+                          const Padding(
+                            padding: EdgeInsets.only(right: 12),
+                            child: Text(
+                              '点击查看运行日志',
+                              style: TextStyle(fontSize: 11, color: Colors.blueGrey),
+                            ),
                           ),
-                      ],
+                          if (_daemon.packVersion != null)
+                            Text(
+                              '特征包: ${_daemon.packVersion} · 图鉴 ${_daemon.totalCatalogCount} 条',
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                        ],
+                      ),
                     ),
                   ),
                 ],

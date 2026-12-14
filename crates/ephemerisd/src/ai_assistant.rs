@@ -6,6 +6,7 @@
 //! new screens/games, and advise on scanned FGO Box strategy — never bypasses lock guards
 //! or executes destructive writes autonomously.
 
+use crate::runtime_log::{log_error, log_info};
 use anyhow::{Context, Result};
 use core_hal::{decode_png_to_rgba, open_live_driver, RgbaFrame, ViewportCalibrator};
 use core_ipc::{
@@ -126,6 +127,13 @@ pub fn save_ai_config(data_root: &Path, incoming: &AiConfigDto) -> Result<AiConf
     std::fs::create_dir_all(data_root)?;
     let bytes = serde_json::to_vec_pretty(&current)?;
     std::fs::write(config_path(data_root), bytes)?;
+    log_info(
+        "ai",
+        format!(
+            "已保存 AI 配置: provider={} model={} base_url={} enabled={}",
+            current.provider_name, current.model, current.base_url, current.enabled
+        ),
+    );
     Ok(current.to_masked_dto())
 }
 
@@ -190,16 +198,40 @@ pub async fn analyze_live_screen_with_ai(
         ]
     });
 
-    let raw_answer = call_openai_chat_completions(&cfg, &payload).await?;
+    log_info(
+        "ai",
+        format!(
+            "开始 AI 识屏分析: device={} local_state={} model={}",
+            params.device_uri, local_screen, cfg.model
+        ),
+    );
+    let raw_answer = match call_openai_chat_completions(&cfg, &payload).await {
+        Ok(ans) => ans,
+        Err(err) => {
+            log_error("ai", format!("AI 识屏请求失败 ({}): {err}", cfg.model));
+            return Err(err);
+        }
+    };
     let (detected_screen, suggested_points) =
         extract_structured_ai_hints(&raw_answer).unwrap_or((local_screen, Vec::new()));
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    log_info(
+        "ai",
+        format!(
+            "AI 识屏完成: model={} screen={} points={} elapsed={}ms",
+            cfg.model,
+            detected_screen,
+            suggested_points.len(),
+            elapsed_ms
+        ),
+    );
 
     Ok(AiAnalyzeScreenResult {
         model: cfg.model,
         detected_screen,
         answer: raw_answer,
         suggested_points,
-        elapsed_ms: started.elapsed().as_millis() as u64,
+        elapsed_ms,
     })
 }
 
@@ -277,13 +309,31 @@ pub async fn advise_box_with_ai(
         ]
     });
 
+    log_info(
+        "ai",
+        format!(
+            "开始 AI 仓库顾问咨询: account={} inv={} sa={} model={}",
+            params.account_profile_id.as_str(),
+            inv.len(),
+            sa.len(),
+            cfg.model
+        ),
+    );
     let answer = call_openai_chat_completions(&cfg, &payload).await?;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    log_info(
+        "ai",
+        format!(
+            "AI 仓库建议完成: model={} elapsed={}ms",
+            cfg.model, elapsed_ms
+        ),
+    );
     Ok(AiBoxAdvisorResult {
         model: cfg.model,
         answer,
         inventory_count: inv.len(),
         second_archive_count: sa.len(),
-        elapsed_ms: started.elapsed().as_millis() as u64,
+        elapsed_ms,
     })
 }
 

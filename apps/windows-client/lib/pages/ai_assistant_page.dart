@@ -28,6 +28,17 @@ class _AiAssistantPageState extends State<AiAssistantPage> {
   bool _enabled = true;
   bool _obscureApiKey = true;
   bool _hydratedFromDaemon = false;
+  bool _showRawJson = false;
+
+  String _cleanAnswerText(String raw) {
+    if (_showRawJson) return raw;
+    final fenceIdx = raw.indexOf('```json');
+    if (fenceIdx >= 0) {
+      final before = raw.substring(0, fenceIdx).trim();
+      if (before.isNotEmpty) return before;
+    }
+    return raw;
+  }
 
   static const _presets = <Map<String, String>>[
     {
@@ -403,6 +414,16 @@ class _AiAssistantPageState extends State<AiAssistantPage> {
                                                     ),
                                                     visualDensity: VisualDensity.compact,
                                                   ),
+                                                  FilterChip(
+                                                    label: const Text(
+                                                      '显示原始 JSON',
+                                                      style: TextStyle(fontSize: 11),
+                                                    ),
+                                                    selected: _showRawJson,
+                                                    visualDensity: VisualDensity.compact,
+                                                    onSelected: (v) =>
+                                                        setState(() => _showRawJson = v),
+                                                  ),
                                                   for (final pt in screenRes.suggestedPoints)
                                                     ActionChip(
                                                       avatar: const Icon(Icons.my_location, size: 14),
@@ -427,7 +448,7 @@ class _AiAssistantPageState extends State<AiAssistantPage> {
                                               ),
                                               const SizedBox(height: 8),
                                               SelectableText(
-                                                screenRes.answer,
+                                                _cleanAnswerText(screenRes.answer),
                                                 style: const TextStyle(fontSize: 13, height: 1.45),
                                               ),
                                             ],

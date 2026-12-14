@@ -5,6 +5,7 @@ pub mod assets_updater;
 pub mod cron;
 pub mod live_runner;
 pub mod notify;
+pub mod runtime_log;
 pub mod server;
 pub mod session;
 

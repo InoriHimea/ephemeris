@@ -816,3 +816,50 @@ pub struct ProcessStopAllResult {
     pub adb_message: Option<String>,
     pub daemon_shutting_down: bool,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeLogEntry {
+    pub id: u64,
+    pub timestamp_ms: i64,
+    pub level: String,
+    pub category: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogsRecentParams {
+    #[serde(default)]
+    pub since_id: Option<u64>,
+    #[serde(default)]
+    pub level: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub keyword: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogsRecentResult {
+    pub entries: Vec<RuntimeLogEntry>,
+    pub total_buffered: usize,
+    pub log_dir: String,
+    pub current_log_file: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogsExportParams {
+    #[serde(default)]
+    pub output_path: Option<String>,
+    #[serde(default)]
+    pub level: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogsExportResult {
+    pub output_path: String,
+    pub entry_count: usize,
+}

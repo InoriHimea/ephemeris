@@ -11,6 +11,7 @@ use crate::live_runner::{
     LoadedFeaturePack,
 };
 use crate::notify::{send_windows_toast, NotificationMessage, NotifySeverity};
+use crate::runtime_log::{log_error, log_info, log_warn, RuntimeLogHub};
 use crate::session::{SessionError, SessionManager};
 use core_hal::{
     adb_connect_wireless, adb_disconnect_wireless, adb_enable_tcpip, adb_kill_server,
@@ -24,10 +25,11 @@ use core_ipc::{
     AssetsSyncParams, AssetsSyncResult, AuditLogItemDto, DaemonPingResult, DaemonShutdownParams,
     DeviceCaptureParams, DeviceScrollTopParams, InventoryExportParams, InventoryScanParams,
     IpcEndpoint, IpcListener, IpcStream, LedgerAuditLogsParams, LedgerGalleryParams,
-    LedgerUpdateRetentionParams, ManagedProcessInfo, PanicStopAllParams, PanicStopAllResult,
-    PanicStopEvent, PreviewSubscribeParams, ProcessListResult, ProcessStopAllParams,
-    ProcessStopAllResult, RpcNotification, RpcRequest, RpcResponse, SessionIdParams,
-    SessionStartParams, SessionState, SessionSummary, VisionInspectParams, PROTOCOL_VERSION,
+    LedgerUpdateRetentionParams, LogsExportParams, LogsRecentParams, ManagedProcessInfo,
+    PanicStopAllParams, PanicStopAllResult, PanicStopEvent, PreviewSubscribeParams,
+    ProcessListResult, ProcessStopAllParams, ProcessStopAllResult, RpcNotification, RpcRequest,
+    RpcResponse, SessionIdParams, SessionStartParams, SessionState, SessionSummary,
+    VisionInspectParams, PROTOCOL_VERSION,
 };
 use core_ledger::{
     now_epoch_ms, ActionPolicy, AuditEventType, CronSchedule, LedgerStore, OperationKind,
@@ -73,6 +75,7 @@ struct SharedState {
     installed_plugins: Mutex<HashMap<String, LoadedEpkg>>,
     enumerator: CompositeEnumerator,
     events_tx: broadcast::Sender<RpcNotification>,
+    logs: Arc<RuntimeLogHub>,
     shutdown_tx: watch::Sender<bool>,
     active_ipc_clients: AtomicUsize,
 }
@@ -97,7 +100,23 @@ impl EphemerisDaemon {
             None => LedgerStore::open_in_memory(std::env::temp_dir()).expect("in-memory ledger"),
         };
 
-        // Pre-seed full offline catalog into SQLite & extract bundled 96x96 offline portraits once
+        let (events_tx, _) = broadcast::channel(512);
+        let logs = RuntimeLogHub::init(ledger.data_root(), events_tx.clone());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        logs.record(
+            "INFO",
+            "daemon",
+            format!(
+                "ephemerisd v{} 启动 (PID {} · 数据目录 {} · dev_mode={})",
+                env!("CARGO_PKG_VERSION"),
+                std::process::id(),
+                ledger.data_root().display(),
+                config.dev_mode
+            ),
+        );
+
+        // Pre-seed full offline catalog into SQLite & extract bundled 128x128 offline portraits once
         if let Some((ver, cat_cnt, thumb_cnt)) = seed_offline_catalog_from_default_pack(&ledger) {
             tracing::info!(
                 pack_version = %ver,
@@ -105,10 +124,14 @@ impl EphemerisDaemon {
                 offline_thumbs = thumb_cnt,
                 "pre-seeded full offline catalog and portrait cache"
             );
+            logs.record(
+                "INFO",
+                "daemon",
+                format!(
+                    "已预载全量离线图鉴与头像：特征包 {ver} · 图鉴 {cat_cnt} 条 · 离线头像 {thumb_cnt} 张"
+                ),
+            );
         }
-
-        let (events_tx, _) = broadcast::channel(256);
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let state = Arc::new(SharedState {
             started_at: Instant::now(),
@@ -121,6 +144,7 @@ impl EphemerisDaemon {
             installed_plugins: Mutex::new(HashMap::new()),
             enumerator,
             events_tx,
+            logs,
             shutdown_tx,
             active_ipc_clients: AtomicUsize::new(0),
         });
@@ -900,6 +924,14 @@ async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse 
                     reason: "manual_panic_stop".into(),
                 });
             let stopped = state.sessions.lock().await.panic_stop_all(&params.reason);
+            log_warn(
+                "daemon",
+                format!(
+                    "触发全局急停 ({})，已中止 {} 个并发会话",
+                    params.reason,
+                    stopped.len()
+                ),
+            );
             for sid in &stopped {
                 let _ = state.ledger.revoke_session_tokens(sid);
             }
@@ -1178,11 +1210,39 @@ async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse 
             Ok(params) => match advise_box_with_ai(&params, &state.ledger).await {
                 Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null)),
                 Err(err) => {
+                    log_error("ai", format!("仓库顾问调用失败: {err}"));
                     RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
                 }
             },
             Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
         },
+        "logs.recent" => {
+            let params = serde_json::from_value::<LogsRecentParams>(req.params).unwrap_or_default();
+            let res = state.logs.query_recent(&params);
+            RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+        }
+        "logs.clear" => {
+            state.logs.clear_buffer();
+            RpcResponse::ok(id, json!({ "cleared": true }))
+        }
+        "logs.export" => {
+            let params = serde_json::from_value::<LogsExportParams>(req.params).unwrap_or_default();
+            match state.logs.export_logs(&params) {
+                Ok(res) => {
+                    log_info(
+                        "daemon",
+                        format!(
+                            "已导出 {} 条运行日志至 {}",
+                            res.entry_count, res.output_path
+                        ),
+                    );
+                    RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                }
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                }
+            }
+        }
         other => RpcResponse::err(
             id,
             error_codes::METHOD_NOT_FOUND,

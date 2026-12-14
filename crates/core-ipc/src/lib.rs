@@ -12,12 +12,13 @@ pub use protocol::{
     DeviceCaptureResult, DeviceScrollTopParams, DeviceScrollTopResult, FrameReadyEvent,
     InspectedCellSummary, InventoryExportParams, InventoryExportResult, InventoryScanParams,
     InventoryScanResult, InventoryScannedItem, IpcError, LedgerAuditLogsParams, LedgerGalleryItem,
-    LedgerGalleryParams, LedgerGalleryResult, LedgerUpdateRetentionParams, ManagedProcessInfo,
-    PanicStopAllParams, PanicStopAllResult, PanicStopEvent, PluginTaskSpec, PreviewSubscribeParams,
+    LedgerGalleryParams, LedgerGalleryResult, LedgerUpdateRetentionParams, LogsExportParams,
+    LogsExportResult, LogsRecentParams, LogsRecentResult, ManagedProcessInfo, PanicStopAllParams,
+    PanicStopAllResult, PanicStopEvent, PluginTaskSpec, PreviewSubscribeParams,
     PreviewSubscribeResult, ProcessListResult, ProcessStopAllParams, ProcessStopAllResult,
-    RpcErrorObject, RpcNotification, RpcRequest, RpcResponse, RpcWireMessage, SessionIdParams,
-    SessionStartParams, SessionState, SessionSummary, VisionInspectParams, VisionInspectResult,
-    JSONRPC_VERSION, MAX_IPC_FRAME_BYTES, PROTOCOL_VERSION,
+    RpcErrorObject, RpcNotification, RpcRequest, RpcResponse, RpcWireMessage, RuntimeLogEntry,
+    SessionIdParams, SessionStartParams, SessionState, SessionSummary, VisionInspectParams,
+    VisionInspectResult, JSONRPC_VERSION, MAX_IPC_FRAME_BYTES, PROTOCOL_VERSION,
 };
 pub use shm_ring::{
     compute_ring_bytes, format_shm_name, SharedMemoryHeader, ShmRingInfo, ShmRingReader,

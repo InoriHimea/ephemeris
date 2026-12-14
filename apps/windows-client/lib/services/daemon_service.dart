@@ -48,6 +48,10 @@ class DaemonService extends ChangeNotifier {
   bool aiBusy = false;
   AiAnalyzeScreenResultModel? lastAiScreenResult;
   AiBoxAdvisorResultModel? lastAiBoxResult;
+  List<RuntimeLogEntryModel> runtimeLogs = [];
+  String? logDir;
+  String? currentLogFile;
+  int unreadErrorLogCount = 0;
 
   bool autoRefreshPreview = true;
   int previewRefreshIntervalSec = 3;
@@ -225,6 +229,18 @@ class DaemonService extends ChangeNotifier {
         notifyListeners();
       } else if (method == 'event.preview_updated' && params is Map<String, dynamic>) {
         unawaited(_applyPreviewPayload(params));
+      } else if (method == 'event.log_entry' && params is Map<String, dynamic>) {
+        final entry = RuntimeLogEntryModel.fromJson(params);
+        if (runtimeLogs.isEmpty || runtimeLogs.last.id < entry.id) {
+          runtimeLogs.add(entry);
+          if (runtimeLogs.length > 2000) {
+            runtimeLogs.removeRange(0, runtimeLogs.length - 2000);
+          }
+          if (entry.level == 'ERROR') {
+            unreadErrorLogCount += 1;
+          }
+          notifyListeners();
+        }
       } else if (method == 'event.panic_stop') {
         panicActive = true;
         statusMessage = '已收到全局急停广播！所有活跃会话已冻结。';
@@ -334,6 +350,7 @@ class DaemonService extends ChangeNotifier {
       refreshPendingActions(),
       refreshCronSchedules(),
       refreshAiConfig(),
+      refreshRuntimeLogs(),
     ]);
   }
 
@@ -1369,6 +1386,82 @@ class DaemonService extends ChangeNotifier {
       statusMessage = 'AI 仓库顾问调用失败';
     } finally {
       aiBusy = false;
+      notifyListeners();
+    }
+  }
+
+  // ============================================================================
+  // Live Runtime Logs (`logs.recent`, `logs.clear`, `logs.export`)
+  // ============================================================================
+
+  void clearUnreadErrorLogs() {
+    if (unreadErrorLogCount != 0) {
+      unreadErrorLogCount = 0;
+      notifyListeners();
+    }
+  }
+
+  Future<void> refreshRuntimeLogs({int limit = 1000}) async {
+    if (!connected) return;
+    try {
+      final raw = await _call('logs.recent', {'limit': limit}) as Map<String, dynamic>;
+      final list = (raw['entries'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(RuntimeLogEntryModel.fromJson)
+          .toList();
+      runtimeLogs = list;
+      logDir = raw['log_dir'] as String?;
+      currentLogFile = raw['current_log_file'] as String?;
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  Future<void> clearRuntimeLogs() async {
+    if (!connected) return;
+    try {
+      await _call('logs.clear', const {});
+      unreadErrorLogCount = 0;
+      await refreshRuntimeLogs();
+      statusMessage = '已清空内存运行日志视图（磁盘每日日志保留）';
+      notifyListeners();
+    } catch (e) {
+      lastError = '清空运行日志失败：$e';
+      notifyListeners();
+    }
+  }
+
+  Future<String?> exportRuntimeLogs({String? level, String? category}) async {
+    if (!connected) return null;
+    try {
+      final raw = await _call('logs.export', {
+        if (level != null && level != 'ALL') 'level': level,
+        if (category != null && category != 'all') 'category': category,
+      }) as Map<String, dynamic>;
+      final path = raw['output_path'] as String?;
+      final count = (raw['entry_count'] as num?)?.toInt() ?? 0;
+      statusMessage = '已导出 $count 条运行日志 -> $path';
+      notifyListeners();
+      return path;
+    } catch (e) {
+      lastError = '导出运行日志失败：$e';
+      notifyListeners();
+      return null;
+    }
+  }
+
+  Future<void> openLogDirectory() async {
+    final dir = logDir;
+    if (dir == null || dir.isEmpty) return;
+    try {
+      if (Platform.isWindows) {
+        await Process.start('explorer.exe', [dir]);
+      } else if (Platform.isMacOS) {
+        await Process.start('open', [dir]);
+      } else {
+        await Process.start('xdg-open', [dir]);
+      }
+    } catch (e) {
+      lastError = '打开日志目录失败：$e';
       notifyListeners();
     }
   }
