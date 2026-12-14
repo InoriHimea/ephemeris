@@ -5,11 +5,14 @@ pub mod clairvoyance;
 pub mod pack;
 
 pub use atlas::{
-    normalize_cn_equips, normalize_cn_servants, AtlasEquip, AtlasServant, AtlasServantCoin,
-    FGO_CN_GAME_ID, FP_RARE_SERVANT_IDS,
+    normalize_cn_command_codes, normalize_cn_equips, normalize_cn_materials, normalize_cn_servants,
+    AtlasCommandCode, AtlasEquip, AtlasServant, AtlasServantCoin, FGO_CN_GAME_ID,
+    FP_RARE_SERVANT_IDS,
 };
 pub use clairvoyance::{apply_clairvoyance_ex, AtlasJpEvent, ClairvoyanceEventRef, CN_JP_LAG_SECS};
-pub use pack::{build_ephpack, sha256_hex, unpack_ephpack, PackManifest, UnpackedEphpack};
+pub use pack::{
+    build_ephpack, sha256_hex, unpack_ephpack, PackManifest, UnpackedEphpack, THUMB_SIZE_PX,
+};
 
 #[cfg(test)]
 mod tests {
@@ -160,7 +163,89 @@ mod tests {
         assert_eq!(unpacked.catalog.len(), 5);
         assert_eq!(unpacked.feature_index.len(), 5);
         assert!(unpacked.templates.contains_key("lock_icon.png"));
+        // Verify compact 56x56 offline JPEG thumbnail was bundled and verified
+        let thumb = unpacked.thumbs.get("svt_100100.jpg").unwrap();
+        assert!(thumb.len() > 100 && thumb[0] == 0xFF && thumb[1] == 0xD8);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn collapses_exp_and_fou_classes_and_localizes_harmonized_names() {
+        let mk_mat = |id: u32, name: &str, class_name: &str, rarity: u8, ty: &str, face: &str| {
+            AtlasServant {
+                id,
+                collection_no: 0,
+                name: name.into(),
+                class_name: class_name.into(),
+                rarity,
+                entity_type: ty.into(),
+                flag: "normal".into(),
+                sell_rare_pri: None,
+                sell_mana: 1,
+                coin: None,
+                face: Some(face.into()),
+                extra_assets: serde_json::Value::Null,
+            }
+        };
+        let mats = vec![
+            mk_mat(
+                9701400,
+                "睿智的猛火",
+                "saber",
+                4,
+                "combineMaterial",
+                "https://static.atlasacademy.io/CN/Faces/f_97014000.png",
+            ),
+            mk_mat(
+                9702400,
+                "睿智的猛火",
+                "lancer",
+                4,
+                "combineMaterial",
+                "https://static.atlasacademy.io/CN/Faces/f_97024000.png",
+            ),
+            mk_mat(
+                9770400,
+                "睿智的猛火",
+                "ALL",
+                4,
+                "combineMaterial",
+                "https://static.atlasacademy.io/CN/Faces/f_97704000.png",
+            ),
+            mk_mat(
+                9501400,
+                "英灵结晶·流星之芙芙",
+                "saber",
+                4,
+                "statusUp",
+                "https://static.atlasacademy.io/CN/Faces/f_95014000.png",
+            ),
+            mk_mat(
+                9570400,
+                "英灵结晶·流星之芙芙",
+                "ALL",
+                4,
+                "statusUp",
+                "https://static.atlasacademy.io/CN/Faces/f_95704000.png",
+            ),
+        ];
+        let norm = normalize_cn_materials(&mats, "fgo-cn-test");
+        assert_eq!(norm.len(), 2);
+        let exp4 = norm.iter().find(|c| c.asset_category == "exp").unwrap();
+        assert_eq!(exp4.asset_id, "exp:9701400");
+        assert!(!exp4.hard_protected);
+        assert_eq!(exp4.meta_json["face_urls"].as_array().unwrap().len(), 2);
+
+        let fou4 = norm.iter().find(|c| c.asset_category == "fou").unwrap();
+        assert_eq!(fou4.asset_id, "fou:9501400");
+        assert!(fou4.hard_protected);
+        assert_eq!(fou4.meta_json["face_urls"].as_array().unwrap().len(), 2);
+
+        assert_eq!(atlas::localize_cn_servant_name(303100, "莲偶"), "哪吒");
+        assert_eq!(
+            atlas::localize_cn_servant_name(1000300, "瞑生院祈荒"),
+            "杀生院祈荒"
+        );
     }
 }

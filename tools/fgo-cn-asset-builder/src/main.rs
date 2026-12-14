@@ -3,14 +3,18 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use fgo_cn_asset_builder::{
-    apply_clairvoyance_ex, build_ephpack, normalize_cn_equips, normalize_cn_servants, AtlasEquip,
-    AtlasJpEvent, AtlasServant, FGO_CN_GAME_ID,
+    apply_clairvoyance_ex, build_ephpack, normalize_cn_command_codes, normalize_cn_equips,
+    normalize_cn_materials, normalize_cn_servants, AtlasCommandCode, AtlasEquip, AtlasJpEvent,
+    AtlasServant, FGO_CN_GAME_ID,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 const ATLAS_CN_SERVANTS_URL: &str = "https://api.atlasacademy.io/export/CN/nice_servant.json";
+const ATLAS_CN_BASIC_SVT_URL: &str = "https://api.atlasacademy.io/export/CN/basic_svt.json";
 const ATLAS_CN_EQUIPS_URL: &str = "https://api.atlasacademy.io/export/CN/basic_equip.json";
+const ATLAS_CN_COMMAND_CODES_URL: &str =
+    "https://api.atlasacademy.io/export/CN/basic_command_code.json";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -29,6 +33,14 @@ struct Cli {
     /// Optional local CN equips JSON file.
     #[arg(long)]
     cn_equips_json: Option<PathBuf>,
+
+    /// Optional local CN `basic_svt.json` file (for EXP 种火 & Fou 芙芙 cards).
+    #[arg(long)]
+    cn_basic_svt_json: Option<PathBuf>,
+
+    /// Optional local CN `basic_command_code.json` file (for Command Codes 指令纹章).
+    #[arg(long)]
+    cn_command_codes_json: Option<PathBuf>,
 
     /// Optional local JP events JSON file for Clairvoyance EX matching.
     #[arg(long)]
@@ -106,13 +118,51 @@ async fn main() -> Result<()> {
         }
     };
 
+    let basic_svts: Vec<AtlasServant> = match &cli.cn_basic_svt_json {
+        Some(p) => serde_json::from_slice(&std::fs::read(p)?)?,
+        None if cli.cn_servants_json.is_some() => Vec::new(),
+        None => {
+            tracing::info!(
+                url = ATLAS_CN_BASIC_SVT_URL,
+                "fetching Atlas Academy CN basic_svt (EXP & Fou)"
+            );
+            http.get(ATLAS_CN_BASIC_SVT_URL)
+                .send()
+                .await
+                .context("fetching Atlas Academy CN basic_svt")?
+                .error_for_status()?
+                .json()
+                .await?
+        }
+    };
+
+    let command_codes: Vec<AtlasCommandCode> = match &cli.cn_command_codes_json {
+        Some(p) => serde_json::from_slice(&std::fs::read(p)?)?,
+        None if cli.cn_servants_json.is_some() => Vec::new(),
+        None => {
+            tracing::info!(
+                url = ATLAS_CN_COMMAND_CODES_URL,
+                "fetching Atlas Academy CN command codes"
+            );
+            http.get(ATLAS_CN_COMMAND_CODES_URL)
+                .send()
+                .await
+                .context("fetching Atlas Academy CN command codes")?
+                .error_for_status()?
+                .json()
+                .await?
+        }
+    };
+
     let jp_events: Vec<AtlasJpEvent> = match &cli.jp_events_json {
         Some(p) => serde_json::from_slice(&std::fs::read(p)?)?,
         None => Vec::new(),
     };
 
     let mut catalog = normalize_cn_servants(&servants, &pack_version);
+    catalog.extend(normalize_cn_materials(&basic_svts, &pack_version));
     catalog.extend(normalize_cn_equips(&equips, &pack_version));
+    catalog.extend(normalize_cn_command_codes(&command_codes, &pack_version));
 
     let now_secs = chrono::Utc::now().timestamp();
     let annotated = apply_clairvoyance_ex(&mut catalog, &jp_events, now_secs);
@@ -208,11 +258,18 @@ async fn download_face_icons(
         let ok_count = ok_count.clone();
         handles.push(tokio::spawn(async move {
             let _permit = permit;
-            if let Ok(resp) = http.get(&url).send().await {
-                if resp.status().is_success() {
-                    if let Ok(bytes) = resp.bytes().await {
-                        if bytes.len() > 64 && std::fs::write(&dest, &bytes).is_ok() {
-                            ok_count.fetch_add(1, Ordering::Relaxed);
+            for attempt in 0..3u32 {
+                if attempt > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(250 * u64::from(attempt)))
+                        .await;
+                }
+                if let Ok(resp) = http.get(&url).send().await {
+                    if resp.status().is_success() {
+                        if let Ok(bytes) = resp.bytes().await {
+                            if bytes.len() > 64 && std::fs::write(&dest, &bytes).is_ok() {
+                                ok_count.fetch_add(1, Ordering::Relaxed);
+                                break;
+                            }
                         }
                     }
                 }

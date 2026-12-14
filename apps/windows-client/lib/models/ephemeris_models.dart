@@ -99,6 +99,8 @@ class RoiBoxModel {
   final double margin;
   final bool isLocked;
   final bool isUnknown;
+  final String? iconPath;
+  final String? faceUrl;
 
   const RoiBoxModel({
     required this.x,
@@ -112,6 +114,8 @@ class RoiBoxModel {
     this.margin = 0.0,
     this.isLocked = false,
     this.isUnknown = false,
+    this.iconPath,
+    this.faceUrl,
   });
 }
 
@@ -158,7 +162,7 @@ class InspectSummaryModel {
 class AssetGalleryItem {
   final String assetId;
   final String displayName;
-  final String category; // "servant" | "craft_essence" | "exp" | "ce_exp"
+  final String category; // "servant" | "craft_essence" | "exp" | "fou" | "ce_exp" | "command_code"
   final int rarity;
   final int inventoryCount;
   final int secondArchiveCount;
@@ -171,6 +175,8 @@ class AssetGalleryItem {
   bool whitelistedForHighStarBurn;
   int keepMaxedN;
   int keepExtraM;
+  final String? iconPath;
+  final String? faceUrl;
 
   AssetGalleryItem({
     required this.assetId,
@@ -188,6 +194,8 @@ class AssetGalleryItem {
     this.whitelistedForHighStarBurn = false,
     this.keepMaxedN = 2,
     this.keepExtraM = 0,
+    this.iconPath,
+    this.faceUrl,
   });
 
   factory AssetGalleryItem.fromJson(Map<String, dynamic> j) {
@@ -207,6 +215,8 @@ class AssetGalleryItem {
       whitelistedForHighStarBurn: (j['whitelisted_for_high_star_burn'] as bool?) ?? false,
       keepMaxedN: (j['keep_maxed_n'] as num?)?.toInt() ?? 2,
       keepExtraM: (j['keep_extra_m'] as num?)?.toInt() ?? 0,
+      iconPath: j['icon_path'] as String?,
+      faceUrl: j['face_url'] as String?,
     );
   }
 }

@@ -15,9 +15,10 @@ use core_ipc::{
 };
 use core_ledger::{now_epoch_ms, AccountProfile, ActionPolicy, LedgerStore, PolicyScope};
 use core_vision::{
-    compute_center_dhash64, decode_features_bin, extract_center_embedding_128, frame_diff_ratio,
-    inspect_card_rois, is_frame_settled, CellRowSignature, FeatureIndex, GridSegmenter,
-    ScrollDeduplicator, CARD_NORM_HEIGHT, CARD_NORM_WIDTH, FGO_GRID_VIEWPORT, SCROLL_END_HOLD_MS,
+    compute_center_dhash64, decode_features_bin, estimate_scrollbar_thumb_y,
+    extract_center_embedding_128, inspect_card_rois, viewport_diff_ratio, CellRowSignature,
+    FeatureIndex, GridSegmenter, ScrollDeduplicator, CARD_NORM_HEIGHT, CARD_NORM_WIDTH,
+    FGO_GRID_VIEWPORT, SCROLL_END_HOLD_MS,
 };
 use ephemeris_plugin_sdk::{
     AssetRecord, CatalogEntry, LogicalPoint, LogicalRect, UNKNOWN_ASSET_ID,
@@ -39,6 +40,8 @@ pub struct LoadedFeaturePack {
     pub catalog: HashMap<String, CatalogEntry>,
     pub catalog_order: Vec<CatalogEntry>,
     pub feature_index: FeatureIndex,
+    /// Bundled offline `56x56` JPEG thumbnails (`thumbs/<sanitized>.jpg`).
+    pub thumbs: BTreeMap<String, Vec<u8>>,
 }
 
 impl LoadedFeaturePack {
@@ -103,28 +106,104 @@ impl LoadedFeaturePack {
             .map(|c| (c.asset_id.clone(), c))
             .collect();
 
+        let mut thumbs = BTreeMap::new();
+        for (k, v) in raw_files {
+            if let Some(rest) = k.strip_prefix("thumbs/") {
+                thumbs.insert(rest.to_owned(), v);
+            }
+        }
+
         Ok(Self {
             pack_version,
             path: path.to_path_buf(),
             catalog,
             catalog_order: catalog_vec,
             feature_index,
+            thumbs,
         })
+    }
+
+    /// Extracts bundled `thumbs/*.jpg` once into `cache_dir` (skipped when the `.pack_version`
+    /// marker matches) so the Windows GUI can render 3000+ card portraits 100% offline.
+    pub fn ensure_thumb_cache(&self, cache_dir: &Path) -> Option<PathBuf> {
+        if self.thumbs.is_empty() {
+            return cache_dir.is_dir().then(|| cache_dir.to_path_buf());
+        }
+        let marker_path = cache_dir.join(".pack_version");
+        let marker_matches = std::fs::read_to_string(&marker_path)
+            .map(|s| s.trim() == self.pack_version)
+            .unwrap_or(false);
+        if marker_matches {
+            return Some(cache_dir.to_path_buf());
+        }
+        if std::fs::create_dir_all(cache_dir).is_err() {
+            return None;
+        }
+        for (fname, bytes) in &self.thumbs {
+            // Prevent path traversal in malformed archives
+            if fname.contains('/') || fname.contains('\\') || fname.contains("..") {
+                continue;
+            }
+            let _ = std::fs::write(cache_dir.join(fname), bytes);
+        }
+        let _ = std::fs::write(&marker_path, &self.pack_version);
+        Some(cache_dir.to_path_buf())
     }
 }
 
-/// Applies CN display-name localization fallbacks for known Atlas Academy CN ASCII-only entries.
+/// Resolves the local cached thumbnail path (`<cache_dir>/<sanitized_asset_id>.jpg`) if present.
+pub fn resolve_cached_icon_path(cache_dir: Option<&Path>, asset_id: &str) -> Option<String> {
+    let dir = cache_dir?;
+    if asset_id == UNKNOWN_ASSET_ID {
+        return None;
+    }
+    let cand = dir.join(format!("{}.jpg", asset_id.replace(':', "_")));
+    cand.is_file().then(|| cand.to_string_lossy().into_owned())
+}
+
+/// Extracts the primary remote `face_url` from a `CatalogEntry`'s `meta_json`.
+pub fn catalog_face_url(meta: &serde_json::Value) -> Option<String> {
+    meta.get("face_url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            meta.get("face_urls")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|item| item.get("url"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+}
+
+/// Applies CN display-name localization & un-harmonization fallbacks (matching Mooncell / fgo.wiki).
 pub fn localize_cn_display_name(asset_id: &str, raw_name: &str) -> String {
     let trimmed = raw_name.trim();
-    if trimmed.is_ascii() {
-        match asset_id {
-            "svt:1000200" => return "梅尔特莉莉丝".to_owned(),
-            "svt:1000300" => return "帕森莉普".to_owned(),
-            "svt:1000900" => return "帝王花".to_owned(),
-            _ => {}
-        }
+    match asset_id {
+        "svt:106300" => "帕森莉普〔Saber〕".to_owned(),
+        "svt:303100" => "哪吒".to_owned(),
+        "svt:303500" => "秦良玉".to_owned(),
+        "svt:505200" => "武则天〔Caster〕".to_owned(),
+        "svt:601100" => "荆轲".to_owned(),
+        "svt:602700" => "武则天".to_owned(),
+        "svt:604600" => "呼延灼".to_owned(),
+        "svt:700300" => "吕布奉先".to_owned(),
+        "svt:705200" => "呼延灼〔Berserker〕".to_owned(),
+        "svt:1000100" => "帕森莉普".to_owned(),
+        "svt:1000200" => "梅尔特莉莉丝".to_owned(),
+        "svt:1000300" => "杀生院祈荒".to_owned(),
+        "svt:1000900" => "帝王花".to_owned(),
+        "svt:1001400" => "徐福".to_owned(),
+        "svt:1001800" => "卡兹拉德罗普".to_owned(),
+        "svt:1101900" => "徐福〔Avenger〕".to_owned(),
+        "svt:2300400" => "杀生院祈荒〔MoonCancer〕".to_owned(),
+        "svt:2800900" => "幻想月姬".to_owned(),
+        _ => trimmed.to_owned(),
     }
-    trimmed.to_owned()
 }
 
 /// Searches standard local locations for a prebuilt `fgo-cn-latest.ephpack`.
@@ -219,6 +298,7 @@ struct AnalyzedPage {
 fn analyze_rgba_frame(
     frame: &RgbaFrame,
     loaded_pack: Option<&LoadedFeaturePack>,
+    icon_cache_dir: Option<&Path>,
     render_overlay: bool,
 ) -> Result<AnalyzedPage> {
     let t_vis = Instant::now();
@@ -253,6 +333,7 @@ fn analyze_rgba_frame(
             margin,
             is_unknown,
             force_locked,
+            face_url,
         ) = if let Some(pack) = loaded_pack {
             let phash = compute_center_dhash64(
                 &cell.normalized_128x140,
@@ -280,6 +361,7 @@ fn analyze_rgba_frame(
                 decision.margin,
                 decision.is_unknown,
                 decision.force_locked,
+                cat_entry.and_then(|c| catalog_face_url(&c.meta_json)),
             )
         } else {
             (
@@ -292,8 +374,10 @@ fn analyze_rgba_frame(
                 0.0,
                 true,
                 true,
+                None,
             )
         };
+        let icon_path = resolve_cached_icon_path(icon_cache_dir, &asset_id);
 
         let is_locked = roi.is_locked || edge_lock_detected || force_locked;
         // MLB star indicator only applies to Craft Essences (not Servants' grail/star strip).
@@ -344,6 +428,8 @@ fn analyze_rgba_frame(
             is_selected: roi.is_selected,
             is_dimmed: roi.is_dimmed,
             gold_star_detected: roi.is_mlb,
+            icon_path,
+            face_url,
         });
     }
 
@@ -400,9 +486,21 @@ pub async fn inspect_frame_or_device(params: &VisionInspectParams) -> Result<Vis
             .and_then(|p| LoadedFeaturePack::load(p).ok()),
     };
 
+    let icon_cache_dir = loaded_pack.as_ref().and_then(|pack| {
+        let base = params
+            .overlay_output_path
+            .as_deref()
+            .and_then(|p| Path::new(p).parent())
+            .and_then(|p| p.parent())
+            .map(|p| p.join("icon_cache"))
+            .unwrap_or_else(|| std::env::temp_dir().join("ephemeris_icon_cache"));
+        pack.ensure_thumb_cache(&base)
+    });
+
     let analyzed = analyze_rgba_frame(
         &frame,
         loaded_pack.as_ref(),
+        icon_cache_dir.as_deref(),
         params.overlay_output_path.is_some(),
     )?;
 
@@ -505,11 +603,14 @@ where
     let mut pages_scanned = 0u32;
     let mut first_overlay: Option<RgbaFrame> = None;
     let mut prev_page_norm: Option<RgbaFrame> = None;
+    let mut prev_thumb_y: Option<f32> = None;
     let mut prev_live_preview_file: Option<PathBuf> = None;
     let mut consecutive_unmoved_pages = 0u32;
     let mut reached_pixel_end = false;
     let pack_label = loaded_pack.map(|p| format!("{} ({})", p.pack_version, p.path.display()));
     let preview_dir = ledger.data_root().join("live_preview");
+    let icon_cache_dir = loaded_pack
+        .and_then(|pack| pack.ensure_thumb_cache(&ledger.data_root().join("icon_cache")));
 
     for page_idx in 0..max_pages {
         if is_cancelled() {
@@ -536,7 +637,8 @@ where
         let frame = driver.capture_rgba_frame().await?;
         let capture_ms = t_cap.elapsed().as_millis() as u64;
         let render_ov = page_idx == 0 && params.overlay_output_path.is_some();
-        let analyzed = analyze_rgba_frame(&frame, loaded_pack, render_ov)?;
+        let analyzed =
+            analyze_rgba_frame(&frame, loaded_pack, icon_cache_dir.as_deref(), render_ov)?;
         if page_idx == 0 {
             first_overlay = analyzed.overlay_frame;
         }
@@ -574,10 +676,30 @@ where
             cells: analyzed.cells.clone(),
         });
 
-        // Pixel-level bottom-of-list check: if swiping no longer changes the viewport twice in a row,
-        // the list scrollbar has reached the end (immune to unknown or duplicate cards on the last screen).
+        // Viewport-scoped pixel & scrollbar-thumb bottom-of-list check:
+        // Uses `channel_tolerance = 18` inside `FGO_GRID_VIEWPORT` (ignoring FGO's floating
+        // background light particles / gold star shimmer) paired with scrollbar thumb stability
+        // (`|dy| <= 4px`), stopping reliably within 2 swipes once the true bottom is reached.
+        let curr_thumb_y = estimate_scrollbar_thumb_y(
+            &analyzed.norm_frame.data,
+            analyzed.norm_frame.width,
+            analyzed.norm_frame.height,
+        );
+        let mut viewport_clearly_moved = page_idx == 0;
         if let Some(ref prev_norm) = prev_page_norm {
-            if frame_diff_ratio(&prev_norm.data, &analyzed.norm_frame.data, 8) < 0.004 {
+            let vp_diff = viewport_diff_ratio(
+                &prev_norm.data,
+                &analyzed.norm_frame.data,
+                analyzed.norm_frame.width,
+                analyzed.norm_frame.height,
+                FGO_GRID_VIEWPORT,
+                18,
+            );
+            let thumb_stuck = match (prev_thumb_y, curr_thumb_y) {
+                (Some(py), Some(cy)) => (cy - py).abs() <= 4.0,
+                _ => true,
+            };
+            if vp_diff < 0.025 && thumb_stuck {
                 consecutive_unmoved_pages += 1;
                 if consecutive_unmoved_pages >= 2 {
                     reached_pixel_end = true;
@@ -585,6 +707,7 @@ where
                 }
             } else {
                 consecutive_unmoved_pages = 0;
+                viewport_clearly_moved = vp_diff >= 0.05 || !thumb_stuck;
             }
         }
         let curr_norm = analyzed.norm_frame;
@@ -592,7 +715,7 @@ where
         // Only merge rows when the screen actually advanced (or on page 0)
         if page_idx == 0 || consecutive_unmoved_pages == 0 {
             let screen_rows = group_cells_by_row(analyzed.cells);
-            dedup.merge_screen(screen_rows);
+            dedup.merge_screen_with_motion(screen_rows, viewport_clearly_moved);
         }
 
         if params.single_page || dedup.is_at_end() || page_idx + 1 >= max_pages {
@@ -616,23 +739,33 @@ where
 
         if wait_for_settle {
             let mut prev = curr_norm.clone();
-            for _ in 0..6 {
+            for step in 0..7 {
                 if is_cancelled() {
                     anyhow::bail!("inventory scan cancelled during settle wait");
                 }
-                tokio::time::sleep(Duration::from_millis(120)).await;
+                tokio::time::sleep(Duration::from_millis(140)).await;
                 let probe = driver.capture_rgba_frame().await?;
                 let probe_cal = ViewportCalibrator::calibrate_frame(&probe)?;
                 let probe_norm =
                     ViewportCalibrator::normalize_frame_to_1080p(&probe, &probe_cal.transform)?;
-                let settled = is_frame_settled(&prev.data, &probe_norm.data);
+                // Use viewport-scoped tolerance=14 so subtle background particles don't prevent
+                // settling, while Unity's elastic rubber-band overscroll finishes springing back.
+                let settled = viewport_diff_ratio(
+                    &prev.data,
+                    &probe_norm.data,
+                    probe_norm.width,
+                    probe_norm.height,
+                    FGO_GRID_VIEWPORT,
+                    14,
+                ) < 0.012;
                 prev = probe_norm;
-                if settled {
+                if settled && step >= 1 {
                     break;
                 }
             }
         }
         prev_page_norm = Some(curr_norm);
+        prev_thumb_y = curr_thumb_y;
     }
 
     let reached_end = dedup.is_at_end() || reached_pixel_end;
@@ -901,8 +1034,26 @@ pub fn build_ledger_gallery(
     ledger: &LedgerStore,
     fallback_pack: Option<&LoadedFeaturePack>,
 ) -> Result<LedgerGalleryResult> {
+    let icon_cache_dir = fallback_pack
+        .and_then(|pack| pack.ensure_thumb_cache(&ledger.data_root().join("icon_cache")))
+        .or_else(|| {
+            let d = ledger.data_root().join("icon_cache");
+            d.is_dir().then_some(d)
+        });
+
     let mut catalog = ledger.list_catalog_entries(&params.game_id)?;
-    let pack_version = if catalog.is_empty() {
+    let needs_pack_refresh = match fallback_pack {
+        Some(pack) => {
+            catalog.is_empty()
+                || catalog.len() < pack.catalog_order.len()
+                || catalog
+                    .first()
+                    .map(|c| c.pack_version != pack.pack_version)
+                    .unwrap_or(true)
+        }
+        None => false,
+    };
+    let pack_version = if needs_pack_refresh {
         if let Some(pack) = fallback_pack {
             let _ = ledger.import_catalog_entries(&pack.catalog_order);
             catalog = pack.catalog_order.clone();
@@ -1034,6 +1185,8 @@ pub fn build_ledger_gallery(
             whitelisted_for_high_star_burn: whitelisted,
             keep_maxed_n: keep_n,
             keep_extra_m: keep_m,
+            icon_path: resolve_cached_icon_path(icon_cache_dir.as_deref(), &cat.asset_id),
+            face_url: catalog_face_url(&cat.meta_json),
         });
     }
 
@@ -1061,6 +1214,8 @@ pub fn build_ledger_gallery(
             whitelisted_for_high_star_burn: false,
             keep_maxed_n: 2,
             keep_extra_m: 0,
+            icon_path: resolve_cached_icon_path(icon_cache_dir.as_deref(), aid),
+            face_url: None,
         });
     }
 

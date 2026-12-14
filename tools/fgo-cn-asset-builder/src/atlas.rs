@@ -143,19 +143,190 @@ impl AtlasEquip {
     }
 }
 
-/// Localized CN display-name fallback for a handful of servants whose Atlas Academy CN
-/// metadata retains Latin-only strings (e.g. `Meltryllis`).
+/// Minimal Atlas Academy CN Command Code JSON subset (`basic_command_code.json`).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AtlasCommandCode {
+    pub id: u32,
+    #[serde(default)]
+    pub collection_no: u32,
+    pub name: String,
+    pub rarity: u8,
+    #[serde(default)]
+    pub face: Option<String>,
+}
+
+impl AtlasCommandCode {
+    pub fn face_url(&self) -> Option<String> {
+        self.face
+            .as_ref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+}
+
+/// Localized & un-harmonized CN display-name mapping for servants whose official Atlas Academy CN
+/// metadata uses Latin-only strings or Bilibili-harmonized aliases (Mooncell / fgo.wiki names).
 pub fn localize_cn_servant_name(servant_id: u32, raw_name: &str) -> String {
     let trimmed = raw_name.trim();
-    if trimmed.is_ascii() {
-        match servant_id {
-            1000200 => return "梅尔特莉莉丝".to_owned(),
-            1000300 => return "帕森莉普".to_owned(),
-            1000900 => return "帝王花".to_owned(),
-            _ => {}
-        }
+    match servant_id {
+        106300 => "帕森莉普〔Saber〕".to_owned(),
+        303100 => "哪吒".to_owned(),
+        303500 => "秦良玉".to_owned(),
+        505200 => "武则天〔Caster〕".to_owned(),
+        601100 => "荆轲".to_owned(),
+        602700 => "武则天".to_owned(),
+        604600 => "呼延灼".to_owned(),
+        700300 => "吕布奉先".to_owned(),
+        705200 => "呼延灼〔Berserker〕".to_owned(),
+        1000100 => "帕森莉普".to_owned(),
+        1000200 => "梅尔特莉莉丝".to_owned(),
+        1000300 => "杀生院祈荒".to_owned(),
+        1000900 => "帝王花".to_owned(),
+        1001400 => "徐福".to_owned(),
+        1001800 => "卡兹拉德罗普".to_owned(),
+        1101900 => "徐福〔Avenger〕".to_owned(),
+        2300400 => "杀生院祈荒〔MoonCancer〕".to_owned(),
+        2800900 => "幻想月姬".to_owned(),
+        _ => trimmed.to_owned(),
     }
-    trimmed.to_owned()
+}
+
+/// Converts `combineMaterial` (种火 EXP cards) and `statusUp` (芙芙 Fou cards) from Atlas Academy
+/// CN `basic_svt.json` into canonical `CatalogEntry` rows.
+///
+/// All 7 main-class variants of a given `(rarity, name)` share byte-identical center portrait art
+/// (differing only in the top-left class icon), while the `ALL`-class variant has a distinct
+/// rainbow/white background. Grouping by `(entity_type, rarity, name)` and attaching both distinct
+/// face URLs under one canonical `asset_id` prevents cross-class `margin = 0.0` collisions.
+pub fn normalize_cn_materials(
+    basic_svts: &[AtlasServant],
+    pack_version: &str,
+) -> Vec<CatalogEntry> {
+    use std::collections::BTreeMap;
+
+    // Key: (is_fou, rarity, name) -> Vec<&AtlasServant>
+    let mut groups: BTreeMap<(bool, u8, String), Vec<&AtlasServant>> = BTreeMap::new();
+    for svt in basic_svts {
+        let is_exp = svt.entity_type == "combineMaterial"
+            || svt.entity_type == "servantCombineExp"
+            || svt.class_name == "exp";
+        let is_fou = svt.entity_type == "statusUp";
+        if !is_exp && !is_fou {
+            continue;
+        }
+        groups
+            .entry((is_fou, svt.rarity, svt.name.trim().to_owned()))
+            .or_default()
+            .push(svt);
+    }
+
+    let mut out = Vec::with_capacity(groups.len());
+    for ((is_fou, rarity, name), mut members) in groups {
+        members.sort_by_key(|m| m.id);
+        let canonical = members[0];
+        let asset_category = if is_fou { "fou" } else { "exp" };
+        let asset_id = format!("{asset_category}:{}", canonical.id);
+
+        // Keep at most 1 representative class-specific face + 1 ALL-class face (avoids downloading
+        // 7 identical copies while capturing both class-colored and ALL-class rainbow artwork).
+        let mut selected_urls: Vec<(String, String)> = Vec::new();
+        let mut seen_urls: HashSet<String> = HashSet::new();
+        for m in &members {
+            let is_all = m.class_name.eq_ignore_ascii_case("all") || m.id % 10000 >= 7000;
+            let tag = if is_all { "all" } else { "cls" };
+            let already_has_tag = selected_urls.iter().any(|(t, _)| t == tag);
+            if already_has_tag {
+                continue;
+            }
+            if let Some(url) = m.face_url() {
+                if seen_urls.insert(url.clone()) {
+                    selected_urls.push((tag.to_owned(), url));
+                }
+            }
+        }
+        if selected_urls.is_empty() {
+            for m in &members {
+                if let Some(url) = m.face_url() {
+                    if seen_urls.insert(url.clone()) {
+                        selected_urls.push(("base".to_owned(), url));
+                        break;
+                    }
+                }
+            }
+        }
+
+        let primary_face = selected_urls.first().map(|(_, u)| u.clone());
+        let face_urls_json: Vec<serde_json::Value> = selected_urls
+            .iter()
+            .map(|(tag, url)| json!({ "tag": tag, "url": url }))
+            .collect();
+
+        // 4★/5★ Gold Fous (流星/日轮/原初/终局之芙芙) are rare limited resources -> hard-protected!
+        let (hard_protected, protection_reason) = if is_fou && rarity >= 4 {
+            (
+                true,
+                Some("4★/5★ 金芙芙（稀有限定强化素材，默认硬保护）".to_owned()),
+            )
+        } else {
+            (false, None)
+        };
+
+        out.push(CatalogEntry {
+            game_id: FGO_CN_GAME_ID.into(),
+            asset_id,
+            asset_category: asset_category.into(),
+            rarity,
+            display_name: name,
+            icon_hash: format!("v1:{asset_category}:{}", canonical.id),
+            hard_protected,
+            protection_reason,
+            meta_json: json!({
+                "collection_no": canonical.collection_no,
+                "class_id": "ALL",
+                "obtain_source": "quest",
+                "burn_rare_prism": 0,
+                "burn_mana_prism": canonical.sell_mana,
+                "face_url": primary_face,
+                "face_urls": face_urls_json,
+                "member_ids": members.iter().map(|m| m.id).collect::<Vec<_>>(),
+            }),
+            pack_version: pack_version.to_owned(),
+        });
+    }
+
+    out
+}
+
+/// Converts Atlas Academy CN Command Codes (`basic_command_code.json`) into `CatalogEntry` rows.
+pub fn normalize_cn_command_codes(
+    codes: &[AtlasCommandCode],
+    pack_version: &str,
+) -> Vec<CatalogEntry> {
+    codes
+        .iter()
+        .map(|cc| CatalogEntry {
+            game_id: FGO_CN_GAME_ID.into(),
+            asset_id: format!("cc:{}", cc.id),
+            asset_category: "command_code".into(),
+            rarity: cc.rarity,
+            display_name: cc.name.trim().to_owned(),
+            icon_hash: format!("v1:cc:{}", cc.id),
+            hard_protected: cc.rarity >= 4,
+            protection_reason: if cc.rarity >= 4 {
+                Some("高星指令纹章（活动/限定资产，默认硬保护）".to_owned())
+            } else {
+                None
+            },
+            meta_json: json!({
+                "collection_no": cc.collection_no,
+                "obtain_source": if cc.rarity >= 4 { "event" } else { "fp_common" },
+                "face_url": cc.face_url(),
+            }),
+            pack_version: pack_version.to_owned(),
+        })
+        .collect()
 }
 
 /// Converts raw Atlas Academy CN servants into normalized `CatalogEntry` rows with hard-protection rules.
@@ -181,6 +352,7 @@ pub fn normalize_cn_servants(servants: &[AtlasServant], pack_version: &str) -> V
                     "obtain_source": "quest",
                     "burn_rare_prism": 0,
                     "burn_mana_prism": svt.sell_mana,
+                    "face_url": svt.face_url(),
                 }),
                 pack_version: pack_version.to_owned(),
             });
@@ -286,6 +458,7 @@ pub fn normalize_cn_equips(equips: &[AtlasEquip], pack_version: &str) -> Vec<Cat
                     "obtain_source": "event",
                     "burn_rare_prism": 0,
                     "burn_mana_prism": eq.sell_mana,
+                    "face_url": eq.face_url(),
                     "clairvoyance_events": [],
                 }),
                 pack_version: pack_version.to_owned(),

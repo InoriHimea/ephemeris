@@ -318,7 +318,7 @@ checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
 
 [[package]]
 name = "core-bridge"
-version = "1.0.0-rc.9"
+version = "1.0.0-rc.10"
 dependencies = [
  "core-ipc",
  "ephemeris-plugin-sdk",
@@ -332,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "core-engine"
-version = "1.0.0-rc.9"
+version = "1.0.0-rc.10"
 dependencies = [
  "core-hal",
  "core-ledger",
@@ -352,7 +352,7 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
 name = "core-hal"
-version = "1.0.0-rc.9"
+version = "1.0.0-rc.10"
 dependencies = [
  "async-trait",
  "ephemeris-plugin-sdk",
@@ -368,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "core-ipc"
-version = "1.0.0-rc.9"
+version = "1.0.0-rc.10"
 dependencies = [
  "ephemeris-plugin-sdk",
  "libc",
@@ -381,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "core-ledger"
-version = "1.0.0-rc.9"
+version = "1.0.0-rc.10"
 dependencies = [
  "ephemeris-plugin-sdk",
  "rusqlite",
@@ -394,7 +394,7 @@ dependencies = [
 
 [[package]]
 name = "core-plugin-host"
-version = "1.0.0-rc.9"
+version = "1.0.0-rc.10"
 dependencies = [
  "ed25519-dalek",
  "ephemeris-plugin-sdk",
@@ -410,7 +410,7 @@ dependencies = [
 
 [[package]]
 name = "core-vision"
-version = "1.0.0-rc.9"
+version = "1.0.0-rc.10"
 dependencies = [
  "ephemeris-plugin-sdk",
  "half",
@@ -739,7 +739,7 @@ checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
 name = "ephemeris-cli"
-version = "1.0.0-rc.9"
+version = "1.0.0-rc.10"
 dependencies = [
  "anyhow",
  "clap",
@@ -756,7 +756,7 @@ dependencies = [
 
 [[package]]
 name = "ephemeris-plugin-sdk"
-version = "1.0.0-rc.9"
+version = "1.0.0-rc.10"
 dependencies = [
  "serde",
  "serde_json",
@@ -773,7 +773,7 @@ dependencies = [
 
 [[package]]
 name = "ephemerisd"
-version = "1.0.0-rc.9"
+version = "1.0.0-rc.10"
 dependencies = [
  "anyhow",
  "chrono",
@@ -837,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "fgo-card-enhancer"
-version = "1.0.0-rc.9"
+version = "1.0.0-rc.10"
 dependencies = [
  "ephemeris-plugin-sdk",
  "serde",
@@ -846,7 +846,7 @@ dependencies = [
 
 [[package]]
 name = "fgo-card-seller"
-version = "1.0.0-rc.9"
+version = "1.0.0-rc.10"
 dependencies = [
  "ephemeris-plugin-sdk",
  "serde",
@@ -855,7 +855,7 @@ dependencies = [
 
 [[package]]
 name = "fgo-cn-asset-builder"
-version = "1.0.0-rc.9"
+version = "1.0.0-rc.10"
 dependencies = [
  "anyhow",
  "chrono",
@@ -863,6 +863,7 @@ dependencies = [
  "core-hal",
  "core-vision",
  "ephemeris-plugin-sdk",
+ "jpeg-encoder",
  "reqwest",
  "serde",
  "serde_json",
@@ -876,7 +877,7 @@ dependencies = [
 
 [[package]]
 name = "fgo-inventory-scanner"
-version = "1.0.0-rc.9"
+version = "1.0.0-rc.10"
 dependencies = [
  "ephemeris-plugin-sdk",
  "serde",
@@ -1003,7 +1004,7 @@ dependencies = [
 
 [[package]]
 name = "game-fgo-cn"
-version = "1.0.0-rc.9"
+version = "1.0.0-rc.10"
 dependencies = [
  "ephemeris-plugin-sdk",
  "serde",
@@ -1386,6 +1387,12 @@ dependencies = [
  "getrandom 0.4.4",
  "libc",
 ]
+
+[[package]]
+name = "jpeg-encoder"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b454d911ac55068f53495488d8ccd0646eaa540c033a28ee15b07838afafb01f"
 
 [[package]]
 name = "js-sys"

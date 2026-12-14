@@ -40,7 +40,12 @@ pub struct UnpackedEphpack {
     pub catalog: Vec<CatalogEntry>,
     pub feature_index: FeatureIndex,
     pub templates: BTreeMap<String, Vec<u8>>,
+    /// Compact `56x56` offline JPEG thumbnails keyed by sanitized asset filename (`svt_1101100.jpg`).
+    pub thumbs: BTreeMap<String, Vec<u8>>,
 }
+
+/// Thumbnail side length in pixels (`56x56` JPEG @ quality 80 ≈ 1.9 KB/card).
+pub const THUMB_SIZE_PX: u32 = 56;
 
 /// Builds a `.ephpack` (`zstd` compressed tar) from normalized catalog entries, optional icon PNG
 /// directory (`<asset_id_sanitized>.png` or `<numeric_id>.png`), and optional templates map.
@@ -57,6 +62,7 @@ pub fn build_ephpack(
     }
 
     let mut records = Vec::new();
+    let mut thumbs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for (idx, entry) in catalog.iter().enumerate() {
         let icons = icons_dir
             .map(|dir| load_all_icon_rgbas(dir, &entry.asset_id))
@@ -72,6 +78,12 @@ pub fn build_ephpack(
                 vec: v,
             });
         } else {
+            if let Some((first_rgba, fw, fh)) = icons.first() {
+                if let Ok(jpg) = encode_rgba_thumbnail_jpeg(first_rgba, *fw, *fh, THUMB_SIZE_PX) {
+                    let fname = format!("{}.jpg", entry.asset_id.replace(':', "_"));
+                    thumbs.insert(fname, jpg);
+                }
+            }
             for (rgba, w, h) in icons {
                 let phash = compute_center_dhash64(&rgba, w, h)?;
                 let vec = extract_center_embedding_128(&rgba, w, h)?;
@@ -92,6 +104,9 @@ pub fn build_ephpack(
     sha256_files.insert("features.bin".into(), sha256_hex(&features_bytes));
     for (name, bytes) in templates {
         sha256_files.insert(format!("templates/{name}"), sha256_hex(bytes));
+    }
+    for (name, bytes) in &thumbs {
+        sha256_files.insert(format!("thumbs/{name}"), sha256_hex(bytes));
     }
 
     let manifest = PackManifest {
@@ -116,6 +131,9 @@ pub fn build_ephpack(
     append_tar_bytes(&mut tar_builder, "features.bin", &features_bytes)?;
     for (name, bytes) in templates {
         append_tar_bytes(&mut tar_builder, &format!("templates/{name}"), bytes)?;
+    }
+    for (name, bytes) in &thumbs {
+        append_tar_bytes(&mut tar_builder, &format!("thumbs/{name}"), bytes)?;
     }
 
     let encoder = tar_builder.into_inner()?;
@@ -169,9 +187,12 @@ pub fn unpack_ephpack(path: &Path) -> Result<UnpackedEphpack> {
     let feature_index = FeatureIndex::new(asset_ids, records);
 
     let mut templates = BTreeMap::new();
+    let mut thumbs = BTreeMap::new();
     for (k, v) in raw_files {
         if let Some(rest) = k.strip_prefix("templates/") {
             templates.insert(rest.to_owned(), v);
+        } else if let Some(rest) = k.strip_prefix("thumbs/") {
+            thumbs.insert(rest.to_owned(), v);
         }
     }
 
@@ -180,7 +201,50 @@ pub fn unpack_ephpack(path: &Path) -> Result<UnpackedEphpack> {
         catalog,
         feature_index,
         templates,
+        thumbs,
     })
+}
+
+/// Downsamples an RGBA portrait icon to a `size x size` RGB image using box-area averaging
+/// and encodes it as a compact baseline JPEG (quality 80).
+fn encode_rgba_thumbnail_jpeg(rgba: &[u8], src_w: u32, src_h: u32, size: u32) -> Result<Vec<u8>> {
+    if src_w == 0 || src_h == 0 || size == 0 {
+        anyhow::bail!("empty image dimensions for thumbnail");
+    }
+    let mut rgb = vec![0u8; (size * size * 3) as usize];
+    for dy in 0..size {
+        let sy0 = (dy * src_h) / size;
+        let sy1 = (((dy + 1) * src_h) / size).max(sy0 + 1).min(src_h);
+        for dx in 0..size {
+            let sx0 = (dx * src_w) / size;
+            let sx1 = (((dx + 1) * src_w) / size).max(sx0 + 1).min(src_w);
+            let mut r_sum = 0u32;
+            let mut g_sum = 0u32;
+            let mut b_sum = 0u32;
+            let mut cnt = 0u32;
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let idx = ((sy * src_w + sx) * 4) as usize;
+                    if idx + 3 < rgba.len() {
+                        let a = rgba[idx + 3] as u32;
+                        // Composite against dark slate background (#1A2434) for transparent corners
+                        r_sum += (rgba[idx] as u32 * a + 26 * (255 - a)) / 255;
+                        g_sum += (rgba[idx + 1] as u32 * a + 36 * (255 - a)) / 255;
+                        b_sum += (rgba[idx + 2] as u32 * a + 52 * (255 - a)) / 255;
+                        cnt += 1;
+                    }
+                }
+            }
+            let didx = ((dy * size + dx) * 3) as usize;
+            rgb[didx] = r_sum.checked_div(cnt).unwrap_or(0) as u8;
+            rgb[didx + 1] = g_sum.checked_div(cnt).unwrap_or(0) as u8;
+            rgb[didx + 2] = b_sum.checked_div(cnt).unwrap_or(0) as u8;
+        }
+    }
+    let mut out = Vec::with_capacity(2048);
+    let encoder = jpeg_encoder::Encoder::new(&mut out, 80);
+    encoder.encode(&rgb, size as u16, size as u16, jpeg_encoder::ColorType::Rgb)?;
+    Ok(out)
 }
 
 fn load_all_icon_rgbas(dir: &Path, asset_id: &str) -> Vec<(Vec<u8>, u32, u32)> {

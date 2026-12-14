@@ -20,7 +20,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0-rc.9"
+version = "1.0.0-rc.10"
 edition = "2021"
 rust-version = "1.97"
 authors = ["Ephemeris Contributors"]
@@ -42,6 +42,7 @@ chrono-tz = "0.10"
 clap = { version = "4", features = ["derive"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 half = "2"
+jpeg-encoder = "0.6"
 libc = "0.2"
 png = "0.17"
 qrcode = { version = "0.14", default-features = false }

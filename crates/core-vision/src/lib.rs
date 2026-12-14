@@ -21,6 +21,7 @@ pub use roi::{
     inspect_card_rois, parse_bottom_ocr_text, CardRoiState, LOCK_DETECTION_BIAS_THRESHOLD,
 };
 pub use scroll::{
-    frame_diff_ratio, is_frame_settled, row_lcs_similarity, CellRowSignature, ScrollDeduplicator,
+    estimate_scrollbar_thumb_y, frame_diff_ratio, is_frame_settled, row_lcs_similarity,
+    viewport_diff_ratio, CellRowSignature, ScrollDeduplicator, ROW_OVERLAP_MIN_SIMILARITY,
     SCROLL_END_HOLD_MS, STATIC_FRAME_MAX_DIFF_RATIO,
 };

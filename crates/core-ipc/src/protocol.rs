@@ -419,6 +419,10 @@ pub struct InspectedCellSummary {
     pub is_selected: bool,
     pub is_dimmed: bool,
     pub gold_star_detected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -573,6 +577,10 @@ pub struct LedgerGalleryItem {
     pub whitelisted_for_high_star_burn: bool,
     pub keep_maxed_n: u32,
     pub keep_extra_m: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

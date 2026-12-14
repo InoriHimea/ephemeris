@@ -133,8 +133,10 @@ impl GridSegmenter {
         let cell_w = viewport.width / best_cols as f32;
         let nominal_cell_h = cell_w * CARD_ASPECT_H_OVER_W;
 
-        // 3. Detect row bands via scroll-invariant inter-row gap & border phase detection
-        let row_spans = detect_row_spans(&proj_y, &row_gx, nominal_cell_h);
+        // 3. Detect row bands via inter-column background self-calibration (`bg_diff`) + Sobel fallback
+        let bg_diff =
+            compute_inter_column_bg_diff(rgba, frame_w, vx, vy, vw, vh, best_cols, cell_w);
+        let row_spans = detect_row_spans(&proj_y, &row_gx, &bg_diff, nominal_cell_h);
         let min_valid_h = nominal_cell_h * (1.0 - MAX_ROW_CLIP_RATIO);
 
         let mut complete_rows = Vec::new();
@@ -156,7 +158,7 @@ impl GridSegmenter {
         let mut idx = 0usize;
         for (r, &(ry0, ry1)) in complete_rows.iter().enumerate() {
             let row_h = (ry1 - ry0) as f32;
-            let (inset_t, inset_b) = estimate_slot_y_insets(&proj_y, ry0, ry1);
+            let (inset_t, inset_b) = estimate_slot_y_insets(&proj_y, &bg_diff, ry0, ry1);
             for c in 0..best_cols {
                 let slot_x = viewport.x + c as f32 * cell_w;
                 let slot_y = viewport.y + ry0 as f32;
@@ -197,25 +199,103 @@ impl GridSegmenter {
     }
 }
 
+/// Self-calibrating inter-column background difference profile `bg_diff[ry]`:
+/// compares pixels inside card column interiors (dodging the top-center `新!` badge and left lock
+/// icon) against the exact-same-row median RGB sampled along the inter-column background gaps.
+///
+/// Inside a true inter-row gap, card columns expose the exact same translucent blue FGO background
+/// as the inter-column gaps (`bg_diff ≈ 15..35`), whereas gold/silver/bronze/blue bottom bars and
+/// card portraits differ sharply (`bg_diff ≈ 180..320` — 9×–25× signal-to-noise ratio).
+#[allow(clippy::too_many_arguments)]
+fn compute_inter_column_bg_diff(
+    rgba: &[u8],
+    frame_w: u32,
+    vx: u32,
+    vy: u32,
+    vw: u32,
+    vh: u32,
+    cols: usize,
+    cell_w: f32,
+) -> Vec<f32> {
+    let mut bg_diff = vec![0.0f32; vh as usize];
+    if cols < 2 {
+        return bg_diff;
+    }
+
+    let max_x = (vx + vw).saturating_sub(1).min(frame_w.saturating_sub(1));
+    let gap_xs: Vec<u32> = (1..cols)
+        .map(|c| (vx as f32 + c as f32 * cell_w).round() as u32)
+        .map(|x| x.clamp(vx, max_x))
+        .collect();
+
+    let mut card_xs = Vec::with_capacity(cols * 4);
+    for c in 0..cols {
+        let cx0 = vx as f32 + c as f32 * cell_w;
+        for frac in [0.18f32, 0.28, 0.74, 0.84] {
+            let x = (cx0 + frac * cell_w).round() as u32;
+            card_xs.push(x.clamp(vx, max_x));
+        }
+    }
+
+    let mut rs = Vec::with_capacity(gap_xs.len());
+    let mut gs = Vec::with_capacity(gap_xs.len());
+    let mut bs = Vec::with_capacity(gap_xs.len());
+    let mid = gap_xs.len() / 2;
+
+    for (ry, slot) in bg_diff.iter_mut().enumerate() {
+        let y = vy + ry as u32;
+        rs.clear();
+        gs.clear();
+        bs.clear();
+        for &gx in &gap_xs {
+            let idx = ((y * frame_w + gx) * 4) as usize;
+            rs.push(rgba[idx] as f32);
+            gs.push(rgba[idx + 1] as f32);
+            bs.push(rgba[idx + 2] as f32);
+        }
+        rs.sort_by(|a, b| a.total_cmp(b));
+        gs.sort_by(|a, b| a.total_cmp(b));
+        bs.sort_by(|a, b| a.total_cmp(b));
+        let (gr, gg, gb) = (rs[mid], gs[mid], bs[mid]);
+
+        let mut diff_sum = 0.0f32;
+        for &cx in &card_xs {
+            let idx = ((y * frame_w + cx) * 4) as usize;
+            diff_sum += (rgba[idx] as f32 - gr).abs()
+                + (rgba[idx + 1] as f32 - gg).abs()
+                + (rgba[idx + 2] as f32 - gb).abs();
+        }
+        *slot = diff_sum / card_xs.len().max(1) as f32;
+    }
+
+    bg_diff
+}
+
 /// Detects row vertical intervals `[y0, y1)` within the viewport regardless of arbitrary vertical
 /// scroll offset.
 ///
-/// - On real FGO CN frames (cards separated by ~20–28px smooth inter-row background gaps),
-///   BOTH `row_gx` and `proj_y` collapse simultaneously ONLY inside the true inter-row gap
-///   (rejecting smooth horizontal gold bottom bars where `row_gx` is low but `proj_y` is high!),
-///   while card top/bottom borders peak ~12..16px above and below the gap center.
-/// - On zero-gap synthetic grids (where card interiors have `proj_y == 0` and borders touch at
+/// - On real FGO CN frames (cards separated by ~20–28px translucent inter-row gaps), uses the
+///   self-calibrating `bg_diff` profile (which drops to ~15..35 ONLY inside true inter-row gaps
+///   and spikes to ~250..320 on smooth gold/silver/bronze `从者` bottom bars).
+/// - On zero-gap synthetic grids (where card interiors have uniform color and borders touch at
 ///   single lines), falls back cleanly to normalized `-row_gx + 0.15 * peak_gy`.
-fn detect_row_spans(proj_y: &[f32], row_gx: &[f32], nominal_row_h: f32) -> Vec<(usize, usize)> {
+fn detect_row_spans(
+    proj_y: &[f32],
+    row_gx: &[f32],
+    bg_diff: &[f32],
+    nominal_row_h: f32,
+) -> Vec<(usize, usize)> {
     let vh = proj_y.len();
     let pitch = nominal_row_h.round().max(16.0) as usize;
     let border_search = ((pitch as f32 * 0.075).round() as usize).clamp(4, 24);
 
-    // Detect whether the viewport has real card interior texture (`median(proj_y) > 0`).
+    // Detect whether the viewport has real FGO cards with inter-card background gaps.
     let mut sorted_y: Vec<f32> = proj_y.to_vec();
     sorted_y.sort_by(|a, b| a.total_cmp(b));
     let median_gy = sorted_y.get(sorted_y.len() / 2).copied().unwrap_or(0.0);
-    let has_textured_cards = median_gy > 1.0;
+    let bg_min = bg_diff.iter().copied().fold(f32::INFINITY, f32::min);
+    let bg_max = bg_diff.iter().copied().fold(0.0f32, f32::max);
+    let use_bg_diff = median_gy > 1.0 && (bg_max - bg_min) > 25.0;
 
     let mut best_phase = 0usize;
     let mut best_score = f32::NEG_INFINITY;
@@ -224,28 +304,28 @@ fn detect_row_spans(proj_y: &[f32], row_gx: &[f32], nominal_row_h: f32) -> Vec<(
         let mut hits = 0usize;
         let mut y = phase;
         while y < vh {
-            if has_textured_cards {
-                // Real FGO frame: minimize BOTH gx and gy in a ~9px band around gap center,
-                // rewarded by strong card top/bottom horizontal borders 12..16px outside the gap.
-                let lo = y.saturating_sub(4).max(1);
-                let hi = (y + 4).min(vh.saturating_sub(2));
-                let gap_mean = if hi >= lo {
-                    (lo..=hi).map(|i| row_gx[i] + 0.85 * proj_y[i]).sum::<f32>()
-                        / (hi - lo + 1) as f32
+            if use_bg_diff {
+                // Real FGO frame: true inter-row gap (~28px tall) has minimal `bg_diff` across a
+                // wide symmetric 21px band `[y-10..y+10]` AND BOTH flanks `y - 20` and `y + 20`
+                // must simultaneously sit inside high-contrast card frames (`min(above, below)`),
+                // locking `phase` to the exact geometric center of the gap (±1px).
+                let lo = y.saturating_sub(10);
+                let hi = (y + 10).min(vh.saturating_sub(1));
+                let gap_val = if hi >= lo {
+                    bg_diff[lo..=hi].iter().sum::<f32>() / (hi - lo + 1) as f32
                 } else {
                     0.0
                 };
-                let mut b_sum = 0.0f32;
-                let mut b_cnt = 0usize;
-                for dy in [-16isize, -12, 12, 16] {
-                    let by = y as isize + dy;
-                    if by >= 1 && (by as usize) + 1 < vh {
-                        b_sum += proj_y[by as usize];
-                        b_cnt += 1;
-                    }
-                }
-                let border_mean = if b_cnt > 0 { b_sum / b_cnt as f32 } else { 0.0 };
-                score_sum += -gap_mean + 0.35 * border_mean;
+                let flank_val = match (
+                    y.checked_sub(20).map(|i| bg_diff[i]),
+                    (y + 20 < vh).then(|| bg_diff[y + 20]),
+                ) {
+                    (Some(a), Some(b)) => a.min(b),
+                    (Some(a), None) => a,
+                    (None, Some(b)) => b,
+                    (None, None) => 0.0,
+                };
+                score_sum += -gap_val + 0.25 * flank_val;
             } else {
                 // Zero-gap synthetic grid fallback
                 let lo = y.saturating_sub(2).max(1);
@@ -323,21 +403,56 @@ fn estimate_slot_x_insets(proj_x: &[f32], cols: usize, cell_w: f32) -> (f32, f32
     (best_l, best_r)
 }
 
-fn estimate_slot_y_insets(proj_y: &[f32], ry0: usize, ry1: usize) -> (f32, f32) {
+fn estimate_slot_y_insets(proj_y: &[f32], bg_diff: &[f32], ry0: usize, ry1: usize) -> (f32, f32) {
     let h = ry1.saturating_sub(ry0);
-    let max_inset = ((h as f32 * 0.075).round() as usize).max(1);
+    // Keep search bounded to the inter-row gap half-width (~7.3% of pitch = 22px).
+    let max_inset = ((h as f32 * 0.073).round() as usize).max(1);
+
+    let bg_min = bg_diff[ry0..ry1.min(bg_diff.len())]
+        .iter()
+        .copied()
+        .fold(f32::INFINITY, f32::min);
+    let bg_max = bg_diff[ry0..ry1.min(bg_diff.len())]
+        .iter()
+        .copied()
+        .fold(0.0f32, f32::max);
+    let use_bg_cliff = (bg_max - bg_min) > 25.0 && max_inset >= 6;
+
     let mut best_t = 0usize;
     let mut best_t_val = f32::NEG_INFINITY;
     let mut best_b = 0usize;
     let mut best_b_val = f32::NEG_INFINITY;
-    for d in 0..=max_inset {
-        if ry0 + d < proj_y.len() && proj_y[ry0 + d] > best_t_val {
-            best_t_val = proj_y[ry0 + d];
-            best_t = d;
+
+    if use_bg_cliff {
+        for d in 3..=max_inset {
+            if ry0 + d + 1 < bg_diff.len() && ry0 + d >= 1 {
+                let cliff = (bg_diff[ry0 + d + 1] - bg_diff[ry0 + d - 1]).max(0.0);
+                let score = cliff + 0.002 * proj_y[ry0 + d];
+                if score > best_t_val {
+                    best_t_val = score;
+                    best_t = d;
+                }
+            }
+            if ry1 > d + 1 && ry1 - 1 - d + 1 < bg_diff.len() {
+                let idx = ry1 - 1 - d;
+                let cliff = (bg_diff[idx.saturating_sub(1)] - bg_diff[idx + 1]).max(0.0);
+                let score = cliff + 0.002 * proj_y[idx];
+                if score > best_b_val {
+                    best_b_val = score;
+                    best_b = d;
+                }
+            }
         }
-        if ry1 > d && ry1 - 1 - d < proj_y.len() && proj_y[ry1 - 1 - d] > best_b_val {
-            best_b_val = proj_y[ry1 - 1 - d];
-            best_b = d;
+    } else {
+        for d in 0..=max_inset {
+            if ry0 + d < proj_y.len() && proj_y[ry0 + d] > best_t_val {
+                best_t_val = proj_y[ry0 + d];
+                best_t = d;
+            }
+            if ry1 > d && ry1 - 1 - d < proj_y.len() && proj_y[ry1 - 1 - d] > best_b_val {
+                best_b_val = proj_y[ry1 - 1 - d];
+                best_b = d;
+            }
         }
     }
     (best_t as f32, best_b as f32)
@@ -452,6 +567,71 @@ mod tests {
                 diff <= 8.0,
                 "scrolled clip={clip}: card top y={} drifted from expected={expected_y} (diff={diff})",
                 first.bounds.y
+            );
+        }
+    }
+
+    #[test]
+    fn segments_gold_bar_textured_cards_without_phase_drift() {
+        // Simulate real FGO CN regular 5* gold cards (smooth bright gold `从者` bottom bar +
+        // textured portrait interior + yellow `新!` badge + dark translucent blue inter-card gaps)
+        let w = 1920u32;
+        let h = 1080u32;
+        let vp = FGO_GRID_VIEWPORT;
+        let vx = vp.x as u32;
+        let vy = vp.y as u32;
+        let vw = vp.width as u32;
+        let vh = vp.height as u32;
+        let pitch = 300u32;
+        let col_w = 281u32;
+
+        for clip in (0u32..pitch).step_by(25) {
+            let mut rgba = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let idx = ((y * w + x) * 4) as usize;
+                    // Translucent dark-blue FGO background gradient
+                    rgba[idx..idx + 4].copy_from_slice(&[28, 52, 78, 255]);
+                }
+            }
+            for ry in 0..vh {
+                let y_in_row = (ry + clip) % pitch;
+                // True card occupies y_in_row in [15..285); gap is [0..15) and [285..300)
+                let in_card_y = (15..285).contains(&y_in_row);
+                let in_gold_bar = (255..285).contains(&y_in_row);
+                for rx in 0..vw {
+                    let x_in_col = rx % col_w;
+                    let in_card_x = (14..267).contains(&x_in_col);
+                    let idx = (((vy + ry) * w + (vx + rx)) * 4) as usize;
+                    if in_card_y && in_card_x {
+                        if in_gold_bar {
+                            // Smooth flat gold `从者` bottom bar (low gx, high contrast vs blue bg)
+                            rgba[idx..idx + 4].copy_from_slice(&[225, 185, 70, 255]);
+                        } else {
+                            // Textured servant portrait
+                            let r = ((rx * 7 + ry * 3) % 180 + 60) as u8;
+                            let g = ((rx * 5 + ry * 11) % 160 + 50) as u8;
+                            let b = ((rx * 13 + ry * 2) % 170 + 60) as u8;
+                            rgba[idx..idx + 4].copy_from_slice(&[r, g, b, 255]);
+                        }
+                    } else if (4..20).contains(&y_in_row) && (115..165).contains(&x_in_col) {
+                        // Yellow `新!` badge sticking slightly into the inter-row gap center
+                        rgba[idx..idx + 4].copy_from_slice(&[250, 220, 60, 255]);
+                    }
+                }
+            }
+
+            let seg = GridSegmenter::segment_frame(&rgba, w, h, FGO_GRID_VIEWPORT).unwrap();
+            assert_eq!(seg.layout.cols, 6);
+            assert!(seg.layout.rows >= 1, "clip={clip} rows={}", seg.layout.rows);
+            let expected_card_top = vy as f32 + ((pitch - clip) % pitch) as f32 + 15.0;
+            let got_top = seg.cells[0].bounds.y;
+            let err = (got_top - expected_card_top)
+                .abs()
+                .min((got_top - (expected_card_top + pitch as f32)).abs());
+            assert!(
+                err <= 4.0,
+                "gold-bar clip={clip}: card top y={got_top} drifted from expected={expected_card_top} (err={err})"
             );
         }
     }

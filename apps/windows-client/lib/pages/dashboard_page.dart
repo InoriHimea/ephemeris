@@ -2,6 +2,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import '../models/ephemeris_models.dart';
 import '../services/daemon_service.dart';
+import '../widgets/card_portrait_avatar.dart';
 
 /// Multi-instance live device control, real-time capture/vision inspection with interactive ROI
 /// overlay, read-only Box inventory scanning, and wireless ADB pairing (`T1-14`).
@@ -383,11 +384,17 @@ class _DashboardPageState extends State<DashboardPage> {
                                     final b = inspect.boxes[idx];
                                     return ListTile(
                                       dense: true,
-                                      leading: Icon(
+                                      leading: CardPortraitAvatar(
+                                        iconPath: b.iconPath,
+                                        faceUrl: b.faceUrl,
+                                        isUnknown: b.isUnknown,
+                                        size: 36,
+                                      ),
+                                      trailing: Icon(
                                         b.isUnknown
                                             ? Icons.warning_amber
                                             : (b.isLocked ? Icons.lock : Icons.check_circle),
-                                        size: 18,
+                                        size: 16,
                                         color: Color(b.colorArgb),
                                       ),
                                       title: Text(

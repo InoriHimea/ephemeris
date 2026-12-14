@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../models/ephemeris_models.dart';
 import '../services/daemon_service.dart';
+import '../widgets/card_portrait_avatar.dart';
 
 /// Real SQLite + `.ephpack` 3000+ card smooth `SliverGrid` Asset Gallery Dashboard (`T2-14`).
 class AssetGalleryPage extends StatefulWidget {
@@ -23,7 +24,11 @@ class _AssetGalleryPageState extends State<AssetGalleryPage> {
       if (_ownedOnly && (item.inventoryCount + item.secondArchiveCount) == 0) {
         return false;
       }
-      if (_categoryFilter != 'all' && item.category != _categoryFilter) {
+      if (_categoryFilter == 'material') {
+        if (item.category != 'exp' && item.category != 'fou' && item.category != 'ce_exp') {
+          return false;
+        }
+      } else if (_categoryFilter != 'all' && item.category != _categoryFilter) {
         return false;
       }
       if (_query.isNotEmpty &&
@@ -94,6 +99,8 @@ class _AssetGalleryPageState extends State<AssetGalleryPage> {
                         ButtonSegment(value: 'all', label: Text('全部')),
                         ButtonSegment(value: 'servant', label: Text('从者')),
                         ButtonSegment(value: 'craft_essence', label: Text('礼装')),
+                        ButtonSegment(value: 'material', label: Text('种火/芙芙')),
+                        ButtonSegment(value: 'command_code', label: Text('纹章')),
                       ],
                       selected: {_categoryFilter},
                       onSelectionChanged: (s) => setState(() => _categoryFilter = s.first),
@@ -161,33 +168,53 @@ class _AssetCardTile extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  '${item.rarity}★',
-                  style: TextStyle(
-                    fontWeight: FontWeight.bold,
-                    color: item.rarity >= 4 ? Colors.amber.shade700 : Colors.blueGrey,
-                  ),
+                CardPortraitAvatar(
+                  iconPath: item.iconPath,
+                  faceUrl: item.faceUrl,
+                  category: item.category,
+                  rarity: item.rarity,
+                  size: 46,
                 ),
-                const SizedBox(width: 6),
+                const SizedBox(width: 10),
                 Expanded(
-                  child: Text(
-                    item.displayName,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Text(
+                            '${item.rarity}★',
+                            style: TextStyle(
+                              fontWeight: FontWeight.bold,
+                              color: item.rarity >= 4 ? Colors.amber.shade700 : Colors.blueGrey,
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          Expanded(
+                            child: Text(
+                              item.displayName,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontWeight: FontWeight.w600),
+                            ),
+                          ),
+                          if (item.hasLockedAnchor)
+                            const Icon(Icons.lock, size: 15, color: Colors.green),
+                        ],
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        item.assetId,
+                        style: const TextStyle(fontSize: 11, color: Colors.blueGrey),
+                      ),
+                    ],
                   ),
                 ),
-                if (item.hasLockedAnchor)
-                  const Icon(Icons.lock, size: 15, color: Colors.green),
               ],
             ),
-            const SizedBox(height: 4),
-            Text(
-              item.assetId,
-              style: const TextStyle(fontSize: 11, color: Colors.blueGrey),
-            ),
-            const SizedBox(height: 4),
+            const SizedBox(height: 6),
             Text(
               '所持: ${item.inventoryCount} · 保管室: ${item.secondArchiveCount} · 锁定: ${item.lockedCount}'
               '${item.category == 'craft_essence' ? ' · 满破: ${item.lockedMlbCount}' : ''}',

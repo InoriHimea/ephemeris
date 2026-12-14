@@ -923,6 +923,8 @@ class DaemonService extends ChangeNotifier {
           margin: margin,
           isLocked: isLocked,
           isUnknown: isUnknown,
+          iconPath: c['icon_path'] as String?,
+          faceUrl: c['face_url'] as String?,
         ),
       );
     }
