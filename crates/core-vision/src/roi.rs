@@ -173,6 +173,124 @@ where
     hits as f32 / total.max(1) as f32
 }
 
+/// Classified FGO CN warehouse/navigation screen state on a normalized `1920x1080` frame
+/// (pixel-calibrated against live FGO CN `编制` / `灵基一览` / `灵基保管室` / `筛选设定` frames).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FgoUiScreenState {
+    FormationMenu,
+    Inventory {
+        active_tab: usize,
+    },
+    SecondArchive {
+        active_tab: usize,
+        /// `true` when `灵基保管室 → 所持栏位` (top-right button) is active (viewing Second Archive).
+        showing_archive_contents: bool,
+        archive_current: Option<u32>,
+        archive_capacity: Option<u32>,
+    },
+    FilterDialog,
+    Unknown,
+}
+
+/// Classifies the active FGO CN screen state on a canonical `1920x1080` RGBA frame.
+pub fn detect_fgo_screen_state(rgba: &[u8], width: u32, height: u32) -> FgoUiScreenState {
+    if width < 1900 || height < 1060 || rgba.len() != (width as usize) * (height as usize) * 4 {
+        return FgoUiScreenState::Unknown;
+    }
+
+    let sample_avg_rgb = |cx: u32, cy: u32, half: u32| -> (f32, f32, f32) {
+        let mut r = 0.0f32;
+        let mut g = 0.0f32;
+        let mut b = 0.0f32;
+        let mut n = 0.0f32;
+        for y in cy.saturating_sub(half)..=(cy + half).min(height - 1) {
+            for x in cx.saturating_sub(half)..=(cx + half).min(width - 1) {
+                let p = ((y * width + x) * 4) as usize;
+                r += rgba[p] as f32;
+                g += rgba[p + 1] as f32;
+                b += rgba[p + 2] as f32;
+                n += 1.0;
+            }
+        }
+        if n > 0.0 {
+            (r / n, g / n, b / n)
+        } else {
+            (0.0, 0.0, 0.0)
+        }
+    };
+
+    // 1. Filter dialog (`筛选设定`): 4 bright white pill buttons along bottom (sample glossy white
+    //    upper strip at y=926 above the black button text at y=951) + dark modal top bar
+    let (tr, tg, tb) = sample_avg_rgb(960, 96, 8);
+    let modal_top_dark = tr < 120.0 && tg < 130.0 && tb < 155.0;
+    let bottom_pills_white = [(337u32, 926u32), (689, 926), (1229, 926), (1581, 926)]
+        .iter()
+        .all(|&(x, y)| {
+            let (r, g, b) = sample_avg_rgb(x, y, 6);
+            r > 200.0 && g > 200.0 && b > 195.0
+        });
+    if modal_top_dark && bottom_pills_white {
+        return FgoUiScreenState::FilterDialog;
+    }
+
+    // 2. Formation menu (`编制`): 4 stacked bright white horizontal menu bars on right (x=1400)
+    let formation_bars_white = [220u32, 445, 670, 895].iter().all(|&y| {
+        let (r, g, b) = sample_avg_rgb(1400, y, 8);
+        r > 205.0 && g > 205.0 && b > 195.0
+    });
+    if formation_bars_white {
+        return FgoUiScreenState::FormationMenu;
+    }
+
+    // 3. Warehouse screens (`灵基一览` vs `灵基保管室`): check top-left tab colors
+    let tab_warmth = |idx: usize| -> f32 {
+        let (x0, x1) = FGO_TAB_X_RANGES[idx];
+        let (r, _, b) = sample_avg_rgb((x0 + x1) / 2, 158, 8);
+        r - b
+    };
+    let w0 = tab_warmth(0);
+    let w1 = tab_warmth(1);
+    let w2 = tab_warmth(2);
+
+    // Check Second Archive right sidebar (`保管室→所持` at (1730,350) vs `所持→保管室` at (1730,550))
+    let (top_r, _, top_b) = sample_avg_rgb(1730, 350, 12);
+    let (mid_r, _, mid_b) = sample_avg_rgb(1730, 550, 12);
+    let top_warm = top_r - top_b > 55.0;
+    let top_cool = top_b - top_r > 55.0;
+    let mid_warm = mid_r - mid_b > 55.0;
+    let mid_cool = mid_b - mid_r > 55.0;
+    let has_sa_toggle_pair = (top_warm && mid_cool) || (top_cool && mid_warm);
+
+    let has_active_tab_01 = w0 > 55.0 || w1 > 55.0;
+    if has_active_tab_01 && has_sa_toggle_pair {
+        let active_tab = if w1 > w0 { 1 } else { 0 };
+        let sa_cap = parse_tab_counter_in_rect(rgba, width, 1580, 1880, 850, 922);
+        return FgoUiScreenState::SecondArchive {
+            active_tab,
+            showing_archive_contents: top_warm,
+            archive_current: sa_cap.map(|(c, _)| c),
+            archive_capacity: sa_cap.map(|(_, l)| l),
+        };
+    }
+
+    // Inventory (`灵基一览`): exactly one warm tab among Tabs 0..2 and at least one cool tab
+    let warm_tabs = [w0, w1, w2].iter().filter(|&&w| w > 55.0).count();
+    let cool_tabs = [w0, w1, w2].iter().filter(|&&w| w < -50.0).count();
+    if warm_tabs == 1 && cool_tabs >= 1 {
+        let active_tab = if w0 >= w1 && w0 >= w2 {
+            0
+        } else if w1 >= w2 {
+            1
+        } else {
+            2
+        };
+        return FgoUiScreenState::Inventory { active_tab };
+    }
+
+    FgoUiScreenState::Unknown
+}
+
 /// Live recognized capacity counter (`current / capacity_limit`) from FGO CN's active
 /// warehouse tab header (`从者` / `概念礼装` / `指令纹章` in both Inventory and Second Archive).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -377,8 +495,8 @@ pub fn parse_tab_counter_in_rect(
         return None;
     }
 
-    // 2. Locate the '/' separator: narrow glyph (width <= 12) sitting between wide spaces,
-    //    leaning diagonally from top-right to bottom-left.
+    // 2. Locate the '/' separator: narrow glyph (width <= 13) leaning diagonally from
+    //    top-right to bottom-left (works for both `"638 / 1000"` and compact `"638/1000"` / `"0/300"`).
     let mut slash_idx = None;
     let mut best_slash_score = 0.0f32;
     for i in 1..(segs.len() - 1) {
@@ -389,7 +507,18 @@ pub fn parse_tab_counter_in_rect(
         }
         let gap_l = gx0.saturating_sub(segs[i - 1].1) as f32;
         let gap_r = segs[i + 1].0.saturating_sub(gx1) as f32;
-        if gap_l < 6.0 || gap_r < 6.0 {
+        if gap_l < 3.0 || gap_r < 3.0 {
+            continue;
+        }
+        let mut gy0 = y1;
+        let mut gy1 = y0;
+        for y in y0..=y1 {
+            if (gx0..=gx1).any(|x| is_bright(x, y)) {
+                gy0 = gy0.min(y);
+                gy1 = gy1.max(y);
+            }
+        }
+        if gy1 <= gy0 + 8 {
             continue;
         }
         // Check top-half mean x > bottom-half mean x (diagonal '/' slant)
@@ -397,8 +526,8 @@ pub fn parse_tab_counter_in_rect(
         let mut top_n = 0.0f32;
         let mut bot_x = 0.0f32;
         let mut bot_n = 0.0f32;
-        let y_mid = (y0 + y1) / 2;
-        for y in y0..=y1 {
+        let y_mid = (gy0 + gy1) / 2;
+        for y in gy0..=gy1 {
             for x in gx0..=gx1 {
                 if is_bright(x, y) {
                     if y <= y_mid {
@@ -412,7 +541,8 @@ pub fn parse_tab_counter_in_rect(
             }
         }
         if top_n > 0.0 && bot_n > 0.0 && (top_x / top_n) > (bot_x / bot_n) + 0.8 {
-            let score = gap_l.min(gap_r) + ((top_x / top_n) - (bot_x / bot_n));
+            let slant = (top_x / top_n) - (bot_x / bot_n);
+            let score = gap_l.min(gap_r) + slant * 2.0;
             if score > best_slash_score {
                 best_slash_score = score;
                 slash_idx = Some(i);
@@ -631,5 +761,63 @@ mod tests {
         assert_eq!(parse_bottom_ocr_text("宝具Lv.5"), (None, Some(5)));
         assert_eq!(parse_bottom_ocr_text("NP 3"), (None, Some(3)));
         assert_eq!(parse_bottom_ocr_text("MAX"), (Some(100), None));
+    }
+
+    #[test]
+    fn classifies_fgo_ui_screen_states() {
+        let paint_full = |buf: &mut [u8], x0: u32, y0: u32, w: u32, h: u32, rgba: [u8; 4]| {
+            for y in y0..(y0 + h).min(1080) {
+                for x in x0..(x0 + w).min(1920) {
+                    let p = ((y * 1920 + x) * 4) as usize;
+                    buf[p..p + 4].copy_from_slice(&rgba);
+                }
+            }
+        };
+
+        // 1. FormationMenu
+        let mut fm = vec![40u8; 1920 * 1080 * 4];
+        for &y in &[220u32, 445, 670, 895] {
+            paint_full(&mut fm, 1380, y - 12, 40, 24, [240, 238, 233, 255]);
+        }
+        assert_eq!(
+            detect_fgo_screen_state(&fm, 1920, 1080),
+            FgoUiScreenState::FormationMenu
+        );
+
+        // 2. Inventory (active tab 1)
+        let mut inv = vec![40u8; 1920 * 1080 * 4];
+        paint_full(&mut inv, 60, 145, 180, 30, [40, 120, 190, 255]);
+        paint_full(&mut inv, 340, 145, 180, 30, [230, 130, 40, 255]);
+        paint_full(&mut inv, 620, 145, 180, 30, [40, 120, 190, 255]);
+        assert_eq!(
+            detect_fgo_screen_state(&inv, 1920, 1080),
+            FgoUiScreenState::Inventory { active_tab: 1 }
+        );
+
+        // 3. SecondArchive (showing archive contents)
+        let mut sa = vec![40u8; 1920 * 1080 * 4];
+        paint_full(&mut sa, 60, 145, 180, 30, [230, 130, 40, 255]);
+        paint_full(&mut sa, 340, 145, 180, 30, [40, 120, 190, 255]);
+        paint_full(&mut sa, 1700, 330, 60, 40, [225, 125, 80, 255]);
+        paint_full(&mut sa, 1700, 530, 60, 40, [45, 118, 165, 255]);
+        assert!(matches!(
+            detect_fgo_screen_state(&sa, 1920, 1080),
+            FgoUiScreenState::SecondArchive {
+                active_tab: 0,
+                showing_archive_contents: true,
+                ..
+            }
+        ));
+
+        // 4. FilterDialog
+        let mut fd = vec![80u8; 1920 * 1080 * 4];
+        paint_full(&mut fd, 940, 80, 40, 32, [103, 113, 134, 255]);
+        for &x in &[337u32, 689, 1229, 1581] {
+            paint_full(&mut fd, x - 20, 916, 40, 20, [242, 242, 242, 255]);
+        }
+        assert_eq!(
+            detect_fgo_screen_state(&fd, 1920, 1080),
+            FgoUiScreenState::FilterDialog
+        );
     }
 }

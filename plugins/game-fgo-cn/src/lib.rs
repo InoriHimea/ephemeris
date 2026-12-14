@@ -25,7 +25,7 @@ pub mod anchors {
     pub const DECIDE_BUTTON: LogicalRect = LogicalRect::new(1560.0, 960.0, 310.0, 96.0);
     pub const CONFIRM_DIALOG_THUMBS: LogicalRect = LogicalRect::new(360.0, 300.0, 1200.0, 380.0);
     pub const CONFIRM_DIALOG_EXECUTE: LogicalRect = LogicalRect::new(1030.0, 815.0, 340.0, 86.0);
-    pub const BACK_BUTTON: LogicalPoint = LogicalPoint::new(64.0, 46.0);
+    pub const BACK_BUTTON: LogicalPoint = LogicalPoint::new(140.0, 58.0);
     /// Safe left-edge dead zone where the Bilibili floating ball is parked (`vision-fgo-cn.md` §2.2).
     pub const BILIBILI_BALL_SAFE_PARK: LogicalPoint = LogicalPoint::new(18.0, 540.0);
 }
@@ -123,13 +123,13 @@ pub fn shortest_navigation_path(start: FgoScreen, goal: FgoScreen) -> Option<Vec
         NavStep {
             from: FgoScreen::FormationMenu,
             to: FgoScreen::Inventory,
-            tap_point: LogicalPoint::new(1320.0, 620.0),
+            tap_point: LogicalPoint::new(1400.0, 709.0),
             label: "灵基一览",
         },
         NavStep {
             from: FgoScreen::FormationMenu,
             to: FgoScreen::SecondArchive,
-            tap_point: LogicalPoint::new(1320.0, 790.0),
+            tap_point: LogicalPoint::new(1380.0, 934.0),
             label: "灵基保管室",
         },
         NavStep {

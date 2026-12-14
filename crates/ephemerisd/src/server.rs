@@ -1,5 +1,8 @@
 //! `ephemerisd` JSON-RPC 2.0 server, device discovery, and global event broadcast (`T1-11`).
 
+use crate::ai_assistant::{
+    advise_box_with_ai, analyze_live_screen_with_ai, load_ai_config, save_ai_config,
+};
 use crate::cron::CronSpec;
 use crate::live_runner::{
     auto_discover_default_ephpack, build_ledger_gallery, capture_device_to_png,
@@ -17,14 +20,14 @@ use core_hal::{
 };
 use core_ipc::{
     error_codes, read_frame, write_frame, AdbActionResult, AdbConnectParams, AdbDisconnectParams,
-    AdbPairParams, AdbTcpipParams, AssetsSyncParams, AssetsSyncResult, AuditLogItemDto,
-    DaemonPingResult, DaemonShutdownParams, DeviceCaptureParams, DeviceScrollTopParams,
-    InventoryExportParams, InventoryScanParams, IpcEndpoint, IpcListener, IpcStream,
-    LedgerAuditLogsParams, LedgerGalleryParams, LedgerUpdateRetentionParams, ManagedProcessInfo,
-    PanicStopAllParams, PanicStopAllResult, PanicStopEvent, PreviewSubscribeParams,
-    ProcessListResult, ProcessStopAllParams, ProcessStopAllResult, RpcNotification, RpcRequest,
-    RpcResponse, SessionIdParams, SessionStartParams, SessionState, SessionSummary,
-    VisionInspectParams, PROTOCOL_VERSION,
+    AdbPairParams, AdbTcpipParams, AiAnalyzeScreenParams, AiBoxAdvisorParams, AiConfigDto,
+    AssetsSyncParams, AssetsSyncResult, AuditLogItemDto, DaemonPingResult, DaemonShutdownParams,
+    DeviceCaptureParams, DeviceScrollTopParams, InventoryExportParams, InventoryScanParams,
+    IpcEndpoint, IpcListener, IpcStream, LedgerAuditLogsParams, LedgerGalleryParams,
+    LedgerUpdateRetentionParams, ManagedProcessInfo, PanicStopAllParams, PanicStopAllResult,
+    PanicStopEvent, PreviewSubscribeParams, ProcessListResult, ProcessStopAllParams,
+    ProcessStopAllResult, RpcNotification, RpcRequest, RpcResponse, SessionIdParams,
+    SessionStartParams, SessionState, SessionSummary, VisionInspectParams, PROTOCOL_VERSION,
 };
 use core_ledger::{
     now_epoch_ms, ActionPolicy, AuditEventType, CronSchedule, LedgerStore, OperationKind,
@@ -1123,6 +1126,63 @@ async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse 
             }
             Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
         },
+        "ai.get_config" => {
+            let cfg = load_ai_config(state.ledger.data_root()).to_masked_dto();
+            RpcResponse::ok(id, serde_json::to_value(cfg).unwrap_or(Value::Null))
+        }
+        "ai.save_config" => match serde_json::from_value::<AiConfigDto>(req.params) {
+            Ok(incoming) => match save_ai_config(state.ledger.data_root(), &incoming) {
+                Ok(saved) => {
+                    RpcResponse::ok(id, serde_json::to_value(saved).unwrap_or(Value::Null))
+                }
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                }
+            },
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "ai.analyze_screen" => match serde_json::from_value::<AiAnalyzeScreenParams>(req.params) {
+            Ok(params) => {
+                // Guard against concurrent nemu_connect IPC contention while scanning.
+                if params.image_path.is_none() {
+                    let device_busy = {
+                        let mgr = state.sessions.lock().await;
+                        mgr.list_sessions().into_iter().any(|s| {
+                            s.device_uri == params.device_uri && s.state == SessionState::Running
+                        })
+                    };
+                    if device_busy {
+                        return RpcResponse::err(
+                            id,
+                            error_codes::DEVICE_BUSY,
+                            format!(
+                                "device {} is busy with an active scan session",
+                                params.device_uri
+                            ),
+                            None,
+                        );
+                    }
+                }
+                match analyze_live_screen_with_ai(&params, state.ledger.data_root()).await {
+                    Ok(res) => {
+                        RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                    }
+                    Err(err) => {
+                        RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                    }
+                }
+            }
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "ai.box_advisor" => match serde_json::from_value::<AiBoxAdvisorParams>(req.params) {
+            Ok(params) => match advise_box_with_ai(&params, &state.ledger).await {
+                Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null)),
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                }
+            },
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
         other => RpcResponse::err(
             id,
             error_codes::METHOD_NOT_FOUND,
@@ -1256,6 +1316,14 @@ async fn run_live_session_worker(
         .get("safety_margin_pages")
         .and_then(|v| v.as_u64())
         .unwrap_or(20) as u32;
+    let auto_navigate = cfg_override
+        .get("auto_navigate")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let apply_in_game_filter = cfg_override
+        .get("apply_in_game_filter")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     let audit_rel = format!(
         "audit_snapshots/{}/{}_live_scan.png",
@@ -1273,6 +1341,8 @@ async fn run_live_session_worker(
         max_pages,
         single_page: !scroll_enabled,
         skip_materials,
+        auto_navigate,
+        apply_in_game_filter,
         auto_detect_capacity,
         fallback_capacity_limit,
         overflow_allowance,

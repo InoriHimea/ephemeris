@@ -85,15 +85,19 @@ pub fn viewport_diff_ratio(
     changed as f32 / total.max(1) as f32
 }
 
-/// Estimates the vertical center `y` of FGO CN's bright silver/white right-edge scrollbar thumb
-/// on a canonical `1920x1080` RGBA frame (`x ∈ [1838..1876]`, `y ∈ [245..1045]`).
-/// Returns `None` if no distinct bright thumb is visible (e.g. non-scrollable short lists).
-pub fn estimate_scrollbar_thumb_y(rgba: &[u8], width: u32, height: u32) -> Option<f32> {
+/// Estimates the vertical center `y` of FGO CN's bright silver/white scrollbar thumb around
+/// horizontal track center `track_x` (`1857` for `灵基一览`, `1522` for `灵基保管室`) on `1920x1080`.
+pub fn estimate_scrollbar_thumb_y_at_x(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    track_x: u32,
+) -> Option<f32> {
     if width < 1900 || height < 1060 || rgba.len() != (width as usize) * (height as usize) * 4 {
         return None;
     }
-    let x0 = 1838u32;
-    let x1 = 1876u32.min(width);
+    let x0 = track_x.saturating_sub(19);
+    let x1 = (track_x + 19).min(width);
     let y0 = 245u32;
     let y1 = 1045u32.min(height);
 
@@ -110,7 +114,6 @@ pub fn estimate_scrollbar_thumb_y(rgba: &[u8], width: u32, height: u32) -> Optio
             let b = rgba[idx + 2] as f32;
             let lum = 0.299 * r + 0.587 * g + 0.114 * b;
             let sat = r.max(g).max(b) - r.min(g).min(b);
-            // Scrollbar thumb is bright silver/white (`lum > 185`, low-to-moderate chroma)
             if lum > 185.0 && sat < 65.0 {
                 row_bright += 1;
             }
@@ -128,6 +131,12 @@ pub fn estimate_scrollbar_thumb_y(rgba: &[u8], width: u32, height: u32) -> Optio
     } else {
         None
     }
+}
+
+/// Estimates the vertical center `y` of FGO CN's bright silver/white right-edge scrollbar thumb
+/// on a canonical `1920x1080` RGBA frame (`x ∈ [1838..1876]`, `y ∈ [245..1045]`).
+pub fn estimate_scrollbar_thumb_y(rgba: &[u8], width: u32, height: u32) -> Option<f32> {
+    estimate_scrollbar_thumb_y_at_x(rgba, width, height, 1857)
 }
 
 /// Returns `true` if two consecutive frames have settled (`diff < 0.1%`).

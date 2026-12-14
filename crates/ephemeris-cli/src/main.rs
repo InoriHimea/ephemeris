@@ -77,7 +77,7 @@ enum Commands {
         #[arg(long)]
         device: String,
         /// Output PNG file path.
-        #[arg(long, default_value = "live-capture.png")]
+        #[arg(long, alias = "output", default_value = "live-capture.png")]
         out: String,
         /// Crop & normalize the output PNG to canonical 1920x1080 16:9 viewport.
         #[arg(long, default_value_t = false)]
@@ -584,6 +584,8 @@ async fn main() -> anyhow::Result<()> {
                         max_pages,
                         single_page: !scroll,
                         skip_materials: true,
+                        auto_navigate: true,
+                        apply_in_game_filter: false,
                         auto_detect_capacity: true,
                         fallback_capacity_limit: 1000,
                         overflow_allowance: 100,

@@ -487,6 +487,14 @@ pub struct InventoryScanParams {
     /// once scrolling enters the bottom material-only region (3 consecutive pages with 0 servants).
     #[serde(default = "default_true")]
     pub skip_materials: bool,
+    /// When `true`, automatically navigates between `灵基一览` / `灵基保管室`, switches `灵基保管室→所持`
+    /// view mode, and taps the target `从者` / `概念礼装` / `指令纹章` tab before scanning.
+    #[serde(default = "default_true")]
+    pub auto_navigate: bool,
+    /// When `true` and scanning `servant`, automatically opens FGO's in-game `筛选` dialog,
+    /// scrolls to `种类`, sets `从者=ON / 经验值=OFF / 芙芙=OFF`, and confirms before scanning.
+    #[serde(default)]
+    pub apply_in_game_filter: bool,
     /// When `true`, reads FGO's active tab `current / capacity_limit` counter live on page 0 to
     /// dynamically set the scan safety ceiling (adapts automatically to anniversary & Mana Prism expansions).
     #[serde(default = "default_true")]
@@ -724,6 +732,68 @@ pub struct ProcessListResult {
     pub active_write_sessions: usize,
     pub connected_ipc_clients: usize,
     pub processes: Vec<ManagedProcessInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiConfigDto {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub provider_name: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub has_api_key: bool,
+    #[serde(default)]
+    pub system_prompt_extra: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiAnalyzeScreenParams {
+    pub device_uri: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub image_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AiPointHint {
+    pub label: String,
+    pub x: f32,
+    pub y: f32,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AiAnalyzeScreenResult {
+    pub model: String,
+    pub detected_screen: String,
+    pub answer: String,
+    #[serde(default)]
+    pub suggested_points: Vec<AiPointHint>,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiBoxAdvisorParams {
+    pub account_profile_id: AccountProfileId,
+    #[serde(default = "default_fgo_game_id")]
+    pub game_id: String,
+    pub question: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiBoxAdvisorResult {
+    pub model: String,
+    pub answer: String,
+    pub inventory_count: usize,
+    pub second_archive_count: usize,
+    pub elapsed_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

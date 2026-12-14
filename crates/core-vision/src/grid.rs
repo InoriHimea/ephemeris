@@ -11,6 +11,10 @@ use serde::{Deserialize, Serialize};
 /// (clears left sidebar buttons at `x < 110` and right scrollbar at `x > 1796`, 6-col pitch = 281px,
 /// extending to `y = 1069` so scrolled second rows remain unclipped).
 pub const FGO_GRID_VIEWPORT: LogicalRect = LogicalRect::new(110.0, 277.0, 1686.0, 792.0);
+/// Canonical `1920x1080` FGO CN Second Archive (`灵基保管室`) 5-column grid viewport
+/// (exact `5 × 281.4px` pitch matching live FGO CN card centers at `x = 239.5..1365.0`,
+/// clearing left sidebar at `x < 99` and right scrollbar + action panel at `x > 1506`).
+pub const FGO_SECOND_ARCHIVE_VIEWPORT: LogicalRect = LogicalRect::new(99.0, 277.0, 1407.0, 792.0);
 /// Maximum allowed vertical clipping ratio before a partial row is discarded (`6%` of row pitch,
 /// ensuring clipped top/bottom cards after arbitrary scrolling never distort portrait aspect ratio).
 pub const MAX_ROW_CLIP_RATIO: f32 = 0.06;

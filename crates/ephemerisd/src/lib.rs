@@ -1,5 +1,6 @@
 //! Ephemeris headless background daemon (`ephemerisd`).
 
+pub mod ai_assistant;
 pub mod assets_updater;
 pub mod cron;
 pub mod live_runner;

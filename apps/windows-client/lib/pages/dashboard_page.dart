@@ -19,6 +19,8 @@ class _DashboardPageState extends State<DashboardPage> {
   String _scanContainer = 'inventory';
   String _scanCategory = 'servant';
   bool _skipMaterials = true;
+  bool _autoNavigate = true;
+  bool _applyInGameFilter = false;
 
   @override
   Widget build(BuildContext context) {
@@ -76,15 +78,22 @@ class _DashboardPageState extends State<DashboardPage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Row(
+                  Wrap(
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    spacing: 8,
+                    runSpacing: 6,
                     children: [
-                      const Icon(Icons.usb, size: 18),
-                      const SizedBox(width: 6),
-                      Text(
-                        '已发现设备 (${devices.length})',
-                        style: const TextStyle(fontWeight: FontWeight.w600),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(Icons.usb, size: 18),
+                          const SizedBox(width: 6),
+                          Text(
+                            '已发现设备 (${devices.length})',
+                            style: const TextStyle(fontWeight: FontWeight.w600),
+                          ),
+                        ],
                       ),
-                      const Spacer(),
                       DropdownButton<String>(
                         value: _scanContainer,
                         isDense: true,
@@ -93,25 +102,42 @@ class _DashboardPageState extends State<DashboardPage> {
                           DropdownMenuItem(value: 'second_archive', child: Text('灵基保管室')),
                         ],
                         onChanged: (v) {
-                          if (v != null) setState(() => _scanContainer = v);
+                          if (v != null) {
+                            setState(() {
+                              _scanContainer = v;
+                              if (_scanContainer == 'second_archive' &&
+                                  _scanCategory == 'command_code') {
+                                _scanCategory = 'servant';
+                              }
+                            });
+                          }
                         },
                       ),
-                      const SizedBox(width: 8),
                       DropdownButton<String>(
                         value: _scanCategory,
                         isDense: true,
-                        items: const [
-                          DropdownMenuItem(value: 'servant', child: Text('从者')),
-                          DropdownMenuItem(value: 'craft_essence', child: Text('概念礼装')),
+                        items: [
+                          const DropdownMenuItem(value: 'servant', child: Text('从者')),
+                          const DropdownMenuItem(value: 'craft_essence', child: Text('概念礼装')),
+                          if (_scanContainer == 'inventory')
+                            const DropdownMenuItem(value: 'command_code', child: Text('指令纹章')),
                         ],
                         onChanged: (v) {
                           if (v != null) setState(() => _scanCategory = v);
                         },
                       ),
+                      Tooltip(
+                        message: '盘点前自动在【编制 / 灵基一览 / 灵基保管室】间切换仓库并点击目标页签（保管室自动切至「保管室→所持」查看真实存入项）',
+                        child: FilterChip(
+                          label: const Text('自动切仓/页签', style: TextStyle(fontSize: 12)),
+                          selected: _autoNavigate,
+                          visualDensity: VisualDensity.compact,
+                          onSelected: (v) => setState(() => _autoNavigate = v),
+                        ),
+                      ),
                       if (_scanCategory == 'servant') ...[
-                        const SizedBox(width: 8),
                         Tooltip(
-                          message: '盘点从者时自动过滤种火/芙芙并在进入底部素材区后自动提前停扫（也可在游戏内「筛选 → 种类：仅从者」配合使用）',
+                          message: '盘点从者时自动过滤种火/芙芙并在进入底部素材区后自动提前停扫',
                           child: FilterChip(
                             label: const Text('跳过种火/芙芙', style: TextStyle(fontSize: 12)),
                             selected: _skipMaterials,
@@ -119,8 +145,16 @@ class _DashboardPageState extends State<DashboardPage> {
                             onSelected: (v) => setState(() => _skipMaterials = v),
                           ),
                         ),
+                        Tooltip(
+                          message: '可选：在盘点前自动点开游戏内【筛选】，下滑勾选「种类：仅从者」并点击决定',
+                          child: FilterChip(
+                            label: const Text('游戏内筛选仅从者', style: TextStyle(fontSize: 12)),
+                            selected: _applyInGameFilter,
+                            visualDensity: VisualDensity.compact,
+                            onSelected: (v) => setState(() => _applyInGameFilter = v),
+                          ),
+                        ),
                       ],
-                      const SizedBox(width: 6),
                       OutlinedButton.icon(
                         onPressed: () => _openCapacityConfigDialog(context),
                         icon: const Icon(Icons.tune, size: 16),
@@ -187,6 +221,8 @@ class _DashboardPageState extends State<DashboardPage> {
                                   containerId: _scanContainer,
                                   assetCategory: _scanCategory,
                                   skipMaterials: _skipMaterials,
+                                  autoNavigate: _autoNavigate,
+                                  applyInGameFilter: _applyInGameFilter,
                                 )
                             : null,
                         icon: const Icon(Icons.preview_outlined),
@@ -200,6 +236,8 @@ class _DashboardPageState extends State<DashboardPage> {
                                   containerId: _scanContainer,
                                   assetCategory: _scanCategory,
                                   skipMaterials: _skipMaterials,
+                                  autoNavigate: _autoNavigate,
+                                  applyInGameFilter: _applyInGameFilter,
                                 )
                             : null,
                         icon: const Icon(Icons.auto_mode),

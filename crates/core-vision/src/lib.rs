@@ -15,16 +15,17 @@ pub use features::{
 };
 pub use grid::{
     crop_and_resize_rgba, GridLayout, GridSegmenter, SegmentedCell, SegmentedGrid,
-    FGO_GRID_VIEWPORT, MAX_ROW_CLIP_RATIO,
+    FGO_GRID_VIEWPORT, FGO_SECOND_ARCHIVE_VIEWPORT, MAX_ROW_CLIP_RATIO,
 };
 pub use pool::{InferencePoolConfig, SharedInferencePool};
 pub use roi::{
-    compute_dynamic_scan_max_pages, detect_active_tab_capacity, inspect_card_rois,
-    parse_bottom_ocr_text, parse_tab_counter_in_rect, CardRoiState, TabCapacityReading,
-    LOCK_DETECTION_BIAS_THRESHOLD,
+    compute_dynamic_scan_max_pages, detect_active_tab_capacity, detect_fgo_screen_state,
+    inspect_card_rois, parse_bottom_ocr_text, parse_tab_counter_in_rect, CardRoiState,
+    FgoUiScreenState, TabCapacityReading, LOCK_DETECTION_BIAS_THRESHOLD,
 };
 pub use scroll::{
-    estimate_scrollbar_thumb_y, frame_diff_ratio, is_frame_settled, row_lcs_similarity,
-    viewport_diff_ratio, CellRowSignature, ScrollDeduplicator, ROW_OVERLAP_MIN_SIMILARITY,
-    SCROLL_END_HOLD_MS, STATIC_FRAME_MAX_DIFF_RATIO,
+    estimate_scrollbar_thumb_y, estimate_scrollbar_thumb_y_at_x, frame_diff_ratio,
+    is_frame_settled, row_lcs_similarity, viewport_diff_ratio, CellRowSignature,
+    ScrollDeduplicator, ROW_OVERLAP_MIN_SIMILARITY, SCROLL_END_HOLD_MS,
+    STATIC_FRAME_MAX_DIFF_RATIO,
 };

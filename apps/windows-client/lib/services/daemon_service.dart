@@ -44,6 +44,10 @@ class DaemonService extends ChangeNotifier {
   List<PendingHighTierActionModel> pendingActions = [];
   List<AuditLogModel> auditLogs = [];
   List<CronScheduleModel> cronSchedules = [];
+  AiConfigModel? aiConfig;
+  bool aiBusy = false;
+  AiAnalyzeScreenResultModel? lastAiScreenResult;
+  AiBoxAdvisorResultModel? lastAiBoxResult;
 
   bool autoRefreshPreview = true;
   int previewRefreshIntervalSec = 3;
@@ -329,6 +333,7 @@ class DaemonService extends ChangeNotifier {
       refreshGalleryAndAudit(),
       refreshPendingActions(),
       refreshCronSchedules(),
+      refreshAiConfig(),
     ]);
   }
 
@@ -1083,6 +1088,8 @@ class DaemonService extends ChangeNotifier {
     String containerId = 'inventory',
     String assetCategory = 'servant',
     bool skipMaterials = true,
+    bool autoNavigate = true,
+    bool applyInGameFilter = false,
   }) async {
     if (!connected) return;
     lastError = null;
@@ -1107,6 +1114,8 @@ class DaemonService extends ChangeNotifier {
               'container_id': containerId,
               'asset_category': assetCategory,
               'skip_materials': skipMaterials,
+              'auto_navigate': autoNavigate,
+              'apply_in_game_filter': applyInGameFilter,
               'auto_detect_capacity': autoDetectCapacity,
               'fallback_capacity_limit': fallbackCapacityLimit,
               'overflow_allowance': overflowAllowance,
@@ -1273,6 +1282,93 @@ class DaemonService extends ChangeNotifier {
       await refreshCronSchedules();
     } catch (e) {
       lastError = '保存定时计划失败：$e';
+      notifyListeners();
+    }
+  }
+
+  // ============================================================================
+  // Optional Multimodal AI Assistant (Read-Only Advisory)
+  // ============================================================================
+
+  Future<void> refreshAiConfig() async {
+    if (!connected) return;
+    try {
+      final raw = await _call('ai.get_config', const {}) as Map<String, dynamic>;
+      aiConfig = AiConfigModel.fromJson(raw);
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  Future<bool> saveAiConfig(AiConfigModel config) async {
+    if (!connected) return false;
+    aiBusy = true;
+    lastError = null;
+    statusMessage = '正在保存 AI 模型配置...';
+    notifyListeners();
+    try {
+      final raw = await _call('ai.save_config', config.toJson()) as Map<String, dynamic>;
+      aiConfig = AiConfigModel.fromJson(raw);
+      statusMessage = '已保存 AI 配置：${aiConfig!.providerName} (${aiConfig!.model})';
+      return true;
+    } catch (e) {
+      lastError = '保存 AI 配置失败：$e';
+      return false;
+    } finally {
+      aiBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> analyzeLiveScreenWithAi(String deviceUri, String prompt) async {
+    if (!connected || aiBusy) return;
+    aiBusy = true;
+    lastError = null;
+    statusMessage = '正在截取 $deviceUri 画面并调用多模态大模型分析...';
+    notifyListeners();
+    try {
+      final raw = await _call(
+        'ai.analyze_screen',
+        {
+          'device_uri': deviceUri,
+          'prompt': prompt,
+        },
+        timeout: const Duration(seconds: 95),
+      ) as Map<String, dynamic>;
+      lastAiScreenResult = AiAnalyzeScreenResultModel.fromJson(raw);
+      statusMessage =
+          'AI 识屏完成（${lastAiScreenResult!.model} · ${lastAiScreenResult!.elapsedMs}ms · 建议坐标 ${lastAiScreenResult!.suggestedPoints.length} 个）';
+    } catch (e) {
+      lastError = 'AI 识屏分析失败：$e';
+      statusMessage = 'AI 识屏分析失败';
+    } finally {
+      aiBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> adviseBoxWithAi(String question) async {
+    if (!connected || aiBusy) return;
+    aiBusy = true;
+    lastError = null;
+    statusMessage = '正在汇总本地 SQLite 仓库快照并咨询大模型顾问...';
+    notifyListeners();
+    try {
+      final raw = await _call(
+        'ai.box_advisor',
+        {
+          'account_profile_id': defaultAccountId,
+          'question': question,
+        },
+        timeout: const Duration(seconds: 95),
+      ) as Map<String, dynamic>;
+      lastAiBoxResult = AiBoxAdvisorResultModel.fromJson(raw);
+      statusMessage =
+          'AI 仓库建议已生成（${lastAiBoxResult!.model} · ${lastAiBoxResult!.elapsedMs}ms）';
+    } catch (e) {
+      lastError = 'AI 仓库顾问调用失败：$e';
+      statusMessage = 'AI 仓库顾问调用失败';
+    } finally {
+      aiBusy = false;
       notifyListeners();
     }
   }

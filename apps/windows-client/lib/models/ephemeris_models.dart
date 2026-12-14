@@ -396,3 +396,124 @@ class ManagedProcessModel {
     );
   }
 }
+
+class AiConfigModel {
+  final bool enabled;
+  final String providerName;
+  final String baseUrl;
+  final String model;
+  final String apiKey;
+  final bool hasApiKey;
+  final String systemPromptExtra;
+
+  const AiConfigModel({
+    required this.enabled,
+    required this.providerName,
+    required this.baseUrl,
+    required this.model,
+    required this.apiKey,
+    required this.hasApiKey,
+    required this.systemPromptExtra,
+  });
+
+  factory AiConfigModel.fromJson(Map<String, dynamic> j) {
+    return AiConfigModel(
+      enabled: (j['enabled'] as bool?) ?? false,
+      providerName: (j['provider_name'] as String?) ?? 'OpenAI 兼容接口',
+      baseUrl: (j['base_url'] as String?) ?? 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+      model: (j['model'] as String?) ?? 'qwen-vl-max',
+      apiKey: (j['api_key'] as String?) ?? '',
+      hasApiKey: (j['has_api_key'] as bool?) ?? false,
+      systemPromptExtra: (j['system_prompt_extra'] as String?) ?? '',
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'enabled': enabled,
+        'provider_name': providerName,
+        'base_url': baseUrl,
+        'model': model,
+        'api_key': apiKey,
+        'has_api_key': hasApiKey,
+        'system_prompt_extra': systemPromptExtra,
+      };
+}
+
+class AiPointHintModel {
+  final String label;
+  final double x;
+  final double y;
+  final String note;
+
+  const AiPointHintModel({
+    required this.label,
+    required this.x,
+    required this.y,
+    required this.note,
+  });
+
+  factory AiPointHintModel.fromJson(Map<String, dynamic> j) {
+    return AiPointHintModel(
+      label: (j['label'] as String?) ?? '',
+      x: (j['x'] as num?)?.toDouble() ?? 0.0,
+      y: (j['y'] as num?)?.toDouble() ?? 0.0,
+      note: (j['note'] as String?) ?? '',
+    );
+  }
+}
+
+class AiAnalyzeScreenResultModel {
+  final String model;
+  final String detectedScreen;
+  final String answer;
+  final List<AiPointHintModel> suggestedPoints;
+  final int elapsedMs;
+
+  const AiAnalyzeScreenResultModel({
+    required this.model,
+    required this.detectedScreen,
+    required this.answer,
+    required this.suggestedPoints,
+    required this.elapsedMs,
+  });
+
+  factory AiAnalyzeScreenResultModel.fromJson(Map<String, dynamic> j) {
+    final pts = (j['suggested_points'] as List<dynamic>? ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map(AiPointHintModel.fromJson)
+        .toList();
+    return AiAnalyzeScreenResultModel(
+      model: (j['model'] as String?) ?? '',
+      detectedScreen: (j['detected_screen'] as String?) ?? 'unknown',
+      answer: (j['answer'] as String?) ?? '',
+      suggestedPoints: pts,
+      elapsedMs: (j['elapsed_ms'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class AiBoxAdvisorResultModel {
+  final String model;
+  final String answer;
+  final int inventoryCount;
+  final int secondArchiveCount;
+  final int elapsedMs;
+
+  const AiBoxAdvisorResultModel({
+    required this.model,
+    required this.answer,
+    required this.inventoryCount,
+    required this.secondArchiveCount,
+    required this.elapsedMs,
+  });
+
+  factory AiBoxAdvisorResultModel.fromJson(Map<String, dynamic> j) {
+    return AiBoxAdvisorResultModel(
+      model: (j['model'] as String?) ?? '',
+      answer: (j['answer'] as String?) ?? '',
+      inventoryCount: (j['inventory_count'] as num?)?.toInt() ?? 0,
+      secondArchiveCount: (j['second_archive_count'] as num?)?.toInt() ?? 0,
+      elapsedMs: (j['elapsed_ms'] as num?)?.toInt() ?? 0,
+    );
+  }
+}

@@ -22,6 +22,7 @@ core-ledger.workspace = true
 core-plugin-host.workspace = true
 core-vision.workspace = true
 ephemeris-plugin-sdk.workspace = true
+jpeg-encoder.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

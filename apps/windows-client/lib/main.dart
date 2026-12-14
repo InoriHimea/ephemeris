@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:ui' show AppExitResponse;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'pages/ai_assistant_page.dart';
 import 'pages/asset_gallery_page.dart';
 import 'pages/audit_and_cron_page.dart';
 import 'pages/dashboard_page.dart';
@@ -86,6 +87,7 @@ class _EphemerisShellState extends State<EphemerisShell> {
               HighTierReviewPage(daemon: _daemon),
               SchemaFormPage(daemon: _daemon),
               AuditAndCronPage(daemon: _daemon),
+              AiAssistantPage(daemon: _daemon),
               ProcessManagerPage(daemon: _daemon),
             ];
 
@@ -115,7 +117,7 @@ class _EphemerisShellState extends State<EphemerisShell> {
                             : (_daemon.connecting ? '连接中...' : '未连接守护进程'),
                         style: const TextStyle(fontSize: 12),
                       ),
-                      onPressed: () => setState(() => _navIndex = 5),
+                      onPressed: () => setState(() => _navIndex = 6),
                     ),
                   ),
                   if (!_daemon.connected && !_daemon.connecting)
@@ -188,6 +190,10 @@ class _EphemerisShellState extends State<EphemerisShell> {
                             const NavigationRailDestination(
                               icon: Icon(Icons.history),
                               label: Text('审计/定时'),
+                            ),
+                            const NavigationRailDestination(
+                              icon: Icon(Icons.auto_awesome_outlined),
+                              label: Text('AI 辅助'),
                             ),
                             NavigationRailDestination(
                               icon: Badge(

@@ -16,10 +16,11 @@ use core_ipc::{
 use core_ledger::{now_epoch_ms, AccountProfile, ActionPolicy, LedgerStore, PolicyScope};
 use core_vision::{
     compute_center_dhash64, compute_dynamic_scan_max_pages, crop_and_resize_rgba,
-    decode_features_bin, detect_active_tab_capacity, estimate_scrollbar_thumb_y,
-    extract_center_embedding_128, inspect_card_rois, viewport_diff_ratio, CellRowSignature,
-    FeatureIndex, GridSegmenter, ScrollDeduplicator, CARD_NORM_HEIGHT, CARD_NORM_WIDTH,
-    FGO_GRID_VIEWPORT, SCROLL_END_HOLD_MS,
+    decode_features_bin, detect_active_tab_capacity, detect_fgo_screen_state,
+    estimate_scrollbar_thumb_y_at_x, extract_center_embedding_128, inspect_card_rois,
+    viewport_diff_ratio, CellRowSignature, FeatureIndex, FgoUiScreenState, GridSegmenter,
+    ScrollDeduplicator, CARD_NORM_HEIGHT, CARD_NORM_WIDTH, FGO_GRID_VIEWPORT,
+    FGO_SECOND_ARCHIVE_VIEWPORT, SCROLL_END_HOLD_MS,
 };
 use ephemeris_plugin_sdk::{
     AssetRecord, CatalogEntry, LogicalPoint, LogicalRect, UNKNOWN_ASSET_ID,
@@ -34,11 +35,31 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::sync::watch;
 
-/// Canonical FGO CN right-edge scrollbar track X coordinate on `1920x1080`.
-const SCROLLBAR_TRACK_X: f32 = 1857.0;
+/// Canonical FGO CN right-edge scrollbar track X coordinates on `1920x1080`.
+const SCROLLBAR_TRACK_X_INVENTORY: f32 = 1857.0;
+const SCROLLBAR_TRACK_X_SECOND_ARCHIVE: f32 = 1522.0;
 /// Top resting Y coordinate of the FGO CN scrollbar thumb on `1920x1080` (`<= 295px` means at top).
 const SCROLLBAR_TOP_Y: f32 = 252.0;
 const SCROLLBAR_AT_TOP_MAX_Y: f32 = 295.0;
+
+/// Pixel-calibrated `1920x1080` FGO CN navigation & filter button coordinates.
+const PT_CLOSE_BACK: LogicalPoint = LogicalPoint::new(140.0, 58.0);
+const PT_FORMATION_INVENTORY: LogicalPoint = LogicalPoint::new(1400.0, 709.0);
+const PT_FORMATION_SECOND_ARCHIVE: LogicalPoint = LogicalPoint::new(1380.0, 934.0);
+const PT_SA_SHOW_ARCHIVE_BTN: LogicalPoint = LogicalPoint::new(1730.0, 350.0);
+const PT_TAB_CENTERS: [LogicalPoint; 3] = [
+    LogicalPoint::new(150.0, 190.0), // 从者
+    LogicalPoint::new(430.0, 190.0), // 概念礼装
+    LogicalPoint::new(710.0, 190.0), // 指令纹章
+];
+const PT_FILTER_OPEN: LogicalPoint = LogicalPoint::new(1459.0, 196.0);
+const PT_FILTER_SCROLL_START: LogicalPoint = LogicalPoint::new(1706.0, 205.0);
+const PT_FILTER_SCROLL_END: LogicalPoint = LogicalPoint::new(1706.0, 370.0);
+const PT_FILTER_KIND_SERVANT: LogicalPoint = LogicalPoint::new(641.0, 674.0);
+const PT_FILTER_KIND_EXP: LogicalPoint = LogicalPoint::new(960.0, 674.0);
+const PT_FILTER_KIND_FOU: LogicalPoint = LogicalPoint::new(1278.0, 674.0);
+const PT_FILTER_CANCEL: LogicalPoint = LogicalPoint::new(1229.0, 951.0);
+const PT_FILTER_CONFIRM: LogicalPoint = LogicalPoint::new(1581.0, 951.0);
 
 #[allow(clippy::type_complexity)]
 static PACK_CACHE: OnceLock<Mutex<HashMap<PathBuf, (u64, u64, Arc<LoadedFeaturePack>)>>> =
@@ -379,8 +400,13 @@ fn analyze_rgba_frame(
     let t_vis = Instant::now();
     let cal = ViewportCalibrator::calibrate_frame(frame)?;
     let norm = ViewportCalibrator::normalize_frame_to_1080p(frame, &cal.transform)?;
+    let screen_state = detect_fgo_screen_state(&norm.data, norm.width, norm.height);
+    let active_viewport = match screen_state {
+        FgoUiScreenState::SecondArchive { .. } => FGO_SECOND_ARCHIVE_VIEWPORT,
+        _ => FGO_GRID_VIEWPORT,
+    };
     let segmented =
-        GridSegmenter::segment_frame(&norm.data, norm.width, norm.height, FGO_GRID_VIEWPORT)?;
+        GridSegmenter::segment_frame(&norm.data, norm.width, norm.height, active_viewport)?;
 
     let mut cells = Vec::with_capacity(segmented.cells.len());
     let mut matched_count = 0usize;
@@ -389,7 +415,7 @@ fn analyze_rgba_frame(
 
     let mut overlay = if render_overlay {
         let mut ov = norm.clone();
-        draw_rect(&mut ov, FGO_GRID_VIEWPORT, [0, 220, 255, 255], 3);
+        draw_rect(&mut ov, active_viewport, [0, 220, 255, 255], 3);
         Some(ov)
     } else {
         None
@@ -550,7 +576,21 @@ fn analyze_rgba_frame(
     }
 
     let vision_ms = t_vis.elapsed().as_millis() as u64;
-    let tab_cap = detect_active_tab_capacity(&norm.data, norm.width, norm.height, None);
+    let (header_current_count, header_capacity_limit) = match screen_state {
+        FgoUiScreenState::SecondArchive {
+            showing_archive_contents: true,
+            archive_current: Some(cur),
+            archive_capacity: Some(cap),
+            ..
+        } => (Some(cur), Some(cap)),
+        _ => {
+            let tab_cap = detect_active_tab_capacity(&norm.data, norm.width, norm.height, None);
+            (
+                tab_cap.map(|r| r.current_count),
+                tab_cap.map(|r| r.capacity_limit),
+            )
+        }
+    };
 
     Ok(AnalyzedPage {
         width: frame.width,
@@ -565,8 +605,8 @@ fn analyze_rgba_frame(
         matched_count,
         unknown_count,
         locked_count,
-        header_current_count: tab_cap.map(|r| r.current_count),
-        header_capacity_limit: tab_cap.map(|r| r.capacity_limit),
+        header_current_count,
+        header_capacity_limit,
         vision_ms,
     })
 }
@@ -659,8 +699,8 @@ pub async fn inspect_frame_or_device(params: &VisionInspectParams) -> Result<Vis
     })
 }
 
-/// Scrolls an FGO CN warehouse list (`灵基一览`) cleanly back to the top by dragging the
-/// right-edge scrollbar thumb directly to `y = 252`, with fast upward swipe fallback if needed.
+/// Scrolls an FGO CN warehouse list (`灵基一览` or `灵基保管室`) cleanly back to the top by
+/// dragging the active scrollbar thumb directly to `y = 252`, with fast upward swipe fallback.
 /// Returns `(already_at_top, actions_performed, final_thumb_y)`.
 pub async fn scroll_list_to_top(
     driver: &dyn DeviceDriver,
@@ -676,7 +716,23 @@ pub async fn scroll_list_to_top(
     };
 
     let mut norm = capture_norm().await?;
-    let mut thumb_y = estimate_scrollbar_thumb_y(&norm.data, norm.width, norm.height);
+    let is_sa = matches!(
+        detect_fgo_screen_state(&norm.data, norm.width, norm.height),
+        FgoUiScreenState::SecondArchive { .. }
+    );
+    let track_x = if is_sa {
+        SCROLLBAR_TRACK_X_SECOND_ARCHIVE
+    } else {
+        SCROLLBAR_TRACK_X_INVENTORY
+    };
+    let grid_vp = if is_sa {
+        FGO_SECOND_ARCHIVE_VIEWPORT
+    } else {
+        FGO_GRID_VIEWPORT
+    };
+
+    let mut thumb_y =
+        estimate_scrollbar_thumb_y_at_x(&norm.data, norm.width, norm.height, track_x as u32);
     if thumb_y.is_none_or(|y| y <= SCROLLBAR_AT_TOP_MAX_Y) {
         return Ok((true, 0, thumb_y));
     }
@@ -693,11 +749,11 @@ pub async fn scroll_list_to_top(
             break;
         }
 
-        // First two attempts: drag the right-edge scrollbar thumb straight to the top of the track.
+        // First two attempts: drag the scrollbar thumb straight to the top of the track.
         // Remaining attempts: fast downward finger swipe across the grid center as fallback.
         if attempt < 2 {
-            let start = LogicalPoint::new(SCROLLBAR_TRACK_X, cur_y.clamp(280.0, 1020.0));
-            let end = LogicalPoint::new(SCROLLBAR_TRACK_X, SCROLLBAR_TOP_Y);
+            let start = LogicalPoint::new(track_x, cur_y.clamp(280.0, 1020.0));
+            let end = LogicalPoint::new(track_x, SCROLLBAR_TOP_Y);
             let opts = SwipeOptions {
                 duration_ms: 320,
                 end_hold_ms: 120,
@@ -705,8 +761,9 @@ pub async fn scroll_list_to_top(
             };
             driver.swipe(start, end, opts).await?;
         } else {
-            let start = LogicalPoint::new(960.0, 360.0);
-            let end = LogicalPoint::new(960.0, 960.0);
+            let center_x = grid_vp.x + grid_vp.width * 0.5;
+            let start = LogicalPoint::new(center_x, 360.0);
+            let end = LogicalPoint::new(center_x, 960.0);
             let opts = SwipeOptions {
                 duration_ms: 200,
                 end_hold_ms: 0,
@@ -720,14 +777,18 @@ pub async fn scroll_list_to_top(
             tokio::time::sleep(Duration::from_millis(340)).await;
         }
         let next_norm = capture_norm().await?;
-        let next_thumb =
-            estimate_scrollbar_thumb_y(&next_norm.data, next_norm.width, next_norm.height);
+        let next_thumb = estimate_scrollbar_thumb_y_at_x(
+            &next_norm.data,
+            next_norm.width,
+            next_norm.height,
+            track_x as u32,
+        );
         let vp_diff = viewport_diff_ratio(
             &norm.data,
             &next_norm.data,
             next_norm.width,
             next_norm.height,
-            FGO_GRID_VIEWPORT,
+            grid_vp,
             18,
         );
         norm = next_norm;
@@ -741,6 +802,242 @@ pub async fn scroll_list_to_top(
     }
 
     Ok((false, actions, thumb_y))
+}
+
+/// Automatically navigates between `编制` / `灵基一览` (`inventory`) / `灵基保管室` (`second_archive`),
+/// switches `灵基保管室 → 所持栏位` view mode when scanning Second Archive, and taps the target
+/// `从者` / `概念礼装` / `指令纹章` tab if not already active.
+/// Returns `Ok(true)` if the target container is confirmed empty (e.g. `灵基保管室空间 0/300`).
+async fn ensure_target_container_and_tab<F>(
+    driver: &dyn DeviceDriver,
+    container_id: &str,
+    asset_category: &str,
+    wait_for_settle: bool,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+    on_progress: &mut F,
+) -> Result<bool>
+where
+    F: FnMut(String, u8),
+{
+    let is_cancelled = || cancel_rx.is_some_and(|rx| *rx.borrow());
+    let tap_hold = Duration::from_millis(60);
+    let nav_sleep = if wait_for_settle {
+        Duration::from_millis(650)
+    } else {
+        Duration::from_millis(5)
+    };
+    let capture_state = || async {
+        let frame = driver.capture_rgba_frame().await?;
+        let cal = ViewportCalibrator::calibrate_frame(&frame)?;
+        let norm = ViewportCalibrator::normalize_frame_to_1080p(&frame, &cal.transform)?;
+        let state = detect_fgo_screen_state(&norm.data, norm.width, norm.height);
+        Ok::<FgoUiScreenState, anyhow::Error>(state)
+    };
+
+    let want_sa = container_id == "second_archive";
+    let target_tab = match asset_category {
+        "craft_essence" | "ce_exp" => 1usize,
+        "command_code" if !want_sa => 2usize,
+        _ => 0usize,
+    };
+
+    for _step in 0..5u32 {
+        if is_cancelled() {
+            anyhow::bail!("navigation cancelled by stop/panic-stop");
+        }
+        let state = capture_state().await?;
+        match state {
+            FgoUiScreenState::FilterDialog => {
+                on_progress("nav:dismiss_filter_dialog".to_owned(), 1);
+                driver.tap(PT_FILTER_CANCEL, tap_hold).await?;
+                tokio::time::sleep(nav_sleep).await;
+            }
+            FgoUiScreenState::FormationMenu => {
+                if want_sa {
+                    on_progress("nav:进入灵基保管室".to_owned(), 2);
+                    driver.tap(PT_FORMATION_SECOND_ARCHIVE, tap_hold).await?;
+                } else {
+                    on_progress("nav:进入灵基一览".to_owned(), 2);
+                    driver.tap(PT_FORMATION_INVENTORY, tap_hold).await?;
+                }
+                tokio::time::sleep(Duration::from_millis(if wait_for_settle { 950 } else { 5 }))
+                    .await;
+            }
+            FgoUiScreenState::Inventory { active_tab } => {
+                if want_sa {
+                    on_progress("nav:返回编制菜单切换至灵基保管室".to_owned(), 1);
+                    driver.tap(PT_CLOSE_BACK, tap_hold).await?;
+                    tokio::time::sleep(Duration::from_millis(if wait_for_settle {
+                        900
+                    } else {
+                        5
+                    }))
+                    .await;
+                } else if active_tab != target_tab {
+                    on_progress(format!("nav:切换页签 -> tab#{target_tab}"), 2);
+                    driver.tap(PT_TAB_CENTERS[target_tab], tap_hold).await?;
+                    tokio::time::sleep(nav_sleep).await;
+                } else {
+                    return Ok(false);
+                }
+            }
+            FgoUiScreenState::SecondArchive {
+                active_tab,
+                showing_archive_contents,
+                archive_current,
+                ..
+            } => {
+                if !want_sa {
+                    on_progress("nav:返回编制菜单切换至灵基一览".to_owned(), 1);
+                    driver.tap(PT_CLOSE_BACK, tap_hold).await?;
+                    tokio::time::sleep(Duration::from_millis(if wait_for_settle {
+                        900
+                    } else {
+                        5
+                    }))
+                    .await;
+                } else if !showing_archive_contents {
+                    on_progress("nav:切换为「灵基保管室 → 所持栏位」视图".to_owned(), 2);
+                    driver.tap(PT_SA_SHOW_ARCHIVE_BTN, tap_hold).await?;
+                    tokio::time::sleep(nav_sleep).await;
+                } else if active_tab != target_tab {
+                    on_progress(format!("nav:保管室切换页签 -> tab#{target_tab}"), 2);
+                    driver.tap(PT_TAB_CENTERS[target_tab], tap_hold).await?;
+                    tokio::time::sleep(nav_sleep).await;
+                } else {
+                    return Ok(archive_current == Some(0));
+                }
+            }
+            FgoUiScreenState::Unknown => {
+                // Unknown screen (e.g. unit test synthetic grid or non-standard menu): do not tap blindly
+                return Ok(false);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Automatically applies FGO CN's in-game `筛选 → 种类：仅从者` filter (`从者=白选中, 经验值=蓝, 芙芙=蓝`).
+async fn apply_servant_only_in_game_filter<F>(
+    driver: &dyn DeviceDriver,
+    wait_for_settle: bool,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+    on_progress: &mut F,
+) -> Result<()>
+where
+    F: FnMut(String, u8),
+{
+    let is_cancelled = || cancel_rx.is_some_and(|rx| *rx.borrow());
+    let tap_hold = Duration::from_millis(60);
+    let capture_norm = || async {
+        let frame = driver.capture_rgba_frame().await?;
+        let cal = ViewportCalibrator::calibrate_frame(&frame)?;
+        let norm = ViewportCalibrator::normalize_frame_to_1080p(&frame, &cal.transform)?;
+        Ok::<RgbaFrame, anyhow::Error>(norm)
+    };
+
+    let init = capture_norm().await?;
+    let init_state = detect_fgo_screen_state(&init.data, init.width, init.height);
+    if !matches!(
+        init_state,
+        FgoUiScreenState::Inventory { .. } | FgoUiScreenState::SecondArchive { .. }
+    ) {
+        return Ok(());
+    }
+
+    on_progress("filter:打开游戏内「筛选」并设为仅从者".to_owned(), 3);
+    driver.tap(PT_FILTER_OPEN, tap_hold).await?;
+    if wait_for_settle {
+        tokio::time::sleep(Duration::from_millis(450)).await;
+    }
+    if is_cancelled() {
+        anyhow::bail!("filter cancelled by stop/panic-stop");
+    }
+
+    let modal_norm = capture_norm().await?;
+    if !matches!(
+        detect_fgo_screen_state(&modal_norm.data, modal_norm.width, modal_norm.height),
+        FgoUiScreenState::FilterDialog
+    ) {
+        return Ok(());
+    }
+
+    // Drag the Filter modal's right scrollbar from y=205 down to y=370 to expose `种类: 从者 / 经验值 / 芙芙`
+    driver
+        .swipe(
+            PT_FILTER_SCROLL_START,
+            PT_FILTER_SCROLL_END,
+            SwipeOptions {
+                duration_ms: 300,
+                end_hold_ms: 120,
+                steps: 14,
+            },
+        )
+        .await?;
+    if wait_for_settle {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+    }
+    if is_cancelled() {
+        anyhow::bail!("filter cancelled by stop/panic-stop");
+    }
+
+    let scrolled = capture_norm().await?;
+    // Selected button interior corner `(x - 100, y - 30)` is bright white (R,G,B > 185);
+    // unselected is blue (B > R + 50).
+    let is_btn_selected = |pt: LogicalPoint| -> Option<bool> {
+        let sx = (pt.x - 100.0).round().clamp(0.0, 1919.0) as u32;
+        let sy = (pt.y - 30.0).round().clamp(0.0, 1079.0) as u32;
+        let idx = ((sy * scrolled.width + sx) * 4) as usize;
+        if idx + 2 >= scrolled.data.len() {
+            return None;
+        }
+        let (r, g, b) = (
+            scrolled.data[idx] as i32,
+            scrolled.data[idx + 1] as i32,
+            scrolled.data[idx + 2] as i32,
+        );
+        if r > 185 && g > 185 && b > 180 {
+            Some(true)
+        } else if b - r > 45 {
+            Some(false)
+        } else {
+            None
+        }
+    };
+
+    // Only toggle if all 3 buttons are clearly recognized as white/blue (fail-safe against UI shifts)
+    if let (Some(svt_on), Some(exp_on), Some(fou_on)) = (
+        is_btn_selected(PT_FILTER_KIND_SERVANT),
+        is_btn_selected(PT_FILTER_KIND_EXP),
+        is_btn_selected(PT_FILTER_KIND_FOU),
+    ) {
+        if !svt_on {
+            driver.tap(PT_FILTER_KIND_SERVANT, tap_hold).await?;
+            if wait_for_settle {
+                tokio::time::sleep(Duration::from_millis(160)).await;
+            }
+        }
+        if exp_on {
+            driver.tap(PT_FILTER_KIND_EXP, tap_hold).await?;
+            if wait_for_settle {
+                tokio::time::sleep(Duration::from_millis(160)).await;
+            }
+        }
+        if fou_on {
+            driver.tap(PT_FILTER_KIND_FOU, tap_hold).await?;
+            if wait_for_settle {
+                tokio::time::sleep(Duration::from_millis(160)).await;
+            }
+        }
+        driver.tap(PT_FILTER_CONFIRM, tap_hold).await?;
+    } else {
+        driver.tap(PT_FILTER_CANCEL, tap_hold).await?;
+    }
+
+    if wait_for_settle {
+        tokio::time::sleep(Duration::from_millis(450)).await;
+    }
+    Ok(())
 }
 
 /// RPC helper for `device.scroll_to_top`.
@@ -843,21 +1140,46 @@ where
     let icon_cache_dir = loaded_pack
         .and_then(|pack| pack.ensure_thumb_cache(&ledger.data_root().join("icon_cache")));
 
-    // Before a full multi-page scan, automatically reset the scrollbar to the very top so every
+    // 1. Automatic container navigation (`灵基一览` <-> `灵基保管室`) and Tab switching (`从者`/`礼装`/`纹章`)
+    let mut container_known_empty = false;
+    if params.auto_navigate {
+        container_known_empty = ensure_target_container_and_tab(
+            driver,
+            &params.container_id,
+            &params.asset_category,
+            wait_for_settle,
+            cancel_rx.as_ref(),
+            &mut on_progress,
+        )
+        .await?;
+    }
+
+    // 2. Optional in-game `筛选 → 种类：仅从者` filter automation
+    if !container_known_empty && params.apply_in_game_filter && params.asset_category == "servant" {
+        apply_servant_only_in_game_filter(
+            driver,
+            wait_for_settle,
+            cancel_rx.as_ref(),
+            &mut on_progress,
+        )
+        .await?;
+    }
+
+    // 3. Before a full multi-page scan, automatically reset the scrollbar to the very top so every
     // scan starts cleanly from Row 0 regardless of where the user or an earlier scan stopped.
-    if !params.single_page {
+    if !params.single_page && !container_known_empty {
         on_progress(
             format!(
                 "resetting_top:{}:{}",
                 params.container_id, params.asset_category
             ),
-            2,
+            4,
         );
         let _ = scroll_list_to_top(driver, wait_for_settle, cancel_rx.as_ref()).await?;
     }
 
     let mut page_idx = 0u32;
-    while page_idx < effective_max_pages {
+    while !container_known_empty && page_idx < effective_max_pages {
         if is_cancelled() {
             anyhow::bail!("inventory scan cancelled by stop/panic-stop");
         }
@@ -902,11 +1224,30 @@ where
         }
         pages_scanned += 1;
 
-        // Measure real-time scrollbar thumb progress (0%..100%) instead of showing a fixed `/150`
-        let curr_thumb_y = estimate_scrollbar_thumb_y(
+        // Measure real-time scrollbar thumb progress (0%..100%) using Inventory (x=1857) or Second Archive (x=1522)
+        let is_sa_screen = matches!(
+            detect_fgo_screen_state(
+                &analyzed.norm_frame.data,
+                analyzed.norm_frame.width,
+                analyzed.norm_frame.height
+            ),
+            FgoUiScreenState::SecondArchive { .. }
+        );
+        let active_vp = if is_sa_screen {
+            FGO_SECOND_ARCHIVE_VIEWPORT
+        } else {
+            FGO_GRID_VIEWPORT
+        };
+        let active_track_x = if is_sa_screen {
+            SCROLLBAR_TRACK_X_SECOND_ARCHIVE as u32
+        } else {
+            SCROLLBAR_TRACK_X_INVENTORY as u32
+        };
+        let curr_thumb_y = estimate_scrollbar_thumb_y_at_x(
             &analyzed.norm_frame.data,
             analyzed.norm_frame.width,
             analyzed.norm_frame.height,
+            active_track_x,
         );
         let (scroll_pct_display, progress_pct) = if params.single_page {
             (100u8, 60u8)
@@ -986,7 +1327,7 @@ where
                 &analyzed.norm_frame.data,
                 analyzed.norm_frame.width,
                 analyzed.norm_frame.height,
-                FGO_GRID_VIEWPORT,
+                active_vp,
                 18,
             );
             let thumb_stuck = match (prev_thumb_y, curr_thumb_y) {
@@ -1045,10 +1386,11 @@ where
             anyhow::bail!("inventory scan cancelled before scroll");
         }
 
-        // Inertia-free vertical drag (~0.97 card row = 290px) centered in FGO_GRID_VIEWPORT so
+        // Inertia-free vertical drag (~0.97 card row = 290px) centered in active grid viewport so
         // every consecutive page preserves >= 1 complete overlapping row for ScrollDeduplicator.
-        let swipe_start = LogicalPoint::new(960.0, 760.0);
-        let swipe_end = LogicalPoint::new(960.0, 470.0);
+        let swipe_x = active_vp.x + active_vp.width * 0.5;
+        let swipe_start = LogicalPoint::new(swipe_x, 760.0);
+        let swipe_end = LogicalPoint::new(swipe_x, 470.0);
         let swipe_opts = SwipeOptions {
             duration_ms: 480,
             end_hold_ms: SCROLL_END_HOLD_MS,
@@ -1859,6 +2201,8 @@ mod tests {
             max_pages: 5,
             single_page: false,
             skip_materials: true,
+            auto_navigate: false,
+            apply_in_game_filter: false,
             auto_detect_capacity: true,
             fallback_capacity_limit: 1000,
             overflow_allowance: 100,
