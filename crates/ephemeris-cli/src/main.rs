@@ -583,6 +583,7 @@ async fn main() -> anyhow::Result<()> {
                         asset_category: category,
                         max_pages,
                         single_page: !scroll,
+                        skip_materials: true,
                         pack_path: pack,
                         output_json_path: out_json,
                         output_csv_path: out_csv,

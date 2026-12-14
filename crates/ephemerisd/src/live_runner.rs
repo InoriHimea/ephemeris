@@ -15,7 +15,7 @@ use core_ipc::{
 };
 use core_ledger::{now_epoch_ms, AccountProfile, ActionPolicy, LedgerStore, PolicyScope};
 use core_vision::{
-    compute_center_dhash64, decode_features_bin, estimate_scrollbar_thumb_y,
+    compute_center_dhash64, crop_and_resize_rgba, decode_features_bin, estimate_scrollbar_thumb_y,
     extract_center_embedding_128, inspect_card_rois, viewport_diff_ratio, CellRowSignature,
     FeatureIndex, GridSegmenter, ScrollDeduplicator, CARD_NORM_HEIGHT, CARD_NORM_WIDTH,
     FGO_GRID_VIEWPORT, SCROLL_END_HOLD_MS,
@@ -255,9 +255,12 @@ pub fn localize_cn_display_name(asset_id: &str, raw_name: &str) -> String {
         "svt:106300" => "帕森莉普〔Saber〕".to_owned(),
         "svt:303100" => "哪吒".to_owned(),
         "svt:303500" => "秦良玉".to_owned(),
+        "svt:304400" => "虞美人〔Lancer〕".to_owned(),
+        "svt:400800" => "爱德华·蒂奇".to_owned(),
         "svt:505200" => "武则天〔Caster〕".to_owned(),
         "svt:601100" => "荆轲".to_owned(),
         "svt:602700" => "武则天".to_owned(),
+        "svt:603500" => "虞美人".to_owned(),
         "svt:604600" => "呼延灼".to_owned(),
         "svt:700300" => "吕布奉先".to_owned(),
         "svt:705200" => "呼延灼〔Berserker〕".to_owned(),
@@ -269,6 +272,7 @@ pub fn localize_cn_display_name(asset_id: &str, raw_name: &str) -> String {
         "svt:1001800" => "卡兹拉德罗普".to_owned(),
         "svt:1101900" => "徐福〔Avenger〕".to_owned(),
         "svt:2300400" => "杀生院祈荒〔MoonCancer〕".to_owned(),
+        "svt:2500400" => "杨贵妃".to_owned(),
         "svt:2800900" => "幻想月姬".to_owned(),
         _ => trimmed.to_owned(),
     }
@@ -413,7 +417,48 @@ fn analyze_rgba_frame(
                 CARD_NORM_WIDTH,
                 CARD_NORM_HEIGHT,
             )?;
-            let decision = pack.feature_index.search(phash, &emb);
+            let mut decision = pack.feature_index.search(phash, &emb);
+            // Strict Fail-Closed micro-shift retry: if the initial crop missed by 2–4px jitter,
+            // probe an 8-neighbor sub-window (keeping identical S1>=0.995 & margin>=0.015 gates).
+            if decision.is_unknown {
+                for (dx, dy) in [
+                    (0.0f32, -4.0f32),
+                    (0.0, 4.0),
+                    (-3.0, 0.0),
+                    (3.0, 0.0),
+                    (-3.0, -4.0),
+                    (3.0, -4.0),
+                    (-3.0, 4.0),
+                    (3.0, 4.0),
+                ] {
+                    let shifted = LogicalRect::new(
+                        (cell.bounds.x + dx).clamp(0.0, (norm.width.saturating_sub(16)) as f32),
+                        (cell.bounds.y + dy).clamp(0.0, (norm.height.saturating_sub(16)) as f32),
+                        cell.bounds.width,
+                        cell.bounds.height,
+                    );
+                    let patch = crop_and_resize_rgba(
+                        &norm.data,
+                        norm.width,
+                        norm.height,
+                        shifted,
+                        CARD_NORM_WIDTH,
+                        CARD_NORM_HEIGHT,
+                    );
+                    if let (Ok(sp), Ok(se)) = (
+                        compute_center_dhash64(&patch, CARD_NORM_WIDTH, CARD_NORM_HEIGHT),
+                        extract_center_embedding_128(&patch, CARD_NORM_WIDTH, CARD_NORM_HEIGHT),
+                    ) {
+                        let cand = pack.feature_index.search(sp, &se);
+                        if !cand.is_unknown {
+                            decision = cand;
+                            break;
+                        } else if cand.top1_similarity > decision.top1_similarity {
+                            decision = cand;
+                        }
+                    }
+                }
+            }
             let cat_entry = if decision.is_unknown {
                 None
             } else {
@@ -760,8 +805,9 @@ where
     let max_pages = if params.single_page {
         1
     } else {
-        params.max_pages.clamp(1, 300)
+        params.max_pages.clamp(1, 400)
     };
+    let skip_materials_for_servant = params.skip_materials && params.asset_category == "servant";
 
     let is_cancelled = || cancel_rx.as_ref().is_some_and(|rx| *rx.borrow());
 
@@ -773,6 +819,8 @@ where
     let mut prev_live_preview_file: Option<PathBuf> = None;
     let mut consecutive_unmoved_pages = 0u32;
     let mut reached_pixel_end = false;
+    let mut total_servants_seen = 0usize;
+    let mut consecutive_zero_servant_pages = 0u32;
     let pack_label = loaded_pack.map(|p| format!("{} ({})", p.pack_version, p.path.display()));
     let preview_dir = ledger.data_root().join("live_preview");
     let icon_cache_dir = loaded_pack
@@ -796,22 +844,6 @@ where
             anyhow::bail!("inventory scan cancelled by stop/panic-stop");
         }
 
-        let pct = if max_pages == 1 {
-            50
-        } else {
-            (((page_idx + 1) * 90) / max_pages).min(90) as u8
-        };
-        on_progress(
-            format!(
-                "scanning:{}:{} page {}/{}",
-                params.container_id,
-                params.asset_category,
-                page_idx + 1,
-                max_pages
-            ),
-            pct,
-        );
-
         let t_cap = Instant::now();
         let frame = driver.capture_rgba_frame().await?;
         let capture_ms = t_cap.elapsed().as_millis() as u64;
@@ -822,6 +854,41 @@ where
             first_overlay = analyzed.overlay_frame;
         }
         pages_scanned += 1;
+
+        // Measure real-time scrollbar thumb progress (0%..100%) instead of showing a fixed `/150`
+        let curr_thumb_y = estimate_scrollbar_thumb_y(
+            &analyzed.norm_frame.data,
+            analyzed.norm_frame.width,
+            analyzed.norm_frame.height,
+        );
+        let (scroll_pct_display, progress_pct) = if params.single_page {
+            (100u8, 60u8)
+        } else if let Some(ty) = curr_thumb_y {
+            let ratio = ((ty - 265.0) / (1010.0 - 265.0)).clamp(0.0, 1.0);
+            let disp = (ratio * 100.0).round() as u8;
+            let bar = (5.0 + ratio * 87.0).round().clamp(5.0, 92.0) as u8;
+            (disp, bar)
+        } else {
+            let fallback = (((page_idx + 1) * 90) / max_pages).clamp(5, 90) as u8;
+            (fallback, fallback)
+        };
+        on_progress(
+            if params.single_page {
+                format!(
+                    "scanning:{}:{} 单页盘点",
+                    params.container_id, params.asset_category
+                )
+            } else {
+                format!(
+                    "scanning:{}:{} 第 {} 页 · 滚动进度 {}%（自动触底停止）",
+                    params.container_id,
+                    params.asset_category,
+                    page_idx + 1,
+                    scroll_pct_display
+                )
+            },
+            progress_pct,
+        );
 
         // Write normalized live preview PNG and stream page inspection snapshot to subscribers
         let live_preview_path = {
@@ -859,11 +926,6 @@ where
         // Uses `channel_tolerance = 18` inside `FGO_GRID_VIEWPORT` (ignoring FGO's floating
         // background light particles / gold star shimmer) paired with scrollbar thumb stability
         // (`|dy| <= 4px`), stopping reliably within 2 swipes once the true bottom is reached.
-        let curr_thumb_y = estimate_scrollbar_thumb_y(
-            &analyzed.norm_frame.data,
-            analyzed.norm_frame.width,
-            analyzed.norm_frame.height,
-        );
         let mut viewport_clearly_moved = page_idx == 0;
         if let Some(ref prev_norm) = prev_page_norm {
             let vp_diff = viewport_diff_ratio(
@@ -891,10 +953,35 @@ where
         }
         let curr_norm = analyzed.norm_frame;
 
+        // Track servant vs bottom material-only pages when `skip_materials` is enabled
+        let page_servants = analyzed
+            .cells
+            .iter()
+            .filter(|c| !c.is_unknown && c.asset_category.as_deref() == Some("servant"))
+            .count();
+        total_servants_seen += page_servants;
+        if skip_materials_for_servant && !params.single_page && total_servants_seen >= 12 {
+            if page_servants == 0 {
+                consecutive_zero_servant_pages += 1;
+                if consecutive_zero_servant_pages >= 3 {
+                    reached_pixel_end = true;
+                    break;
+                }
+            } else {
+                consecutive_zero_servant_pages = 0;
+            }
+        }
+
         // Only merge rows when the screen actually advanced (or on page 0)
         if page_idx == 0 || consecutive_unmoved_pages == 0 {
-            let screen_rows = group_cells_by_row(analyzed.cells);
-            dedup.merge_screen_with_motion(screen_rows, viewport_clearly_moved);
+            let mut screen_rows = group_cells_by_row(analyzed.cells);
+            if skip_materials_for_servant && total_servants_seen >= 12 && page_servants == 0 {
+                // Skip trailing pure-material rows (EXP/Fou zone) when scanning Servants only
+                screen_rows.clear();
+            }
+            if !screen_rows.is_empty() {
+                dedup.merge_screen_with_motion(screen_rows, viewport_clearly_moved);
+            }
         }
 
         if params.single_page || dedup.is_at_end() || page_idx + 1 >= max_pages {
@@ -961,7 +1048,15 @@ where
     }
 
     let reached_end = dedup.is_at_end() || reached_pixel_end;
-    let flat_cells = dedup.into_items();
+    let mut flat_cells = dedup.into_items();
+    if skip_materials_for_servant {
+        flat_cells.retain(|c| {
+            !matches!(
+                c.asset_category.as_deref(),
+                Some("exp") | Some("fou") | Some("ce_exp")
+            )
+        });
+    }
     let now_ms = now_epoch_ms();
 
     // Ensure account profile exists before committing snapshot (foreign key integrity)
@@ -1706,6 +1801,7 @@ mod tests {
             asset_category: "servant".to_owned(),
             max_pages: 5,
             single_page: false,
+            skip_materials: true,
             pack_path: None,
             output_json_path: Some(out_json.to_string_lossy().into_owned()),
             output_csv_path: Some(out_csv.to_string_lossy().into_owned()),

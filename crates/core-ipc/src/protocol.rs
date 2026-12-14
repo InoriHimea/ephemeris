@@ -477,6 +477,10 @@ pub struct InventoryScanParams {
     /// When `true`, captures only the currently visible page without swiping.
     #[serde(default = "default_true")]
     pub single_page: bool,
+    /// When `true` and scanning `servant`, filters out EXP/Fou cards and stops automatically
+    /// once scrolling enters the bottom material-only region (3 consecutive pages with 0 servants).
+    #[serde(default = "default_true")]
+    pub skip_materials: bool,
     #[serde(default)]
     pub pack_path: Option<String>,
     #[serde(default)]
@@ -500,7 +504,7 @@ fn default_category_servant() -> String {
 }
 
 fn default_max_scan_pages() -> u32 {
-    150
+    240
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

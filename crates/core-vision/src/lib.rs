@@ -14,7 +14,8 @@ pub use features::{
     MIN_SIMILARITY_MARGIN, MIN_SIMILARITY_THRESHOLD,
 };
 pub use grid::{
-    GridLayout, GridSegmenter, SegmentedCell, SegmentedGrid, FGO_GRID_VIEWPORT, MAX_ROW_CLIP_RATIO,
+    crop_and_resize_rgba, GridLayout, GridSegmenter, SegmentedCell, SegmentedGrid,
+    FGO_GRID_VIEWPORT, MAX_ROW_CLIP_RATIO,
 };
 pub use pool::{InferencePoolConfig, SharedInferencePool};
 pub use roi::{

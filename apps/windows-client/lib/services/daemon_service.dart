@@ -1057,7 +1057,8 @@ class DaemonService extends ChangeNotifier {
     required bool scroll,
     String containerId = 'inventory',
     String assetCategory = 'servant',
-    int maxPages = 150,
+    bool skipMaterials = true,
+    int maxPages = 240,
   }) async {
     if (!connected) return;
     lastError = null;
@@ -1081,6 +1082,7 @@ class DaemonService extends ChangeNotifier {
               'scroll': scroll,
               'container_id': containerId,
               'asset_category': assetCategory,
+              'skip_materials': skipMaterials,
               'max_pages': maxPages,
             },
           },

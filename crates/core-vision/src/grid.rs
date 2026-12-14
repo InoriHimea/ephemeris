@@ -464,7 +464,7 @@ fn luma_at(rgba: &[u8], width: u32, x: u32, y: u32) -> f32 {
     0.299 * rgba[idx] as f32 + 0.587 * rgba[idx + 1] as f32 + 0.114 * rgba[idx + 2] as f32
 }
 
-fn crop_and_resize_rgba(
+pub fn crop_and_resize_rgba(
     rgba: &[u8],
     src_w: u32,
     src_h: u32,

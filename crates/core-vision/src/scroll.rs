@@ -11,9 +11,10 @@ use serde::{Deserialize, Serialize};
 pub const SCROLL_END_HOLD_MS: u64 = 150;
 /// Maximum pixel difference ratio between two consecutive frames to consider screen stationary (`0.1%`).
 pub const STATIC_FRAME_MAX_DIFF_RATIO: f32 = 0.001;
-/// Minimum LCS similarity between two rows to consider them overlapping (`0.80` => allows 5/6
-/// match when a single card has a transient shimmer blink on a 6-column FGO grid).
-pub const ROW_OVERLAP_MIN_SIMILARITY: f32 = 0.80;
+/// Minimum LCS similarity between two rows to consider them overlapping (`0.65` => allows 4/6
+/// match when 1–2 cards have transient shimmer blinks on a 6-column FGO grid, requiring at least
+/// 3 known-asset matches for rows with >= 4 cells).
+pub const ROW_OVERLAP_MIN_SIMILARITY: f32 = 0.65;
 
 /// Row-cell signature used for cross-screen row overlap deduplication.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -185,7 +186,13 @@ impl<T> ScrollDeduplicator<T> {
                 .iter()
                 .zip(head.iter())
                 .all(|((sig_a, _), (sig_b, _))| {
-                    row_lcs_similarity(sig_a, sig_b) >= ROW_OVERLAP_MIN_SIMILARITY
+                    let min_known = if sig_a.len().max(sig_b.len()) >= 4 {
+                        3
+                    } else {
+                        1
+                    };
+                    row_lcs_known_matches(sig_a, sig_b) >= min_known
+                        && row_lcs_similarity(sig_a, sig_b) >= ROW_OVERLAP_MIN_SIMILARITY
                 });
             if all_match {
                 best_overlap = overlap;
@@ -197,7 +204,29 @@ impl<T> ScrollDeduplicator<T> {
             best_overlap = screen_rows.len() - 1;
         }
 
-        let new_rows: Vec<_> = screen_rows.into_iter().skip(best_overlap).collect();
+        let mut incoming = screen_rows.into_iter();
+        // Self-healing overlap merge: if a committed overlapping row had an `__unknown__` slot
+        // (e.g. transient gold shimmer) that resolved cleanly on the next page, upgrade that slot!
+        if best_overlap > 0 {
+            let tail_start = self.committed_rows.len() - best_overlap;
+            for offset in 0..best_overlap {
+                if let Some((new_sigs, new_items)) = incoming.next() {
+                    let (old_sigs, old_items) = &mut self.committed_rows[tail_start + offset];
+                    if old_sigs.len() == new_sigs.len() && old_items.len() == new_items.len() {
+                        for (idx, (ns, ni)) in new_sigs.into_iter().zip(new_items).enumerate() {
+                            if old_sigs[idx].asset_id == UNKNOWN_ASSET_ID
+                                && ns.asset_id != UNKNOWN_ASSET_ID
+                            {
+                                old_sigs[idx] = ns;
+                                old_items[idx] = ni;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let new_rows: Vec<_> = incoming.collect();
         let added = new_rows.len();
         if added == 0 {
             self.consecutive_empty_scrolls += 1;
@@ -222,14 +251,11 @@ impl<T> ScrollDeduplicator<T> {
     }
 }
 
-/// Computes normalized Longest Common Subsequence similarity `[0.0, 1.0]` between two row signatures.
-/// Unknown (`__unknown__`) cells never match each other so unrecognized rows cannot cause false
-/// deduplication or premature end-of-list detection.
-pub fn row_lcs_similarity(a: &[CellRowSignature], b: &[CellRowSignature]) -> f32 {
-    if a.is_empty() && b.is_empty() {
-        return 1.0;
+/// Counts Longest Common Subsequence matches between two row signatures where `asset_id` is known.
+pub fn row_lcs_known_matches(a: &[CellRowSignature], b: &[CellRowSignature]) -> usize {
+    if a.is_empty() || b.is_empty() {
+        return 0;
     }
-    let max_len = a.len().max(b.len());
     let mut dp = vec![vec![0usize; b.len() + 1]; a.len() + 1];
     for i in 1..=a.len() {
         for j in 1..=b.len() {
@@ -241,7 +267,18 @@ pub fn row_lcs_similarity(a: &[CellRowSignature], b: &[CellRowSignature]) -> f32
             }
         }
     }
-    dp[a.len()][b.len()] as f32 / max_len as f32
+    dp[a.len()][b.len()]
+}
+
+/// Computes normalized Longest Common Subsequence similarity `[0.0, 1.0]` between two row signatures.
+/// Unknown (`__unknown__`) cells never match each other so unrecognized rows cannot cause false
+/// deduplication or premature end-of-list detection.
+pub fn row_lcs_similarity(a: &[CellRowSignature], b: &[CellRowSignature]) -> f32 {
+    if a.is_empty() && b.is_empty() {
+        return 1.0;
+    }
+    let max_len = a.len().max(b.len());
+    row_lcs_known_matches(a, b) as f32 / max_len as f32
 }
 
 #[cfg(test)]
@@ -333,6 +370,33 @@ mod tests {
         assert_eq!(dedup.merge_screen(vec![r0, r1]), 2);
         assert_eq!(dedup.merge_screen(vec![r1_blink, r2]), 1);
         assert_eq!(dedup.into_items().len(), 18);
+    }
+
+    #[test]
+    fn four_of_six_overlap_deduplicates_and_heals_unknown_slots() {
+        let make_row = |ids: [&str; 6]| {
+            let sigs = ids
+                .iter()
+                .map(|id| CellRowSignature {
+                    asset_id: (*id).to_owned(),
+                    level: None,
+                    is_locked: true,
+                })
+                .collect();
+            let items = ids.iter().map(|id| (*id).to_owned()).collect();
+            (sigs, items)
+        };
+        let mut dedup = ScrollDeduplicator::new();
+        let r0 = make_row(["a", "b", "c", "d", "e", "f"]);
+        let r1_blinks = make_row(["g", UNKNOWN_ASSET_ID, "i", "j", UNKNOWN_ASSET_ID, "l"]);
+        let r1_clean = make_row(["g", "h", "i", "j", "k", "l"]);
+        let r2 = make_row(["m", "n", "o", "p", "q", "r"]);
+        assert_eq!(dedup.merge_screen(vec![r0, r1_blinks]), 2);
+        assert_eq!(dedup.merge_screen(vec![r1_clean, r2]), 1);
+        let items = dedup.into_items();
+        assert_eq!(items.len(), 18);
+        assert_eq!(items[7], "h");
+        assert_eq!(items[10], "k");
     }
 
     #[test]

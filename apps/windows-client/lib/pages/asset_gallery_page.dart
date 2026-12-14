@@ -20,7 +20,13 @@ class _AssetGalleryPageState extends State<AssetGalleryPage> {
   @override
   Widget build(BuildContext context) {
     final daemon = widget.daemon;
+    final unknownEntry = daemon.gallery
+        .where((i) => i.assetId == '__unknown__')
+        .fold<int>(0, (sum, i) => sum + i.inventoryCount + i.secondArchiveCount);
     final filtered = daemon.gallery.where((item) {
+      if (item.assetId == '__unknown__') {
+        return false;
+      }
       if (_ownedOnly && (item.inventoryCount + item.secondArchiveCount) == 0) {
         return false;
       }
@@ -71,6 +77,13 @@ class _AssetGalleryPageState extends State<AssetGalleryPage> {
                         '已扫描：所持 ${daemon.totalInventoryScanned} · 保管室 ${daemon.totalSecondArchiveScanned}',
                       ),
                     ),
+                    if (unknownEntry > 0) ...[
+                      const SizedBox(width: 8),
+                      Chip(
+                        avatar: const Icon(Icons.warning_amber, size: 16, color: Colors.orange),
+                        label: Text('未知待确认：$unknownEntry'),
+                      ),
+                    ],
                     const SizedBox(width: 8),
                     FilledButton.tonalIcon(
                       onPressed: daemon.connected

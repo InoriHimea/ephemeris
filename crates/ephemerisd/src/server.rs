@@ -1230,11 +1230,16 @@ async fn run_live_session_worker(
     let max_pages = cfg_override
         .get("max_pages")
         .and_then(|v| v.as_u64())
-        .unwrap_or(150) as u32;
+        .unwrap_or(240) as u32;
     let scroll_enabled = cfg_override
         .get("scroll")
         .and_then(|v| v.as_bool())
         .unwrap_or(!is_dry_run);
+
+    let skip_materials = cfg_override
+        .get("skip_materials")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
 
     let audit_rel = format!(
         "audit_snapshots/{}/{}_live_scan.png",
@@ -1251,6 +1256,7 @@ async fn run_live_session_worker(
         asset_category,
         max_pages,
         single_page: !scroll_enabled,
+        skip_materials,
         pack_path: None,
         output_json_path: None,
         output_csv_path: None,

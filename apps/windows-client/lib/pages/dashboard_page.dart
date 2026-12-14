@@ -18,6 +18,7 @@ class _DashboardPageState extends State<DashboardPage> {
   bool _showRoiOverlay = true;
   String _scanContainer = 'inventory';
   String _scanCategory = 'servant';
+  bool _skipMaterials = true;
 
   @override
   Widget build(BuildContext context) {
@@ -107,6 +108,18 @@ class _DashboardPageState extends State<DashboardPage> {
                           if (v != null) setState(() => _scanCategory = v);
                         },
                       ),
+                      if (_scanCategory == 'servant') ...[
+                        const SizedBox(width: 8),
+                        Tooltip(
+                          message: '盘点从者时自动过滤种火/芙芙并在进入底部素材区后自动提前停扫（也可在游戏内「筛选 → 种类：仅从者」配合使用）',
+                          child: FilterChip(
+                            label: const Text('跳过种火/芙芙', style: TextStyle(fontSize: 12)),
+                            selected: _skipMaterials,
+                            visualDensity: VisualDensity.compact,
+                            onSelected: (v) => setState(() => _skipMaterials = v),
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                   const SizedBox(height: 8),
@@ -158,6 +171,7 @@ class _DashboardPageState extends State<DashboardPage> {
                                   scroll: false,
                                   containerId: _scanContainer,
                                   assetCategory: _scanCategory,
+                                  skipMaterials: _skipMaterials,
                                 )
                             : null,
                         icon: const Icon(Icons.preview_outlined),
@@ -170,6 +184,7 @@ class _DashboardPageState extends State<DashboardPage> {
                                   scroll: true,
                                   containerId: _scanContainer,
                                   assetCategory: _scanCategory,
+                                  skipMaterials: _skipMaterials,
                                 )
                             : null,
                         icon: const Icon(Icons.auto_mode),
