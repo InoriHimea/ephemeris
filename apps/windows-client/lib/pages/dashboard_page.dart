@@ -120,6 +120,21 @@ class _DashboardPageState extends State<DashboardPage> {
                           ),
                         ),
                       ],
+                      const SizedBox(width: 6),
+                      OutlinedButton.icon(
+                        onPressed: () => _openCapacityConfigDialog(context),
+                        icon: const Icon(Icons.tune, size: 16),
+                        label: Text(
+                          daemon.autoDetectCapacity
+                              ? '容量: 自动识别'
+                              : '容量: ${daemon.fallbackCapacityLimit}',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                        style: OutlinedButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        ),
+                      ),
                     ],
                   ),
                   const SizedBox(height: 8),
@@ -292,7 +307,9 @@ class _DashboardPageState extends State<DashboardPage> {
                           ),
                           subtitle: Text(
                             inspect != null
-                                ? '网格 ${inspect.cols}×${inspect.rows} · 命中 ${inspect.matchedCount} · 未知 ${inspect.unknownCount} · 锁定 ${inspect.lockedCount} · 耗时 ${inspect.visionMs}ms · 更新 ${_formatClock(inspect.capturedAt)}'
+                                ? '网格 ${inspect.cols}×${inspect.rows} · 命中 ${inspect.matchedCount} · 未知 ${inspect.unknownCount} · 锁定 ${inspect.lockedCount}'
+                                    '${(inspect.headerCurrentCount != null && inspect.headerCapacityLimit != null) ? ' · 实时容量 ${inspect.headerCurrentCount}/${inspect.headerCapacityLimit}' : ''}'
+                                    ' · 耗时 ${inspect.visionMs}ms · 更新 ${_formatClock(inspect.capturedAt)}'
                                 : '开启自动刷新或点击「实机截屏识别」查看实时画面与 ROI 识别框',
                           ),
                           trailing: Row(
@@ -441,6 +458,113 @@ class _DashboardPageState extends State<DashboardPage> {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  Future<void> _openCapacityConfigDialog(BuildContext context) async {
+    final daemon = widget.daemon;
+    var autoDetect = daemon.autoDetectCapacity;
+    final capCtrl = TextEditingController(text: daemon.fallbackCapacityLimit.toString());
+    final overflowCtrl = TextEditingController(text: daemon.overflowAllowance.toString());
+    final marginCtrl = TextEditingController(text: daemon.safetyMarginPages.toString());
+    final overrideCtrl = TextEditingController(text: daemon.maxPagesOverride.toString());
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('动态容量与扫描上限配置'),
+          content: SizedBox(
+            width: 440,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('自动识别游戏内实时容量（推荐）'),
+                  subtitle: const Text(
+                    '盘点第 1 页时自动识别当前页签的「已持有 / 容量上限」（如 638/1000），自动适应周年庆扩容与绿方块扩容灵基保管室。',
+                    style: TextStyle(fontSize: 12),
+                  ),
+                  value: autoDetect,
+                  onChanged: (v) => setDialogState(() => autoDetect = v),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: capCtrl,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: '兜底容量上限（无法识别实时计数时生效）',
+                    helperText: '支持任意扩容后的上限（如 1000 / 1200 / 1500 / 2000）',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: overflowCtrl,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: '允许超额数量',
+                          helperText: '默认 +100',
+                          border: OutlineInputBorder(),
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: TextField(
+                        controller: marginCtrl,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: '额外安全余量页数',
+                          helperText: '默认 +20 页',
+                          border: OutlineInputBorder(),
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: overrideCtrl,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: '手动强制最大翻页数（0 = 自动动态计算）',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () {
+                daemon.updateScanCapacityConfig(
+                  autoDetect: autoDetect,
+                  fallbackCapacity: int.tryParse(capCtrl.text.trim()) ?? 1000,
+                  overflow: int.tryParse(overflowCtrl.text.trim()) ?? 100,
+                  safetyMargin: int.tryParse(marginCtrl.text.trim()) ?? 20,
+                  maxPagesManual: int.tryParse(overrideCtrl.text.trim()) ?? 0,
+                );
+                Navigator.of(ctx).pop();
+              },
+              child: const Text('保存配置'),
+            ),
+          ],
+        ),
       ),
     );
   }

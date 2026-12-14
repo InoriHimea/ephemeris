@@ -132,6 +132,8 @@ class InspectSummaryModel {
   final int matchedCount;
   final int unknownCount;
   final int lockedCount;
+  final int? headerCurrentCount;
+  final int? headerCapacityLimit;
   final String? packLoaded;
   final String? previewImagePath;
   final Uint8List? previewImageBytes;
@@ -151,6 +153,8 @@ class InspectSummaryModel {
     required this.matchedCount,
     required this.unknownCount,
     required this.lockedCount,
+    this.headerCurrentCount,
+    this.headerCapacityLimit,
     this.packLoaded,
     this.previewImagePath,
     this.previewImageBytes,

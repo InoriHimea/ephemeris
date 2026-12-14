@@ -47,6 +47,11 @@ class DaemonService extends ChangeNotifier {
 
   bool autoRefreshPreview = true;
   int previewRefreshIntervalSec = 3;
+  bool autoDetectCapacity = true;
+  int fallbackCapacityLimit = 1000;
+  int overflowAllowance = 100;
+  int safetyMarginPages = 20;
+  int maxPagesOverride = 0; // 0 = 自动根据实时容量计算
   bool _previewRefreshInFlight = false;
   Timer? _previewTimer;
 
@@ -871,6 +876,24 @@ class DaemonService extends ChangeNotifier {
     }
   }
 
+  void updateScanCapacityConfig({
+    required bool autoDetect,
+    required int fallbackCapacity,
+    required int overflow,
+    required int safetyMargin,
+    required int maxPagesManual,
+  }) {
+    autoDetectCapacity = autoDetect;
+    fallbackCapacityLimit = fallbackCapacity.clamp(100, 50000);
+    overflowAllowance = overflow.clamp(0, 5000);
+    safetyMarginPages = safetyMargin.clamp(5, 200);
+    maxPagesOverride = maxPagesManual.clamp(0, 2000);
+    statusMessage = autoDetectCapacity
+        ? '已更新容量策略：优先自动识别游戏内实时容量，兜底上限 $fallbackCapacityLimit (+$overflowAllowance)'
+        : '已更新容量策略：兜底上限 $fallbackCapacityLimit (+$overflowAllowance)，手动上限 ${maxPagesOverride == 0 ? "自动" : "$maxPagesOverride 页"}';
+    notifyListeners();
+  }
+
   void setAutoRefreshPreview(bool enabled, {int? intervalSec}) {
     autoRefreshPreview = enabled;
     if (intervalSec != null && intervalSec > 0) {
@@ -970,6 +993,8 @@ class DaemonService extends ChangeNotifier {
       matchedCount: (res['matched_count'] as num?)?.toInt() ?? 0,
       unknownCount: (res['unknown_count'] as num?)?.toInt() ?? 0,
       lockedCount: (res['locked_count'] as num?)?.toInt() ?? 0,
+      headerCurrentCount: (res['header_current_count'] as num?)?.toInt(),
+      headerCapacityLimit: (res['header_capacity_limit'] as num?)?.toInt(),
       packLoaded: res['pack_loaded'] as String?,
       previewImagePath: previewPath,
       previewImageBytes: previewBytes,
@@ -1058,7 +1083,6 @@ class DaemonService extends ChangeNotifier {
     String containerId = 'inventory',
     String assetCategory = 'servant',
     bool skipMaterials = true,
-    int maxPages = 240,
   }) async {
     if (!connected) return;
     lastError = null;
@@ -1083,7 +1107,11 @@ class DaemonService extends ChangeNotifier {
               'container_id': containerId,
               'asset_category': assetCategory,
               'skip_materials': skipMaterials,
-              'max_pages': maxPages,
+              'auto_detect_capacity': autoDetectCapacity,
+              'fallback_capacity_limit': fallbackCapacityLimit,
+              'overflow_allowance': overflowAllowance,
+              'safety_margin_pages': safetyMarginPages,
+              'max_pages': maxPagesOverride,
             },
           },
         ],

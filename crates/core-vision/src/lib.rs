@@ -19,7 +19,9 @@ pub use grid::{
 };
 pub use pool::{InferencePoolConfig, SharedInferencePool};
 pub use roi::{
-    inspect_card_rois, parse_bottom_ocr_text, CardRoiState, LOCK_DETECTION_BIAS_THRESHOLD,
+    compute_dynamic_scan_max_pages, detect_active_tab_capacity, inspect_card_rois,
+    parse_bottom_ocr_text, parse_tab_counter_in_rect, CardRoiState, TabCapacityReading,
+    LOCK_DETECTION_BIAS_THRESHOLD,
 };
 pub use scroll::{
     estimate_scrollbar_thumb_y, frame_diff_ratio, is_frame_settled, row_lcs_similarity,

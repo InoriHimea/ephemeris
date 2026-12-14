@@ -15,7 +15,8 @@ use core_ipc::{
 };
 use core_ledger::{now_epoch_ms, AccountProfile, ActionPolicy, LedgerStore, PolicyScope};
 use core_vision::{
-    compute_center_dhash64, crop_and_resize_rgba, decode_features_bin, estimate_scrollbar_thumb_y,
+    compute_center_dhash64, compute_dynamic_scan_max_pages, crop_and_resize_rgba,
+    decode_features_bin, detect_active_tab_capacity, estimate_scrollbar_thumb_y,
     extract_center_embedding_128, inspect_card_rois, viewport_diff_ratio, CellRowSignature,
     FeatureIndex, GridSegmenter, ScrollDeduplicator, CARD_NORM_HEIGHT, CARD_NORM_WIDTH,
     FGO_GRID_VIEWPORT, SCROLL_END_HOLD_MS,
@@ -364,6 +365,8 @@ struct AnalyzedPage {
     matched_count: usize,
     unknown_count: usize,
     locked_count: usize,
+    header_current_count: Option<u32>,
+    header_capacity_limit: Option<u32>,
     vision_ms: u64,
 }
 
@@ -547,6 +550,7 @@ fn analyze_rgba_frame(
     }
 
     let vision_ms = t_vis.elapsed().as_millis() as u64;
+    let tab_cap = detect_active_tab_capacity(&norm.data, norm.width, norm.height, None);
 
     Ok(AnalyzedPage {
         width: frame.width,
@@ -561,6 +565,8 @@ fn analyze_rgba_frame(
         matched_count,
         unknown_count,
         locked_count,
+        header_current_count: tab_cap.map(|r| r.current_count),
+        header_capacity_limit: tab_cap.map(|r| r.capacity_limit),
         vision_ms,
     })
 }
@@ -646,6 +652,8 @@ pub async fn inspect_frame_or_device(params: &VisionInspectParams) -> Result<Vis
         matched_count: analyzed.matched_count,
         unknown_count: analyzed.unknown_count,
         locked_count: analyzed.locked_count,
+        header_current_count: analyzed.header_current_count,
+        header_capacity_limit: analyzed.header_capacity_limit,
         overlay_output_path: overlay_saved,
         cells: analyzed.cells,
     })
@@ -802,11 +810,20 @@ where
     P: FnMut(VisionInspectResult),
 {
     let started = Instant::now();
-    let max_pages = if params.single_page {
+    let mut effective_max_pages = if params.single_page {
         1
     } else {
-        params.max_pages.clamp(1, 400)
+        compute_dynamic_scan_max_pages(
+            6,
+            None,
+            (params.max_pages > 0).then_some(params.max_pages),
+            params.fallback_capacity_limit,
+            params.overflow_allowance,
+            params.safety_margin_pages,
+        )
     };
+    let mut header_current_count: Option<u32> = None;
+    let mut header_capacity_limit: Option<u32> = None;
     let skip_materials_for_servant = params.skip_materials && params.asset_category == "servant";
 
     let is_cancelled = || cancel_rx.as_ref().is_some_and(|rx| *rx.borrow());
@@ -839,7 +856,8 @@ where
         let _ = scroll_list_to_top(driver, wait_for_settle, cancel_rx.as_ref()).await?;
     }
 
-    for page_idx in 0..max_pages {
+    let mut page_idx = 0u32;
+    while page_idx < effective_max_pages {
         if is_cancelled() {
             anyhow::bail!("inventory scan cancelled by stop/panic-stop");
         }
@@ -852,6 +870,35 @@ where
             analyze_rgba_frame(&frame, loaded_pack, icon_cache_dir.as_deref(), render_ov)?;
         if page_idx == 0 {
             first_overlay = analyzed.overlay_frame;
+            // Live-calibrate dynamic page ceiling from actual active tab `current / capacity_limit`
+            // (adapts automatically to anniversary capacity expansions & Second Archive Mana Prism expansions).
+            let preferred_tab = match params.asset_category.as_str() {
+                "craft_essence" | "ce_exp" => Some(1),
+                "command_code" => Some(2),
+                _ => Some(0),
+            };
+            let live_cap = if params.auto_detect_capacity {
+                detect_active_tab_capacity(
+                    &analyzed.norm_frame.data,
+                    analyzed.norm_frame.width,
+                    analyzed.norm_frame.height,
+                    preferred_tab,
+                )
+            } else {
+                None
+            };
+            header_current_count = live_cap.map(|r| r.current_count);
+            header_capacity_limit = live_cap.map(|r| r.capacity_limit);
+            if !params.single_page {
+                effective_max_pages = compute_dynamic_scan_max_pages(
+                    analyzed.cols.max(5),
+                    live_cap,
+                    (params.max_pages > 0).then_some(params.max_pages),
+                    params.fallback_capacity_limit,
+                    params.overflow_allowance,
+                    params.safety_margin_pages,
+                );
+            }
         }
         pages_scanned += 1;
 
@@ -869,18 +916,22 @@ where
             let bar = (5.0 + ratio * 87.0).round().clamp(5.0, 92.0) as u8;
             (disp, bar)
         } else {
-            let fallback = (((page_idx + 1) * 90) / max_pages).clamp(5, 90) as u8;
+            let fallback = (((page_idx + 1) * 90) / effective_max_pages.max(1)).clamp(5, 90) as u8;
             (fallback, fallback)
+        };
+        let cap_hint = match (header_current_count, header_capacity_limit) {
+            (Some(cur), Some(cap)) => format!(" · 容量 {cur}/{cap}"),
+            _ => String::new(),
         };
         on_progress(
             if params.single_page {
                 format!(
-                    "scanning:{}:{} 单页盘点",
+                    "scanning:{}:{} 单页盘点{cap_hint}",
                     params.container_id, params.asset_category
                 )
             } else {
                 format!(
-                    "scanning:{}:{} 第 {} 页 · 滚动进度 {}%（自动触底停止）",
+                    "scanning:{}:{} 第 {} 页 · 滚动进度 {}%{cap_hint}（自动触底停止）",
                     params.container_id,
                     params.asset_category,
                     page_idx + 1,
@@ -918,6 +969,8 @@ where
             matched_count: analyzed.matched_count,
             unknown_count: analyzed.unknown_count,
             locked_count: analyzed.locked_count,
+            header_current_count: analyzed.header_current_count,
+            header_capacity_limit: analyzed.header_capacity_limit,
             overlay_output_path: live_preview_path,
             cells: analyzed.cells.clone(),
         });
@@ -984,7 +1037,7 @@ where
             }
         }
 
-        if params.single_page || dedup.is_at_end() || page_idx + 1 >= max_pages {
+        if params.single_page || dedup.is_at_end() || page_idx + 1 >= effective_max_pages {
             break;
         }
 
@@ -1032,6 +1085,7 @@ where
         }
         prev_page_norm = Some(curr_norm);
         prev_thumb_y = curr_thumb_y;
+        page_idx += 1;
     }
 
     // After a full multi-page scan finishes normally (and was not cancelled), smoothly return
@@ -1191,6 +1245,9 @@ where
         container_id: params.container_id.clone(),
         asset_category: params.asset_category.clone(),
         pages_scanned,
+        effective_max_pages,
+        header_current_count,
+        header_capacity_limit,
         reached_end,
         total_items: items.len(),
         matched_count,
@@ -1802,6 +1859,10 @@ mod tests {
             max_pages: 5,
             single_page: false,
             skip_materials: true,
+            auto_detect_capacity: true,
+            fallback_capacity_limit: 1000,
+            overflow_allowance: 100,
+            safety_margin_pages: 20,
             pack_path: None,
             output_json_path: Some(out_json.to_string_lossy().into_owned()),
             output_csv_path: Some(out_csv.to_string_lossy().into_owned()),

@@ -458,6 +458,10 @@ pub struct VisionInspectResult {
     pub unknown_count: usize,
     pub locked_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_current_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_capacity_limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay_output_path: Option<String>,
     pub cells: Vec<InspectedCellSummary>,
 }
@@ -472,7 +476,9 @@ pub struct InventoryScanParams {
     pub container_id: String,
     #[serde(default = "default_category_servant")]
     pub asset_category: String,
-    #[serde(default = "default_max_scan_pages")]
+    /// Optional explicit max-pages override (`0` = automatically computed from live recognized
+    /// warehouse capacity `current / limit` or configured `fallback_capacity_limit`).
+    #[serde(default)]
     pub max_pages: u32,
     /// When `true`, captures only the currently visible page without swiping.
     #[serde(default = "default_true")]
@@ -481,6 +487,19 @@ pub struct InventoryScanParams {
     /// once scrolling enters the bottom material-only region (3 consecutive pages with 0 servants).
     #[serde(default = "default_true")]
     pub skip_materials: bool,
+    /// When `true`, reads FGO's active tab `current / capacity_limit` counter live on page 0 to
+    /// dynamically set the scan safety ceiling (adapts automatically to anniversary & Mana Prism expansions).
+    #[serde(default = "default_true")]
+    pub auto_detect_capacity: bool,
+    /// Configurable fallback warehouse capacity when the live header counter cannot be read.
+    #[serde(default = "default_fallback_capacity_limit")]
+    pub fallback_capacity_limit: u32,
+    /// Configurable overflow card allowance above nominal warehouse capacity (e.g. `+100`).
+    #[serde(default = "default_overflow_allowance")]
+    pub overflow_allowance: u32,
+    /// Configurable extra safety-margin pages added above `ceil(count / cols)`.
+    #[serde(default = "default_safety_margin_pages")]
+    pub safety_margin_pages: u32,
     #[serde(default)]
     pub pack_path: Option<String>,
     #[serde(default)]
@@ -503,8 +522,16 @@ fn default_category_servant() -> String {
     "servant".to_owned()
 }
 
-fn default_max_scan_pages() -> u32 {
-    240
+fn default_fallback_capacity_limit() -> u32 {
+    1000
+}
+
+fn default_overflow_allowance() -> u32 {
+    100
+}
+
+fn default_safety_margin_pages() -> u32 {
+    20
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -532,6 +559,12 @@ pub struct InventoryScanResult {
     pub container_id: String,
     pub asset_category: String,
     pub pages_scanned: u32,
+    #[serde(default)]
+    pub effective_max_pages: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_current_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_capacity_limit: Option<u32>,
     pub reached_end: bool,
     pub total_items: usize,
     pub matched_count: usize,

@@ -1230,7 +1230,7 @@ async fn run_live_session_worker(
     let max_pages = cfg_override
         .get("max_pages")
         .and_then(|v| v.as_u64())
-        .unwrap_or(240) as u32;
+        .unwrap_or(0) as u32;
     let scroll_enabled = cfg_override
         .get("scroll")
         .and_then(|v| v.as_bool())
@@ -1240,6 +1240,22 @@ async fn run_live_session_worker(
         .get("skip_materials")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let auto_detect_capacity = cfg_override
+        .get("auto_detect_capacity")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let fallback_capacity_limit = cfg_override
+        .get("fallback_capacity_limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1000) as u32;
+    let overflow_allowance = cfg_override
+        .get("overflow_allowance")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(100) as u32;
+    let safety_margin_pages = cfg_override
+        .get("safety_margin_pages")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(20) as u32;
 
     let audit_rel = format!(
         "audit_snapshots/{}/{}_live_scan.png",
@@ -1257,6 +1273,10 @@ async fn run_live_session_worker(
         max_pages,
         single_page: !scroll_enabled,
         skip_materials,
+        auto_detect_capacity,
+        fallback_capacity_limit,
+        overflow_allowance,
+        safety_margin_pages,
         pack_path: None,
         output_json_path: None,
         output_csv_path: None,
@@ -1308,8 +1328,14 @@ async fn run_live_session_worker(
             } else {
                 "single_page"
             };
+            let cap_info = match (report.header_current_count, report.header_capacity_limit) {
+                (Some(cur), Some(cap)) => {
+                    format!(" cap={cur}/{cap} max_pages={}", report.effective_max_pages)
+                }
+                _ => format!(" max_pages={}", report.effective_max_pages),
+            };
             let step = format!(
-                "scanned:{mode} [{} pages={} items={} matched={} locked={}]",
+                "scanned:{mode} [{} pages={} items={} matched={} locked={}{cap_info}]",
                 report.transport,
                 report.pages_scanned,
                 report.total_items,
@@ -1327,6 +1353,9 @@ async fn run_live_session_worker(
                     "snapshot_id": report.snapshot_id,
                     "transport": report.transport,
                     "pages_scanned": report.pages_scanned,
+                    "effective_max_pages": report.effective_max_pages,
+                    "header_current_count": report.header_current_count,
+                    "header_capacity_limit": report.header_capacity_limit,
                     "reached_end": report.reached_end,
                     "total_items": report.total_items,
                     "matched": report.matched_count,
