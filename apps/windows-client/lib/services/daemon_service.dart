@@ -194,8 +194,17 @@ class DaemonService extends ChangeNotifier {
         } else {
           sessions.add(updated);
         }
-        if (updated.progressPct >= 100) {
+        activeSessionsCount = sessions
+            .where((s) => s.state == 'RUNNING' || s.state == 'PAUSED')
+            .length;
+        if (updated.state == 'COMPLETED') {
+          statusMessage = '盘点任务已完成：${updated.currentStep}';
           unawaited(refreshGalleryAndAudit());
+          unawaited(refreshProcesses());
+        } else if (updated.state == 'FAILED') {
+          lastError = '任务执行失败：${updated.currentStep}';
+          statusMessage = '任务失败';
+          unawaited(refreshProcesses());
         }
         notifyListeners();
       } else if (method == 'event.panic_stop') {
@@ -933,7 +942,7 @@ class DaemonService extends ChangeNotifier {
     required bool scroll,
     String containerId = 'inventory',
     String assetCategory = 'servant',
-    int maxPages = 40,
+    int maxPages = 150,
   }) async {
     if (!connected) return;
     lastError = null;

@@ -192,12 +192,31 @@ class _DashboardPageState extends State<DashboardPage> {
                 itemBuilder: (context, i) {
                   final s = sessions[i];
                   final active = s.state == 'RUNNING' || s.state == 'PAUSED';
+                  final completed = s.state == 'COMPLETED';
+                  final failed = s.state == 'FAILED';
                   return Card(
+                    color: completed
+                        ? Colors.green.shade50
+                        : (failed ? Colors.red.shade50 : null),
                     child: Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
+                          Icon(
+                            completed
+                                ? Icons.check_circle
+                                : (failed
+                                    ? Icons.error_outline
+                                    : (active ? Icons.sync : Icons.stop_circle_outlined)),
+                            size: 18,
+                            color: completed
+                                ? Colors.green.shade700
+                                : (failed
+                                    ? Colors.red.shade700
+                                    : (active ? Colors.blue.shade700 : Colors.grey)),
+                          ),
+                          const SizedBox(width: 8),
                           Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             mainAxisAlignment: MainAxisAlignment.center,

@@ -225,6 +225,8 @@ pub struct SessionStartParams {
 pub enum SessionState {
     Running,
     Paused,
+    Completed,
+    Failed,
     Stopped,
     PanicStopped,
 }
@@ -479,7 +481,7 @@ fn default_category_servant() -> String {
 }
 
 fn default_max_scan_pages() -> u32 {
-    40
+    150
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

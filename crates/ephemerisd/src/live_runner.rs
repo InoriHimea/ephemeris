@@ -15,9 +15,9 @@ use core_ipc::{
 };
 use core_ledger::{now_epoch_ms, AccountProfile, ActionPolicy, LedgerStore, PolicyScope};
 use core_vision::{
-    compute_center_dhash64, decode_features_bin, extract_center_embedding_128, inspect_card_rois,
-    is_frame_settled, CellRowSignature, FeatureIndex, GridSegmenter, ScrollDeduplicator,
-    CARD_NORM_HEIGHT, CARD_NORM_WIDTH, FGO_GRID_VIEWPORT, SCROLL_END_HOLD_MS,
+    compute_center_dhash64, decode_features_bin, extract_center_embedding_128, frame_diff_ratio,
+    inspect_card_rois, is_frame_settled, CellRowSignature, FeatureIndex, GridSegmenter,
+    ScrollDeduplicator, CARD_NORM_HEIGHT, CARD_NORM_WIDTH, FGO_GRID_VIEWPORT, SCROLL_END_HOLD_MS,
 };
 use ephemeris_plugin_sdk::{
     AssetRecord, CatalogEntry, LogicalPoint, LogicalRect, UNKNOWN_ASSET_ID,
@@ -491,7 +491,7 @@ where
     let max_pages = if params.single_page {
         1
     } else {
-        params.max_pages.clamp(1, 200)
+        params.max_pages.clamp(1, 300)
     };
 
     let is_cancelled = || cancel_rx.as_ref().is_some_and(|rx| *rx.borrow());
@@ -499,6 +499,9 @@ where
     let mut dedup: ScrollDeduplicator<InspectedCellSummary> = ScrollDeduplicator::new();
     let mut pages_scanned = 0u32;
     let mut first_overlay: Option<RgbaFrame> = None;
+    let mut prev_page_norm: Option<RgbaFrame> = None;
+    let mut consecutive_unmoved_pages = 0u32;
+    let mut reached_pixel_end = false;
 
     for page_idx in 0..max_pages {
         if is_cancelled() {
@@ -508,7 +511,7 @@ where
         let pct = if max_pages == 1 {
             50
         } else {
-            (((page_idx + 1) * 85) / max_pages).min(85) as u8
+            (((page_idx + 1) * 90) / max_pages).min(90) as u8
         };
         on_progress(
             format!(
@@ -529,8 +532,26 @@ where
         }
         pages_scanned += 1;
 
-        let screen_rows = group_cells_by_row(analyzed.cells);
-        dedup.merge_screen(screen_rows);
+        // Pixel-level bottom-of-list check: if swiping no longer changes the viewport twice in a row,
+        // the list scrollbar has reached the end (immune to unknown or duplicate cards on the last screen).
+        if let Some(ref prev_norm) = prev_page_norm {
+            if frame_diff_ratio(&prev_norm.data, &analyzed.norm_frame.data, 8) < 0.004 {
+                consecutive_unmoved_pages += 1;
+                if consecutive_unmoved_pages >= 2 {
+                    reached_pixel_end = true;
+                    break;
+                }
+            } else {
+                consecutive_unmoved_pages = 0;
+            }
+        }
+        let curr_norm = analyzed.norm_frame;
+
+        // Only merge rows when the screen actually advanced (or on page 0)
+        if page_idx == 0 || consecutive_unmoved_pages == 0 {
+            let screen_rows = group_cells_by_row(analyzed.cells);
+            dedup.merge_screen(screen_rows);
+        }
 
         if params.single_page || dedup.is_at_end() || page_idx + 1 >= max_pages {
             break;
@@ -540,18 +561,19 @@ where
             anyhow::bail!("inventory scan cancelled before scroll");
         }
 
-        // Inertia-free vertical drag (~1.45 card rows) centered in FGO_GRID_VIEWPORT
-        let swipe_start = LogicalPoint::new(960.0, 820.0);
-        let swipe_end = LogicalPoint::new(960.0, 390.0);
+        // Inertia-free vertical drag (~0.97 card row = 290px) centered in FGO_GRID_VIEWPORT so
+        // every consecutive page preserves >= 1 complete overlapping row for ScrollDeduplicator.
+        let swipe_start = LogicalPoint::new(960.0, 760.0);
+        let swipe_end = LogicalPoint::new(960.0, 470.0);
         let swipe_opts = SwipeOptions {
-            duration_ms: 520,
+            duration_ms: 480,
             end_hold_ms: SCROLL_END_HOLD_MS,
             steps: 24,
         };
         driver.swipe(swipe_start, swipe_end, swipe_opts).await?;
 
         if wait_for_settle {
-            let mut prev = analyzed.norm_frame;
+            let mut prev = curr_norm.clone();
             for _ in 0..6 {
                 if is_cancelled() {
                     anyhow::bail!("inventory scan cancelled during settle wait");
@@ -568,9 +590,10 @@ where
                 }
             }
         }
+        prev_page_norm = Some(curr_norm);
     }
 
-    let reached_end = dedup.is_at_end();
+    let reached_end = dedup.is_at_end() || reached_pixel_end;
     let flat_cells = dedup.into_items();
     let now_ms = now_epoch_ms();
 
@@ -686,7 +709,7 @@ where
 
     on_progress(
         format!(
-            "completed:{}:{} pages={} items={} matched={} locked={}",
+            "committing:{}:{} pages={} items={} matched={} locked={}",
             params.container_id,
             params.asset_category,
             pages_scanned,
@@ -694,7 +717,7 @@ where
             matched_count,
             locked_count
         ),
-        100,
+        98,
     );
 
     Ok(InventoryScanResult {
@@ -1277,7 +1300,7 @@ mod tests {
         assert!(res.total_items > 0);
         assert!(out_json.is_file());
         assert!(out_csv.is_file());
-        assert!(progress_steps.last().unwrap().1 == 100);
+        assert!(progress_steps.last().unwrap().1 >= 98);
 
         // Verify persisted ledger gallery & export
         let gallery = build_ledger_gallery(

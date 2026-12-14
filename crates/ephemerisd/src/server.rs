@@ -1140,6 +1140,11 @@ async fn run_live_session_worker(
         }
     };
 
+    if params.task_chain.is_empty() {
+        // Attached idle/manual session without an automatic task chain stays running until stopped.
+        return;
+    }
+
     if *cancel_rx.borrow() {
         return;
     }
@@ -1163,7 +1168,7 @@ async fn run_live_session_worker(
     let max_pages = cfg_override
         .get("max_pages")
         .and_then(|v| v.as_u64())
-        .unwrap_or(40) as u32;
+        .unwrap_or(150) as u32;
     let scroll_enabled = cfg_override
         .get("scroll")
         .and_then(|v| v.as_bool())
@@ -1260,11 +1265,27 @@ async fn run_live_session_worker(
                     .map(|_| audit_rel.as_str()),
                 now_epoch_ms(),
             );
-            update_and_emit(&state, &sid, step, 100).await;
+            let completed = state.sessions.lock().await.complete_session(&sid, step);
+            if let Some(s) = completed {
+                let _ = state.events_tx.send(RpcNotification::new(
+                    "event.session_state_changed",
+                    serde_json::to_value(&s).unwrap_or(Value::Null),
+                ));
+            }
         }
         Some(Err(err)) => {
-            tracing::debug!(session_id = %sid, error = %err, "live device worker entered standby");
-            update_and_emit(&state, &sid, format!("standby:{}", plugin_id), 0).await;
+            tracing::warn!(session_id = %sid, error = %err, "live device worker failed");
+            let failed = state
+                .sessions
+                .lock()
+                .await
+                .fail_session(&sid, format!("error:{err}"));
+            if let Some(s) = failed {
+                let _ = state.events_tx.send(RpcNotification::new(
+                    "event.session_state_changed",
+                    serde_json::to_value(&s).unwrap_or(Value::Null),
+                ));
+            }
         }
         None => {}
     }

@@ -4,6 +4,7 @@
 //! - Static-frame convergence check (`pixel_diff_ratio < 0.001`)
 //! - Tail-to-head row alignment using `(asset_id, level, is_locked)` signatures
 
+use ephemeris_plugin_sdk::UNKNOWN_ASSET_ID;
 use serde::{Deserialize, Serialize};
 
 /// Required terminal hold duration before pointer-up to cancel Android list fling (`150ms`).
@@ -118,6 +119,8 @@ impl<T> ScrollDeduplicator<T> {
 }
 
 /// Computes normalized Longest Common Subsequence similarity `[0.0, 1.0]` between two row signatures.
+/// Unknown (`__unknown__`) cells never match each other so unrecognized rows cannot cause false
+/// deduplication or premature end-of-list detection.
 pub fn row_lcs_similarity(a: &[CellRowSignature], b: &[CellRowSignature]) -> f32 {
     if a.is_empty() && b.is_empty() {
         return 1.0;
@@ -126,7 +129,8 @@ pub fn row_lcs_similarity(a: &[CellRowSignature], b: &[CellRowSignature]) -> f32
     let mut dp = vec![vec![0usize; b.len() + 1]; a.len() + 1];
     for i in 1..=a.len() {
         for j in 1..=b.len() {
-            if a[i - 1] == b[j - 1] {
+            let is_known_match = a[i - 1].asset_id != UNKNOWN_ASSET_ID && a[i - 1] == b[j - 1];
+            if is_known_match {
                 dp[i][j] = dp[i - 1][j - 1] + 1;
             } else {
                 dp[i][j] = dp[i - 1][j].max(dp[i][j - 1]);
@@ -181,5 +185,25 @@ mod tests {
             c[i * 4] = 200;
         }
         assert!(!is_frame_settled(&a, &c));
+    }
+
+    #[test]
+    fn unknown_rows_never_falsely_match_or_trigger_end_of_list() {
+        let unk_row = || {
+            let sigs: Vec<_> = (0..6)
+                .map(|_| CellRowSignature {
+                    asset_id: UNKNOWN_ASSET_ID.to_owned(),
+                    level: None,
+                    is_locked: true,
+                })
+                .collect();
+            let items: Vec<_> = (0..6).map(|i| format!("u{i}")).collect();
+            (sigs, items)
+        };
+        assert_eq!(row_lcs_similarity(&unk_row().0, &unk_row().0), 0.0);
+        let mut dedup = ScrollDeduplicator::new();
+        assert_eq!(dedup.merge_screen(vec![unk_row()]), 1);
+        assert_eq!(dedup.merge_screen(vec![unk_row()]), 1);
+        assert!(!dedup.is_at_end());
     }
 }

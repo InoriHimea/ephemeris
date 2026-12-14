@@ -10,8 +10,9 @@ use serde::{Deserialize, Serialize};
 /// Canonical FGO CN warehouse grid viewport on `1920x1080` calibrated against live FGO CN frames
 /// (clears left sidebar buttons at `x < 110` and right scrollbar at `x > 1796`, 6-col pitch = 281px).
 pub const FGO_GRID_VIEWPORT: LogicalRect = LogicalRect::new(110.0, 277.0, 1686.0, 778.0);
-/// Maximum allowed vertical clipping ratio before a partial row is discarded (`12%`).
-pub const MAX_ROW_CLIP_RATIO: f32 = 0.12;
+/// Maximum allowed vertical clipping ratio before a partial row is discarded (`6%` of row pitch,
+/// ensuring clipped top/bottom cards after arbitrary scrolling never distort portrait aspect ratio).
+pub const MAX_ROW_CLIP_RATIO: f32 = 0.06;
 /// Nominal slot aspect ratio (`pitch_h / pitch_w = 300 / 281 ≈ 1.068`).
 pub const CARD_ASPECT_H_OVER_W: f32 = 300.0 / 281.0;
 
@@ -71,9 +72,11 @@ impl GridSegmenter {
             ));
         }
 
-        // 1. Compute horizontal (vertical-edge) Sobel projection along X and Y
+        // 1. Compute horizontal (vertical-edge) Sobel projections along X and Y, plus per-row
+        //    vertical-edge energy (`row_gx`), which collapses to near-zero inside inter-row gaps.
         let mut proj_x = vec![0.0f32; vw as usize];
         let mut proj_y = vec![0.0f32; vh as usize];
+        let mut row_gx = vec![0.0f32; vh as usize];
 
         for ry in 1..(vh - 1) {
             let y = vy + ry;
@@ -85,6 +88,7 @@ impl GridSegmenter {
                     (luma_at(rgba, frame_w, x, y + 1) - luma_at(rgba, frame_w, x, y - 1)).abs();
                 proj_x[rx as usize] += gx;
                 proj_y[ry as usize] += gy;
+                row_gx[ry as usize] += gx;
             }
         }
 
@@ -128,8 +132,8 @@ impl GridSegmenter {
         let cell_w = viewport.width / best_cols as f32;
         let nominal_cell_h = cell_w * CARD_ASPECT_H_OVER_W;
 
-        // 3. Detect row bands via Y-axis Sobel projection + aspect-ratio pitch
-        let row_spans = detect_row_spans(&proj_y, nominal_cell_h);
+        // 3. Detect row bands via scroll-invariant inter-row gap & border phase detection
+        let row_spans = detect_row_spans(&proj_y, &row_gx, nominal_cell_h);
         let min_valid_h = nominal_cell_h * (1.0 - MAX_ROW_CLIP_RATIO);
 
         let mut complete_rows = Vec::new();
@@ -192,29 +196,45 @@ impl GridSegmenter {
     }
 }
 
-/// Detects row vertical intervals `[y0, y1)` within the viewport using row pitch & edge energy.
-fn detect_row_spans(proj_y: &[f32], nominal_row_h: f32) -> Vec<(usize, usize)> {
+/// Detects row vertical intervals `[y0, y1)` within the viewport regardless of arbitrary vertical
+/// scroll offset. Uses normalized per-boundary scoring so 2-hit and 3-hit phases are comparable:
+/// vertical card borders (`row_gx`) collapse inside inter-row gaps while horizontal card borders
+/// (`proj_y`) peak immediately adjacent to the gap.
+fn detect_row_spans(proj_y: &[f32], row_gx: &[f32], nominal_row_h: f32) -> Vec<(usize, usize)> {
     let vh = proj_y.len();
     let pitch = nominal_row_h.round().max(16.0) as usize;
+    let border_search = ((pitch as f32 * 0.075).round() as usize).clamp(4, 24);
 
-    // Locate phase offset `phase ∈ [0, pitch)` maximizing horizontal border energy
     let mut best_phase = 0usize;
-    let mut best_energy = f32::NEG_INFINITY;
+    let mut best_score = f32::NEG_INFINITY;
     for phase in 0..pitch.min(vh) {
-        let mut energy = 0.0f32;
+        let mut gx_gap_sum = 0.0f32;
+        let mut gy_border_sum = 0.0f32;
+        let mut hits = 0usize;
         let mut y = phase;
-        let mut hits = 0;
         while y < vh {
-            let lo = y.saturating_sub(2);
-            let hi = (y + 2).min(vh - 1);
-            let peak = proj_y[lo..=hi].iter().copied().fold(0.0f32, f32::max);
-            energy += peak;
+            let lo = y.saturating_sub(2).max(1);
+            let hi = (y + 2).min(vh.saturating_sub(2));
+            if hi >= lo {
+                let gap_mean = row_gx[lo..=hi].iter().sum::<f32>() / (hi - lo + 1) as f32;
+                gx_gap_sum += gap_mean;
+            }
+            let blo = y.saturating_sub(border_search).max(1);
+            let bhi = (y + border_search).min(vh.saturating_sub(2));
+            if bhi >= blo {
+                let border_peak = proj_y[blo..=bhi].iter().copied().fold(0.0f32, f32::max);
+                gy_border_sum += border_peak;
+            }
             hits += 1;
             y += pitch;
         }
-        if hits > 0 && energy > best_energy {
-            best_energy = energy;
-            best_phase = phase;
+        if hits > 0 {
+            let hits_f = hits as f32;
+            let score = -(gx_gap_sum / hits_f) + 0.15 * (gy_border_sum / hits_f);
+            if score > best_score {
+                best_score = score;
+                best_phase = phase;
+            }
         }
     }
 
@@ -267,7 +287,7 @@ fn estimate_slot_x_insets(proj_x: &[f32], cols: usize, cell_w: f32) -> (f32, f32
 
 fn estimate_slot_y_insets(proj_y: &[f32], ry0: usize, ry1: usize) -> (f32, f32) {
     let h = ry1.saturating_sub(ry0);
-    let max_inset = ((h as f32 * 0.085).round() as usize).max(1);
+    let max_inset = ((h as f32 * 0.075).round() as usize).max(1);
     let mut best_t = 0usize;
     let mut best_t_val = f32::NEG_INFINITY;
     let mut best_b = 0usize;
@@ -374,5 +394,27 @@ mod tests {
         assert_eq!(seg8.layout.cols, 8);
         assert_eq!(seg8.layout.rows, 3);
         assert_eq!(seg8.layout.dropped_partial_rows, 1);
+    }
+
+    #[test]
+    fn segments_arbitrarily_scrolled_grid_without_phase_drift() {
+        let pitch = (FGO_GRID_VIEWPORT.width / 6.0) * CARD_ASPECT_H_OVER_W;
+        for clip in [0u32, 45, 110, 190, 260] {
+            let frame = draw_synthetic_grid(6, clip);
+            let seg = GridSegmenter::segment_frame(&frame, 1920, 1080, FGO_GRID_VIEWPORT).unwrap();
+            assert_eq!(seg.layout.cols, 6);
+            assert!(seg.layout.rows >= 1);
+            let first = &seg.cells[0];
+            let expected_y =
+                FGO_GRID_VIEWPORT.y + ((pitch.round() as u32 - clip) % pitch.round() as u32) as f32;
+            let diff = ((first.bounds.y - expected_y).abs())
+                .min((first.bounds.y - (expected_y + pitch)).abs())
+                .min((first.bounds.y - FGO_GRID_VIEWPORT.y).abs());
+            assert!(
+                diff <= 8.0,
+                "scrolled clip={clip}: card top y={} drifted from expected={expected_y} (diff={diff})",
+                first.bounds.y
+            );
+        }
     }
 }

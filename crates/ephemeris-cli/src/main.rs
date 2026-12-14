@@ -121,7 +121,7 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         scroll: bool,
         /// Maximum pages to scan when `--scroll` is enabled.
-        #[arg(long, default_value_t = 40)]
+        #[arg(long, default_value_t = 150)]
         max_pages: u32,
         /// Optional `.ephpack` path override.
         #[arg(long)]

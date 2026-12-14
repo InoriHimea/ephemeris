@@ -176,6 +176,39 @@ impl SessionManager {
         Ok(session.summary())
     }
 
+    /// Marks an active session as cleanly completed (`100%`), releasing its device lock immediately.
+    pub fn complete_session(
+        &mut self,
+        id: &SessionId,
+        step: impl Into<String>,
+    ) -> Option<SessionSummary> {
+        let session = self.sessions.get_mut(id)?;
+        if !session.is_active() {
+            return None;
+        }
+        session.state = SessionState::Completed;
+        session.current_step = step.into();
+        session.progress_pct = 100;
+        session.preview_ring = None;
+        Some(session.summary())
+    }
+
+    /// Marks an active session as failed, recording the error step and releasing its device lock.
+    pub fn fail_session(
+        &mut self,
+        id: &SessionId,
+        step: impl Into<String>,
+    ) -> Option<SessionSummary> {
+        let session = self.sessions.get_mut(id)?;
+        if !session.is_active() {
+            return None;
+        }
+        session.state = SessionState::Failed;
+        session.current_step = step.into();
+        session.preview_ring = None;
+        Some(session.summary())
+    }
+
     /// Freezes and stops every active session immediately (bound to `F12` global panic stop).
     pub fn panic_stop_all(&mut self, reason: &str) -> Vec<SessionId> {
         let mut affected = Vec::new();
