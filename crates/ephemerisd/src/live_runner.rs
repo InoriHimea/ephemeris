@@ -2375,6 +2375,7 @@ where
     } else {
         0
     };
+    let mut container_known_empty = false;
     if params.auto_navigate {
         match ensure_target_container_and_tab(
             driver,
