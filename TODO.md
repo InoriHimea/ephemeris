@@ -29,7 +29,7 @@
   - **发布步骤**（用户确认「推送到 CI 构建」）：先推 `main` 并确认 `Run Windows Clippy & workspace tests` 变绿，再单独推注解 tag `v1.0.0-rc.20` 触发 Release。
   - **剩余未完成**：
     - [x] CI 验证（main `acd4ac1`）：Linux `CI - Linux Core` 与 Windows `CI - Windows x64 Build & Release`（含 `Run Windows Clippy & workspace tests`）均 success；GitHub Actions run 49497198318 / 49497198352。
-    - [ ] `v1.0.0-rc.20` 注解 tag 已推（run 49498560889 进行中）；待 `Build Windows x64` job 绿色并在 GitHub Releases 确认 ZIP 已产出。
+    - [x] `v1.0.0-rc.20` 注解 tag 已推，Release CI `CI - Windows x64 Build & Release` run 49498560889 success；GitHub Releases `v1.0.0-rc.20` 已发布（非 draft，2026-12-15T08:40:06Z）：`ephemeris-v1.0.0-rc.20-windows-x64.zip`（51,140,082 bytes）+ `.sha256`。
     - [ ] 验收-2 实机：从「游戏公告」/主界面/子页面点击盘点，确认自动关闭弹层并导航进仓库（需本人用 rc.20 包实测）。
     - [ ] 验收-3 实机：筛选仍未做坐标校准；rc.20 实测若仍失败，取 `~/.ephemeris/filter_debug/` 文件定位（探针位置错还是阈值错）。
     - [ ] 验收-1 识别：**已做离线归类（2026-12-15，rc.18 导出 `acc-main_1797314864790.json`，1469 条 / unknown 80 = 5.4%）**：
