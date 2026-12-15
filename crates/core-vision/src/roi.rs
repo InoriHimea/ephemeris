@@ -1007,8 +1007,8 @@ mod tests {
         let blue = [64u8, 117, 206, 255];
         // Dark-blue modal body (matches live `is_bg`: r<105 g<120 b<155).
         let mut frame = vec![0u8; 1920 * 1080 * 4];
-        for px in frame.chunks_exact_mut(4) {
-            px.copy_from_slice(&[38, 60, 90, 255]);
+        for i in 0..(1920 * 1080) {
+            frame[i * 4..i * 4 + 4].copy_from_slice(&[38, 60, 90, 255]);
         }
         // 3-button `种类` row at y=320..400 (button spans cover probe x=545 / 860 / 1175).
         paint(&mut frame, 504, 320, 276, 80, blue);
