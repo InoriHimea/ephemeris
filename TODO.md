@@ -44,7 +44,7 @@
     - [x] 筛选滚动改为「弹窗内容区每轮 250px 拖动（实测内容位移 ≈190px、无惯性）+ 每轮重新定位」；最多 12 轮；滑块不动视为到底，反向一次。
     - [x] `find_filter_kind_row_y` 不改：新帧（`种类` y=583/395）与旧帧均正确命中，职阶/副属性等行不误判。
     - [x] 筛选 fail-closed：要求筛选但画面不是仓库、弹窗打不开、找不到「种类」行、按钮采样失败、勾选后校验不符 → 点「取消」并 `bail!`，批量盘点整段中止（`server.rs` 批量循环遇 `Err` 即停，不写快照）。
-    - [ ] CI 验证（本机不能编译）：推 `main` 等 Linux/Windows 两套变绿后打 `v1.0.0-rc.22` tag。
+    - [x] CI 验证：main `bec24ec` Linux Core 49569246000 / Windows 49569246114 均 success；注解 tag `v1.0.0-rc.22` 已推，Release run 49572538456 success；GitHub Releases `v1.0.0-rc.22` 已发布（非 draft，2026-12-15T15:18:01Z）：`ephemeris-v1.0.0-rc.22-windows-x64.zip`（51,137,597 bytes）+ `.sha256`。
     - [ ] 实机复验（本人）：保管室从者阶段筛选生效并给出真实从者数；整库重扫后看 5 阶段是否全部完成。
   - **rc.21 发布**：main `e60b17a` 两套 CI（Linux Core 49525085883 / Windows 49525086036）success；tag `v1.0.0-rc.21` Release run 49526663157 success；GitHub Releases 已发布 `ephemeris-v1.0.0-rc.21-windows-x64.zip`（51,137,714 bytes）+ `.sha256`。过程中 CI 抓到并已修复一处 clippy（`chunks_exact_to_as_chunks`，测试代码）。
   - **待本人实机验 rc.21**：[ ] 从公告/子页面发起盘点能自动关多张公告并进入仓库；[ ] 筛选打开后「种类」行直接命中并勾选「仅从者」；[ ] 整库重扫统计 `__unknown__` 比率（对比 rc.18 的 5.4%）。若仍失败，取 `~/.ephemeris/filter_debug/` 与日志 `[filter]`/`[nav]` 行。
