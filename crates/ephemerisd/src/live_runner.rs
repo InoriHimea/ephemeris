@@ -69,6 +69,9 @@ const PT_FILTER_KIND_EXP: LogicalPoint = LogicalPoint::new(960.0, 674.0);
 const PT_FILTER_KIND_FOU: LogicalPoint = LogicalPoint::new(1278.0, 674.0);
 const PT_FILTER_CANCEL: LogicalPoint = LogicalPoint::new(1229.0, 951.0);
 const PT_FILTER_CONFIRM: LogicalPoint = LogicalPoint::new(1581.0, 951.0);
+/// Max content-drag rounds used to bring the `种类` row of the `筛选设定` modal into view
+/// (the longest list, measured 2026-12-15, needs 8 rounds from the top).
+const MAX_FILTER_SCROLL_ROUNDS: u32 = 12;
 
 #[allow(clippy::type_complexity)]
 static PACK_CACHE: OnceLock<Mutex<HashMap<PathBuf, (u64, u64, Arc<LoadedFeaturePack>)>>> =
@@ -1812,11 +1815,11 @@ where
         init_state,
         FgoUiScreenState::Inventory { .. } | FgoUiScreenState::SecondArchive { .. }
     ) {
-        log_warn(
+        log_error(
             "filter",
-            format!("跳过游戏内筛选：当前画面不是仓库列表 ({init_state:?})"),
+            format!("已要求游戏内筛选，但当前画面不是仓库列表 ({init_state:?})；中止本阶段（未扫描、未写入账本）"),
         );
-        return Ok(());
+        anyhow::bail!("in-game filter requested on a non-warehouse screen ({init_state:?})");
     }
 
     on_progress("filter:打开游戏内「筛选」并设为仅从者".to_owned(), 3);
@@ -1865,8 +1868,11 @@ where
         );
     }
     if !opened {
-        log_warn("filter", "未能打开筛选设定弹窗，跳过本次筛选操作");
-        return Ok(());
+        log_error(
+            "filter",
+            "未能打开筛选设定弹窗；中止本阶段（未应用筛选、未扫描、未写入账本）",
+        );
+        anyhow::bail!("in-game filter dialog did not open");
     }
 
     // NOTE: do NOT pre-scroll after opening. On live 2026-12-15 frames the dialog opens with the
@@ -1880,6 +1886,20 @@ where
     // - The full-height button band is `>= 64px` tall; interior drags move the thumb only ~24px
     //   per 300px drag (rubber-band), so scrolling MUST be driven by measured thumb deltas,
     //   not fixed interior drags.
+    // A located `种类` row counts as ready only when all three kind buttons sample as white/blue.
+    let row_ready_at = |frame: &RgbaFrame, ky: f32| -> bool {
+        (280.0..=780.0).contains(&ky)
+            && sample_filter_button_state(frame, LogicalPoint::new(PT_FILTER_KIND_SERVANT.x, ky))
+                .0
+                .is_some()
+            && sample_filter_button_state(frame, LogicalPoint::new(PT_FILTER_KIND_EXP.x, ky))
+                .0
+                .is_some()
+            && sample_filter_button_state(frame, LogicalPoint::new(PT_FILTER_KIND_FOU.x, ky))
+                .0
+                .is_some()
+    };
+
     // Step 1: check whether the row is already visible; do NOT scroll when it is.
     let mut scrolled = capture_norm().await?;
     let mut after_thumb = estimate_scrollbar_thumb_y_in_range(
@@ -1891,21 +1911,7 @@ where
         885,
     );
     let mut kind_y = find_filter_kind_row_y(&scrolled.data, scrolled.width, scrolled.height);
-    let mut row_ready = kind_y.is_some_and(|ky| {
-        (280.0..=780.0).contains(&ky)
-            && sample_filter_button_state(
-                &scrolled,
-                LogicalPoint::new(PT_FILTER_KIND_SERVANT.x, ky),
-            )
-            .0
-            .is_some()
-            && sample_filter_button_state(&scrolled, LogicalPoint::new(PT_FILTER_KIND_EXP.x, ky))
-                .0
-                .is_some()
-            && sample_filter_button_state(&scrolled, LogicalPoint::new(PT_FILTER_KIND_FOU.x, ky))
-                .0
-                .is_some()
-    });
+    let mut row_ready = kind_y.is_some_and(|ky| row_ready_at(&scrolled, ky));
     log_info(
         "filter",
         format!(
@@ -1914,9 +1920,12 @@ where
         ),
     );
 
-    // Step 2: if not visible, drive the modal scrollbar thumb itself in small measured steps
-    // (max 4 rounds). Dragging the thumb by its own position delta avoids the interior-drag
-    // rubber-band overshoot observed on live frames.
+    // Step 2: if not visible, step the modal CONTENT (not the scrollbar thumb) in small measured
+    // drags and re-detect after every step.
+    // Field-measured 2026-12-15 (rc.21, 灵基保管室): the dialog may open at the list top
+    // (`稀有度` / `职阶`, thumb ≈ 205) and a thumb drag only ever lands on either end (205 or 480),
+    // skipping the `种类` row that sits between them (found at thumb ≈ 376..392). A 250px
+    // hold-terminated content drag moves the list ≈ 190px (thumb ≈ +16) with no inertia.
     if !row_ready {
         dump_filter_debug_frame(
             data_root,
@@ -1927,59 +1936,32 @@ where
                 kind_y.map(|y| y.round())
             ),
         );
-        for round in 0..4u32 {
+        const KIND_THUMB_CENTER: f32 = 384.0;
+        let mut go_down = after_thumb.is_none_or(|ty| ty < KIND_THUMB_CENTER);
+        let mut reversed = false;
+        let mut prev_thumb = after_thumb;
+        for round in 0..MAX_FILTER_SCROLL_ROUNDS {
             if is_cancelled() {
                 anyhow::bail!("filter cancelled by stop/panic-stop");
             }
-            let Some(ty) = after_thumb else {
-                log_warn(
-                    "filter",
-                    format!("第 {round}/4 轮未读取到弹窗滚动条 thumb，尝试在弹窗内小幅下滚"),
-                );
-                driver
-                    .swipe(
-                        LogicalPoint::new(960.0, 560.0),
-                        LogicalPoint::new(960.0, 500.0),
-                        SwipeOptions {
-                            duration_ms: 360,
-                            end_hold_ms: 140,
-                            steps: 14,
-                        },
-                    )
-                    .await?;
-                if wait_for_settle {
-                    tokio::time::sleep(Duration::from_millis(450)).await;
-                }
-                scrolled = capture_norm().await?;
-                after_thumb = estimate_scrollbar_thumb_y_in_range(
-                    &scrolled.data,
-                    scrolled.width,
-                    scrolled.height,
-                    1706,
-                    145,
-                    885,
-                );
-                continue;
-            };
-            // Field-verified thumb→content map (2026-12-15): thumb ≈ 156 = list top (`稀有度/职阶`),
-            // thumb ≈ 346..395 = `种类` row visible (dialog default), thumb ≈ 446 = effect-checkbox list.
-            // A requested thumb drag lands at ~0.83x (346 -> 256 requested, landed 271), so overshoot
-            // the aim by 1/0.83 to converge on the target band in one or two rounds.
-            const KIND_THUMB_TARGET: f32 = 340.0;
-            let go_down = ty < KIND_THUMB_TARGET;
-            let drag_from = ty.clamp(150.0, 520.0);
-            let drag_to = (KIND_THUMB_TARGET + (KIND_THUMB_TARGET - ty) / 0.83).clamp(150.0, 520.0);
             log_info(
                 "filter",
                 format!(
-                    "第 {round}/4 轮拖动弹窗滚动条 thumb {drag_from:.0}->{drag_to:.0} (目标={KIND_THUMB_TARGET}, 方向={})",
+                    "第 {}/{} 轮在弹窗内容区拖动 (方向={})",
+                    round + 1,
+                    MAX_FILTER_SCROLL_ROUNDS,
                     if go_down { "向下" } else { "向上" }
                 ),
             );
+            let (drag_from, drag_to) = if go_down {
+                (760.0, 510.0)
+            } else {
+                (510.0, 760.0)
+            };
             driver
                 .swipe(
-                    LogicalPoint::new(1706.0, drag_from),
-                    LogicalPoint::new(1706.0, drag_to),
+                    LogicalPoint::new(960.0, drag_from),
+                    LogicalPoint::new(960.0, drag_to),
                     SwipeOptions {
                         duration_ms: 360,
                         end_hold_ms: 180,
@@ -2000,31 +1982,13 @@ where
                 885,
             );
             kind_y = find_filter_kind_row_y(&scrolled.data, scrolled.width, scrolled.height);
-            row_ready = kind_y.is_some_and(|ky| {
-                (280.0..=780.0).contains(&ky)
-                    && sample_filter_button_state(
-                        &scrolled,
-                        LogicalPoint::new(PT_FILTER_KIND_SERVANT.x, ky),
-                    )
-                    .0
-                    .is_some()
-                    && sample_filter_button_state(
-                        &scrolled,
-                        LogicalPoint::new(PT_FILTER_KIND_EXP.x, ky),
-                    )
-                    .0
-                    .is_some()
-                    && sample_filter_button_state(
-                        &scrolled,
-                        LogicalPoint::new(PT_FILTER_KIND_FOU.x, ky),
-                    )
-                    .0
-                    .is_some()
-            });
+            row_ready = kind_y.is_some_and(|ky| row_ready_at(&scrolled, ky));
             log_info(
                 "filter",
                 format!(
-                    "第 {round}/4 轮后: thumb={after_thumb:?} kind_y={:?} ready={row_ready}",
+                    "第 {}/{} 轮后: thumb={after_thumb:?} kind_y={:?} ready={row_ready}",
+                    round + 1,
+                    MAX_FILTER_SCROLL_ROUNDS,
                     kind_y.map(|y| y.round())
                 ),
             );
@@ -2040,17 +2004,83 @@ where
                     kind_y.map(|y| y.round())
                 ),
             );
+            // An unmoved thumb means the list hit that end: reverse once, then give up.
+            let moved = match (prev_thumb, after_thumb) {
+                (Some(before), Some(now)) => (before - now).abs() > 3.0,
+                _ => true,
+            };
+            prev_thumb = after_thumb;
+            if moved {
+                continue;
+            }
+            if reversed {
+                break;
+            }
+            reversed = true;
+            go_down = !go_down;
+            log_warn(
+                "filter",
+                format!(
+                    "弹窗列表已到{}端仍未见到「种类」行，反向继续",
+                    if go_down { "上" } else { "下" }
+                ),
+            );
         }
     }
 
-    let mut kind_y = kind_y.unwrap_or(PT_FILTER_KIND_SERVANT.y);
-    let mut pt_svt = LogicalPoint::new(PT_FILTER_KIND_SERVANT.x, kind_y);
-    let mut pt_exp = LogicalPoint::new(PT_FILTER_KIND_EXP.x, kind_y);
-    let mut pt_fou = LogicalPoint::new(PT_FILTER_KIND_FOU.x, kind_y);
+    // The `种类` row must be located on screen before anything is toggled: never tap a guessed `y`.
+    if !row_ready && wait_for_settle && *ai_budget > 0 {
+        let recovered = execute_bounded_ai_recovery(
+            driver,
+            data_root,
+            ai_budget,
+            &scrolled,
+            AiRecoveryScope::FilterDialog,
+            FgoUiScreenState::FilterDialog,
+            "在筛选设定弹窗中滑动使「种类（从者 / 经验值 / 芙芙）」三个按钮居中可见",
+            &format!("规则滚动后 thumb={after_thumb:?} 仍未定位到「种类」行",),
+            wait_for_settle,
+        )
+        .await?;
+        if recovered {
+            scrolled = capture_norm().await?;
+            kind_y = find_filter_kind_row_y(&scrolled.data, scrolled.width, scrolled.height);
+            row_ready = kind_y.is_some_and(|ky| row_ready_at(&scrolled, ky));
+            log_info(
+                "filter",
+                format!(
+                    "AI 纠偏后重检: kind_y={:?} ready={row_ready}",
+                    kind_y.map(|y| y.round())
+                ),
+            );
+        }
+    }
+    if !row_ready {
+        dump_filter_debug_frame(
+            data_root,
+            "kind_not_found",
+            &scrolled,
+            &format!("thumb={after_thumb:?} kind_y={kind_y:?} ready=false"),
+        );
+        log_error(
+            "filter",
+            "筛选设定弹窗内未能定位「种类」行，已点击「取消」并中止本阶段（未应用筛选、未扫描、未写入账本）",
+        );
+        driver.tap(PT_FILTER_CANCEL, tap_hold).await?;
+        anyhow::bail!(
+            "in-game filter could not locate the `种类` row; stage aborted without scanning"
+        );
+    }
+    let Some(kind_y) = kind_y else {
+        unreachable!("row_ready implies a located `种类` row");
+    };
+    let pt_svt = LogicalPoint::new(PT_FILTER_KIND_SERVANT.x, kind_y);
+    let pt_exp = LogicalPoint::new(PT_FILTER_KIND_EXP.x, kind_y);
+    let pt_fou = LogicalPoint::new(PT_FILTER_KIND_FOU.x, kind_y);
 
-    let (mut svt_sel, mut svt_rgb) = sample_filter_button_state(&scrolled, pt_svt);
-    let (mut exp_sel, mut exp_rgb) = sample_filter_button_state(&scrolled, pt_exp);
-    let (mut fou_sel, mut fou_rgb) = sample_filter_button_state(&scrolled, pt_fou);
+    let (svt_sel, svt_rgb) = sample_filter_button_state(&scrolled, pt_svt);
+    let (exp_sel, exp_rgb) = sample_filter_button_state(&scrolled, pt_exp);
+    let (fou_sel, fou_rgb) = sample_filter_button_state(&scrolled, pt_fou);
     log_info(
         "filter",
         format!(
@@ -2059,109 +2089,79 @@ where
         ),
     );
 
-    // If deterministic scrollbar + swipe still didn't expose `种类`, consult the bounded AI Advisor
-    // inside `FilterDialog` bounds once to recover scroll position before falling back to `取消`.
-    if (svt_sel.is_none() || exp_sel.is_none() || fou_sel.is_none())
-        && wait_for_settle
-        && *ai_budget > 0
-        && execute_bounded_ai_recovery(
-            driver,
+    // `row_ready` guarantees all three kind buttons sampled as white/blue above.
+    let (Some(svt_on), Some(exp_on), Some(fou_on)) = (svt_sel, exp_sel, fou_sel) else {
+        dump_filter_debug_frame(
             data_root,
-            ai_budget,
+            "kind_unsampled",
             &scrolled,
-            AiRecoveryScope::FilterDialog,
-            FgoUiScreenState::FilterDialog,
-            "在筛选设定弹窗中滑动使「种类（从者 / 经验值 / 芙芙）」三个按钮居中可见",
-            &format!(
-                "规则滑动后 thumb={after_thumb:?} kind_y={kind_y:.1}，种类采样未命中白/蓝按钮 (svt={svt_rgb:?}, exp={exp_rgb:?}, fou={fou_rgb:?})"
-            ),
-            wait_for_settle,
-        )
-        .await?
-    {
-        scrolled = capture_norm().await?;
-        kind_y = find_filter_kind_row_y(&scrolled.data, scrolled.width, scrolled.height)
-            .unwrap_or(PT_FILTER_KIND_SERVANT.y);
-        pt_svt = LogicalPoint::new(PT_FILTER_KIND_SERVANT.x, kind_y);
-        pt_exp = LogicalPoint::new(PT_FILTER_KIND_EXP.x, kind_y);
-        pt_fou = LogicalPoint::new(PT_FILTER_KIND_FOU.x, kind_y);
-        let r1 = sample_filter_button_state(&scrolled, pt_svt);
-        let r2 = sample_filter_button_state(&scrolled, pt_exp);
-        let r3 = sample_filter_button_state(&scrolled, pt_fou);
-        svt_sel = r1.0;
-        svt_rgb = r1.1;
-        exp_sel = r2.0;
-        exp_rgb = r2.1;
-        fou_sel = r3.0;
-        fou_rgb = r3.1;
-        log_info(
-            "filter",
-            format!(
-                "AI 纠偏后种类行重采 (kind_y={kind_y:.1}): 从者={svt_sel:?} rgb={svt_rgb:?} · 经验值={exp_sel:?} rgb={exp_rgb:?} · 芙芙={fou_sel:?} rgb={fou_rgb:?}"
-            ),
+            &format!("kind_y={kind_y:.1} svt={svt_rgb:?} exp={exp_rgb:?} fou={fou_rgb:?}"),
         );
-    }
-
-    // Only toggle if all 3 buttons are clearly recognized as white/blue (fail-safe against UI shifts)
-    if let (Some(svt_on), Some(exp_on), Some(fou_on)) = (svt_sel, exp_sel, fou_sel) {
-        if !svt_on {
-            log_info(
-                "filter",
-                format!("勾选「从者」 ({:.0}, {:.0})", pt_svt.x, pt_svt.y),
-            );
-            driver.tap(pt_svt, tap_hold).await?;
-            if wait_for_settle {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        }
-        if exp_on {
-            log_info(
-                "filter",
-                format!("取消勾选「经验值」 ({:.0}, {:.0})", pt_exp.x, pt_exp.y),
-            );
-            driver.tap(pt_exp, tap_hold).await?;
-            if wait_for_settle {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        }
-        if fou_on {
-            log_info(
-                "filter",
-                format!("取消勾选「芙芙」 ({:.0}, {:.0})", pt_fou.x, pt_fou.y),
-            );
-            driver.tap(pt_fou, tap_hold).await?;
-            if wait_for_settle {
-                tokio::time::sleep(Duration::from_millis(240)).await;
-            }
-        }
-        if wait_for_settle {
-            let verify_frame = capture_norm().await?;
-            let (v1, _) = sample_filter_button_state(&verify_frame, pt_svt);
-            let (v2, _) = sample_filter_button_state(&verify_frame, pt_exp);
-            let (v3, _) = sample_filter_button_state(&verify_frame, pt_fou);
-            log_info(
-                "filter",
-                format!("筛选点击后校验: 从者={v1:?} · 经验值={v2:?} · 芙芙={v3:?}"),
-            );
-        }
-        log_info(
+        log_error(
             "filter",
-            format!(
-                "点击筛选「决定」({:.0}, {:.0}) 生效并关闭弹窗",
-                PT_FILTER_CONFIRM.x, PT_FILTER_CONFIRM.y
-            ),
-        );
-        driver.tap(PT_FILTER_CONFIRM, tap_hold).await?;
-    } else {
-        log_warn(
-            "filter",
-            format!(
-                "种类按钮颜色未全部匹配白/蓝，安全取消并点击「取消」({:.0}, {:.0}) 关闭弹窗",
-                PT_FILTER_CANCEL.x, PT_FILTER_CANCEL.y
-            ),
+            "「种类」行按钮颜色未全部匹配白/蓝；已点击「取消」并中止本阶段（未应用筛选、未扫描、未写入账本）",
         );
         driver.tap(PT_FILTER_CANCEL, tap_hold).await?;
+        anyhow::bail!(
+            "in-game filter `种类` buttons not all recognized; stage aborted without scanning"
+        );
+    };
+    if !svt_on {
+        log_info(
+            "filter",
+            format!("勾选「从者」 ({:.0}, {:.0})", pt_svt.x, pt_svt.y),
+        );
+        driver.tap(pt_svt, tap_hold).await?;
+        if wait_for_settle {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
+    if exp_on {
+        log_info(
+            "filter",
+            format!("取消勾选「经验值」 ({:.0}, {:.0})", pt_exp.x, pt_exp.y),
+        );
+        driver.tap(pt_exp, tap_hold).await?;
+        if wait_for_settle {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    if fou_on {
+        log_info(
+            "filter",
+            format!("取消勾选「芙芙」 ({:.0}, {:.0})", pt_fou.x, pt_fou.y),
+        );
+        driver.tap(pt_fou, tap_hold).await?;
+        if wait_for_settle {
+            tokio::time::sleep(Duration::from_millis(240)).await;
+        }
+    }
+    if wait_for_settle {
+        let verify_frame = capture_norm().await?;
+        let (v1, _) = sample_filter_button_state(&verify_frame, pt_svt);
+        let (v2, _) = sample_filter_button_state(&verify_frame, pt_exp);
+        let (v3, _) = sample_filter_button_state(&verify_frame, pt_fou);
+        log_info(
+            "filter",
+            format!("筛选点击后校验: 从者={v1:?} · 经验值={v2:?} · 芙芙={v3:?}"),
+        );
+        if v1 != Some(true) || v2 != Some(false) || v3 != Some(false) {
+            log_error(
+                "filter",
+                "筛选勾选后校验未得到「从者=选中, 经验值/芙芙=未选」；已点击「取消」并中止本阶段（未扫描、未写入账本）",
+            );
+            driver.tap(PT_FILTER_CANCEL, tap_hold).await?;
+            anyhow::bail!("in-game filter verification failed; stage aborted without scanning");
+        }
+    }
+    log_info(
+        "filter",
+        format!(
+            "点击筛选「决定」({:.0}, {:.0}) 生效并关闭弹窗",
+            PT_FILTER_CONFIRM.x, PT_FILTER_CONFIRM.y
+        ),
+    );
+    driver.tap(PT_FILTER_CONFIRM, tap_hold).await?;
 
     // Poll up to 2.0s for FilterDialog fade-out animation to finish cleanly
     let close_polls = if wait_for_settle { 9u32 } else { 1u32 };
