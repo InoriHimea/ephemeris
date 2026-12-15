@@ -31,6 +31,8 @@
     - [ ] 导航循环（已在 rc.21 修）：公告连发多张，rc.20 的 X 预算仅 3 次且中间夹返回点击，`SubPage ↔ Modal` 乒乓后超限。
     - [ ] 筛选（已在 rc.21 修，待实机验）：弹窗打开时「种类」行本已可见（thumb≈346，y 320–400），rc.20 无条件拖 thumb 把它推出视野；且 `find_filter_kind_row_y` 会把其他 3 按钮行误认为种类行。实测 thumb→内容映射：156=列表顶（稀有度/职阶）、346=种类、446=效果复选框区。
   - **rc.21 已含改动**：导航 X 关闭预算 3→8 且期间不点返回，步数 20→24；筛选改为「先检测，已就绪不滚动；否则按 thumb 目标 340（0.83 衰减补偿）最多 4 轮」；`find_filter_kind_row_y` 增加「下方紧跟双按钮行（宝具/持有技能）」判别（6 帧实测零误判）并补单测；删除失效常量；修复 `modal_norm` 不再读取的赋值。版本 `1.0.0-rc.21`。
+  - **rc.21 发布**：main `e60b17a` 两套 CI（Linux Core 49525085883 / Windows 49525086036）success；tag `v1.0.0-rc.21` Release run 49526663157 success；GitHub Releases 已发布 `ephemeris-v1.0.0-rc.21-windows-x64.zip`（51,137,714 bytes）+ `.sha256`。过程中 CI 抓到并已修复一处 clippy（`chunks_exact_to_as_chunks`，测试代码）。
+  - **待本人实机验 rc.21**：[ ] 从公告/子页面发起盘点能自动关多张公告并进入仓库；[ ] 筛选打开后「种类」行直接命中并勾选「仅从者」；[ ] 整库重扫统计 `__unknown__` 比率（对比 rc.18 的 5.4%）。若仍失败，取 `~/.ephemeris/filter_debug/` 与日志 `[filter]`/`[nav]` 行。
   - **环境备忘**：本机未装 Visual Studio C++ Build Tools（无 MSVC `link.exe`），`target/` 无历史产物，`rc.19` 包由 CI 构建；已将 stable 由 1.95.0 更新到 1.100.1（`rc.19` 要求 rustc 1.97）。本人选择**不在本机安装构建组件**，改走 CI 验证。
   - **发布步骤**（用户确认「推送到 CI 构建」）：先推 `main` 并确认 `Run Windows Clippy & workspace tests` 变绿，再单独推注解 tag `v1.0.0-rc.20` 触发 Release。
   - **剩余未完成**：
