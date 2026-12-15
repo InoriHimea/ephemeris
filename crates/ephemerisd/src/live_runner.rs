@@ -50,6 +50,7 @@ const SCROLLBAR_AT_TOP_MAX_Y: f32 = 295.0;
 
 /// Pixel-calibrated `1920x1080` FGO CN navigation & filter button coordinates.
 const PT_CLOSE_BACK: LogicalPoint = LogicalPoint::new(140.0, 58.0);
+const PT_BOTTOM_RIGHT_MENU: LogicalPoint = LogicalPoint::new(1778.0, 978.0);
 const PT_FORMATION_INVENTORY: LogicalPoint = LogicalPoint::new(1400.0, 709.0);
 const PT_FORMATION_SECOND_ARCHIVE: LogicalPoint = LogicalPoint::new(1380.0, 934.0);
 const PT_SA_SHOW_ARCHIVE_BTN: LogicalPoint = LogicalPoint::new(1730.0, 350.0);
@@ -60,7 +61,9 @@ const PT_TAB_CENTERS: [LogicalPoint; 3] = [
 ];
 const PT_FILTER_OPEN: LogicalPoint = LogicalPoint::new(1459.0, 196.0);
 const PT_FILTER_SCROLL_START: LogicalPoint = LogicalPoint::new(1706.0, 205.0);
-const PT_FILTER_SCROLL_END: LogicalPoint = LogicalPoint::new(1706.0, 370.0);
+/// Target Y=392 compensates for ~13px drag lag on MuMu/Android so the thumb lands around y=375..385,
+/// centering the `种类（从者/经验值/芙芙）` row cleanly around y=580..680 inside the modal.
+const PT_FILTER_SCROLL_END: LogicalPoint = LogicalPoint::new(1706.0, 392.0);
 const PT_FILTER_KIND_SERVANT: LogicalPoint = LogicalPoint::new(641.0, 674.0);
 const PT_FILTER_KIND_EXP: LogicalPoint = LogicalPoint::new(960.0, 674.0);
 const PT_FILTER_KIND_FOU: LogicalPoint = LogicalPoint::new(1278.0, 674.0);
@@ -132,11 +135,35 @@ impl LoadedFeaturePack {
             entry.display_name = localize_cn_display_name(&entry.asset_id, &entry.display_name);
         }
 
-        let records = decode_features_bin(
+        let mut records = decode_features_bin(
             raw_files
                 .get("features.bin")
                 .context("missing features.bin")?,
         )?;
+        // Exclude non-obtainable enemy bosses (`svt:99xxxxx`, e.g. Beast III/R) and battle-only
+        // transformation forms (`collection_no == 0`, e.g. `svt:2501500` Super Aoko, `svt:600710` Hyde)
+        // from runtime vision matching so they never cause `margin = 0.0` collisions with playable cards.
+        records.retain(|rec| {
+            let Some(entry) = catalog_vec.get(rec.asset_id_idx as usize) else {
+                return false;
+            };
+            if let Some(num_str) = entry.asset_id.strip_prefix("svt:") {
+                let col_no = entry
+                    .meta_json
+                    .get("collection_no")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1);
+                if col_no == 0 {
+                    return false;
+                }
+                if let Ok(id) = num_str.parse::<u32>() {
+                    if (9_900_000..10_000_000).contains(&id) {
+                        return false;
+                    }
+                }
+            }
+            true
+        });
         let asset_ids: Vec<String> = catalog_vec.iter().map(|c| c.asset_id.clone()).collect();
         let feature_index = FeatureIndex::new(asset_ids, records);
         let catalog = catalog_vec
@@ -302,7 +329,7 @@ pub fn localize_cn_display_name(asset_id: &str, raw_name: &str) -> String {
         "svt:2300400" => "杀生院祈荒〔MoonCancer〕".to_owned(),
         "svt:2500400" => "杨贵妃".to_owned(),
         "svt:2800900" => "幻想月姬".to_owned(),
-        _ => trimmed.to_owned(),
+        _ => trimmed.replace('\u{e000}', "♥"),
     }
 }
 
@@ -424,6 +451,10 @@ fn format_fgo_screen_state_label(state: FgoUiScreenState) -> String {
             tab_name(active_tab)
         ),
         FgoUiScreenState::FilterDialog => "筛选设定弹窗".to_owned(),
+        FgoUiScreenState::MenuDockOpen { .. } => "底部菜单栏（已展开）".to_owned(),
+        FgoUiScreenState::HubWithMenuButton => "主界面/功能页（含菜单入口）".to_owned(),
+        FgoUiScreenState::SubPageWithBackButton => "子界面（含返回按钮）".to_owned(),
+        FgoUiScreenState::LoadingTransition => "场景切换/加载过渡中".to_owned(),
         FgoUiScreenState::Unknown => "通用/未知界面".to_owned(),
     }
 }
@@ -461,31 +492,94 @@ fn make_ui_anchor_cell(
     }
 }
 
-/// Samples the upper-left interior of an FGO CN Filter modal option button (`从者`/`经验值`/`芙芙`).
-/// Returns `(Some(true), rgb)` if bright white selected, `(Some(false), rgb)` if blue unselected.
+/// Samples a `24x16` clean interior patch inside the left blank half of an FGO CN Filter modal
+/// option button (`从者` / `经验值` / `芙芙`) at vertical center `pt.y` (dodging centered Chinese
+/// text and top/bottom borders). Returns `(Some(true), rgb)` if white selected, `(Some(false), rgb)`
+/// if blue unselected.
 fn sample_filter_button_state(
     frame: &RgbaFrame,
     pt: LogicalPoint,
 ) -> (Option<bool>, (i32, i32, i32)) {
-    let sx = (pt.x - 100.0).round().clamp(0.0, 1919.0) as u32;
-    let sy = (pt.y - 30.0).round().clamp(0.0, 1079.0) as u32;
-    let idx = ((sy * frame.width + sx) * 4) as usize;
-    if idx + 2 >= frame.data.len() {
+    let cx = (pt.x - 95.0)
+        .round()
+        .clamp(12.0, (frame.width.saturating_sub(13)) as f32) as u32;
+    let cy =
+        pt.y.round()
+            .clamp(8.0, (frame.height.saturating_sub(9)) as f32) as u32;
+    let mut r_sum = 0i64;
+    let mut g_sum = 0i64;
+    let mut b_sum = 0i64;
+    let mut cnt = 0i64;
+    for y in cy.saturating_sub(8)..=(cy + 8).min(frame.height.saturating_sub(1)) {
+        for x in cx.saturating_sub(12)..=(cx + 12).min(frame.width.saturating_sub(1)) {
+            let idx = ((y * frame.width + x) * 4) as usize;
+            if idx + 2 < frame.data.len() {
+                r_sum += frame.data[idx] as i64;
+                g_sum += frame.data[idx + 1] as i64;
+                b_sum += frame.data[idx + 2] as i64;
+                cnt += 1;
+            }
+        }
+    }
+    if cnt == 0 {
         return (None, (0, 0, 0));
     }
-    let (r, g, b) = (
-        frame.data[idx] as i32,
-        frame.data[idx + 1] as i32,
-        frame.data[idx + 2] as i32,
-    );
-    let state = if r > 185 && g > 185 && b > 180 {
+    let r = (r_sum / cnt) as i32;
+    let g = (g_sum / cnt) as i32;
+    let b = (b_sum / cnt) as i32;
+    let state = if r > 180 && g > 180 && b > 175 && (r - b).abs() < 35 {
         Some(true)
-    } else if b - r > 45 {
+    } else if b - r > 40 && b > 120 {
         Some(false)
     } else {
         None
     };
     (state, (r, g, b))
+}
+
+/// Detects empty trailing dark-blue background slots on the final partially-filled row of an FGO CN
+/// warehouse list (e.g. `247` items on 6 cols leaves 5 empty translucent dark-blue slots).
+fn is_empty_fgo_grid_slot(rgba_128x140: &[u8]) -> bool {
+    let expected = (CARD_NORM_WIDTH * CARD_NORM_HEIGHT * 4) as usize;
+    if rgba_128x140.len() != expected {
+        return false;
+    }
+    let mut sum = [0.0f64; 3];
+    let mut sum_sq = [0.0f64; 3];
+    let mut bright_px = 0usize;
+    let mut total = 0usize;
+    for y in (8..132u32).step_by(2) {
+        for x in (8..120u32).step_by(2) {
+            let idx = ((y * CARD_NORM_WIDTH + x) * 4) as usize;
+            let r = rgba_128x140[idx] as f64;
+            let g = rgba_128x140[idx + 1] as f64;
+            let b = rgba_128x140[idx + 2] as f64;
+            sum[0] += r;
+            sum[1] += g;
+            sum[2] += b;
+            sum_sq[0] += r * r;
+            sum_sq[1] += g * g;
+            sum_sq[2] += b * b;
+            if 0.299 * r + 0.587 * g + 0.114 * b > 175.0 {
+                bright_px += 1;
+            }
+            total += 1;
+        }
+    }
+    if total == 0 {
+        return false;
+    }
+    let n = total as f64;
+    let mr = sum[0] / n;
+    let mg = sum[1] / n;
+    let mb = sum[2] / n;
+    let std_r = (sum_sq[0] / n - mr * mr).max(0.0).sqrt();
+    let std_g = (sum_sq[1] / n - mg * mg).max(0.0).sqrt();
+    let std_b = (sum_sq[2] / n - mb * mb).max(0.0).sqrt();
+    let max_std = std_r.max(std_g).max(std_b);
+    let bright_ratio = bright_px as f64 / n;
+    // Empty FGO slot: smooth dark/slate blue background with no bright card border or artwork
+    max_std < 20.0 && bright_ratio < 0.02 && mb + 8.0 >= mr && mr < 120.0
 }
 
 fn analyze_rgba_frame(
@@ -500,11 +594,17 @@ fn analyze_rgba_frame(
     let screen_state = detect_fgo_screen_state(&norm.data, norm.width, norm.height);
     let screen_state_label = format_fgo_screen_state_label(screen_state);
 
-    // Scene-aware ROI display: on non-grid UI screens (`FormationMenu`, `FilterDialog`), show the
-    // actual calibrated interactive UI anchors instead of running card grid segmentation over menus.
+    // Scene-aware ROI display: on non-grid UI screens (`FormationMenu`, `FilterDialog`, `MenuDockOpen`,
+    // `HubWithMenuButton`, `SubPageWithBackButton`, `LoadingTransition`), show calibrated interactive
+    // UI anchors instead of running card grid segmentation over menus/transitions.
     if matches!(
         screen_state,
-        FgoUiScreenState::FormationMenu | FgoUiScreenState::FilterDialog
+        FgoUiScreenState::FormationMenu
+            | FgoUiScreenState::FilterDialog
+            | FgoUiScreenState::MenuDockOpen { .. }
+            | FgoUiScreenState::HubWithMenuButton
+            | FgoUiScreenState::SubPageWithBackButton
+            | FgoUiScreenState::LoadingTransition
     ) {
         let mut anchors: Vec<InspectedCellSummary> = Vec::new();
         let mut overlay = render_overlay.then(|| norm.clone());
@@ -591,27 +691,29 @@ fn analyze_rgba_frame(
                         LogicalRect::new(1682.0, (ty - 46.0).clamp(145.0, 800.0), 48.0, 92.0),
                         false,
                     ));
-                    if (335.0..=430.0).contains(&ty) {
-                        let kind_y = find_filter_kind_row_y(&norm.data, norm.width, norm.height)
-                            .unwrap_or(PT_FILTER_KIND_SERVANT.y);
-                        for (id, label, cx) in [
-                            ("kind_servant", "种类:从者", PT_FILTER_KIND_SERVANT.x),
-                            ("kind_exp", "种类:经验值", PT_FILTER_KIND_EXP.x),
-                            ("kind_fou", "种类:芙芙", PT_FILTER_KIND_FOU.x),
-                        ] {
-                            let pt = LogicalPoint::new(cx, kind_y);
-                            let (sel_opt, _) = sample_filter_button_state(&norm, pt);
-                            let tag = match sel_opt {
-                                Some(true) => format!("{label}[已选中]"),
-                                Some(false) => format!("{label}[未选]"),
-                                None => label.to_owned(),
-                            };
-                            defs.push((
-                                id,
-                                tag,
-                                LogicalRect::new(pt.x - 140.0, pt.y - 42.0, 280.0, 84.0),
-                                sel_opt == Some(true),
-                            ));
+                    if (335.0..=440.0).contains(&ty) {
+                        if let Some(kind_y) =
+                            find_filter_kind_row_y(&norm.data, norm.width, norm.height)
+                        {
+                            for (id, label, cx) in [
+                                ("kind_servant", "种类:从者", PT_FILTER_KIND_SERVANT.x),
+                                ("kind_exp", "种类:经验值", PT_FILTER_KIND_EXP.x),
+                                ("kind_fou", "种类:芙芙", PT_FILTER_KIND_FOU.x),
+                            ] {
+                                let pt = LogicalPoint::new(cx, kind_y);
+                                let (sel_opt, _) = sample_filter_button_state(&norm, pt);
+                                let tag = match sel_opt {
+                                    Some(true) => format!("{label}[已选中]"),
+                                    Some(false) => format!("{label}[未选]"),
+                                    None => label.to_owned(),
+                                };
+                                defs.push((
+                                    id,
+                                    tag,
+                                    LogicalRect::new(pt.x - 140.0, pt.y - 42.0, 280.0, 84.0),
+                                    sel_opt == Some(true),
+                                ));
+                            }
                         }
                     }
                 }
@@ -627,6 +729,63 @@ fn analyze_rgba_frame(
                     anchors.push(make_ui_anchor_cell(i, id, name, rect, sel));
                 }
             }
+            FgoUiScreenState::MenuDockOpen {
+                formation_x,
+                formation_y,
+            } => {
+                let defs = [
+                    (
+                        "dock_formation",
+                        "底部菜单:编队",
+                        LogicalRect::new(
+                            (formation_x as f32 - 110.0).max(16.0),
+                            (formation_y as f32 - 55.0).max(880.0),
+                            220.0,
+                            110.0,
+                        ),
+                        true,
+                    ),
+                    (
+                        "dock_close",
+                        "关闭菜单",
+                        LogicalRect::new(1660.0, 932.0, 236.0, 92.0),
+                        false,
+                    ),
+                ];
+                for (i, (id, name, rect, sel)) in defs.into_iter().enumerate() {
+                    if let Some(ref mut ov) = overlay {
+                        draw_rect(ov, rect, [0, 220, 140, 255], 3);
+                    }
+                    anchors.push(make_ui_anchor_cell(i, id, name.to_owned(), rect, sel));
+                }
+            }
+            FgoUiScreenState::HubWithMenuButton => {
+                let rect = LogicalRect::new(1660.0, 932.0, 236.0, 92.0);
+                if let Some(ref mut ov) = overlay {
+                    draw_rect(ov, rect, [0, 220, 140, 255], 3);
+                }
+                anchors.push(make_ui_anchor_cell(
+                    0,
+                    "hub_menu",
+                    "右下角「菜单」入口".to_owned(),
+                    rect,
+                    true,
+                ));
+            }
+            FgoUiScreenState::SubPageWithBackButton => {
+                let rect = LogicalRect::new(28.0, 14.0, 228.0, 94.0);
+                if let Some(ref mut ov) = overlay {
+                    draw_rect(ov, rect, [0, 200, 255, 255], 3);
+                }
+                anchors.push(make_ui_anchor_cell(
+                    0,
+                    "subpage_back",
+                    "左上角「关闭/返回」".to_owned(),
+                    rect,
+                    false,
+                ));
+            }
+            FgoUiScreenState::LoadingTransition => {}
             _ => {}
         }
         let matched_count = anchors.len();
@@ -670,6 +829,21 @@ fn analyze_rgba_frame(
         None
     };
 
+    // Restrict matching to the active FGO warehouse tab category so cross-category artwork
+    // (e.g. Bond CEs / Command Codes depicting the same servant) never degrades Top-1/Top-2 margin.
+    let allowed_prefixes: &[&str] = match screen_state {
+        FgoUiScreenState::Inventory { active_tab: 0 }
+        | FgoUiScreenState::SecondArchive { active_tab: 0, .. } => &["svt:", "exp:", "fou:"],
+        FgoUiScreenState::Inventory { active_tab: 1 }
+        | FgoUiScreenState::SecondArchive { active_tab: 1, .. } => &["ce:"],
+        FgoUiScreenState::Inventory { active_tab: 2 } => &["cc:"],
+        _ => &[],
+    };
+    let in_verified_warehouse = matches!(
+        screen_state,
+        FgoUiScreenState::Inventory { .. } | FgoUiScreenState::SecondArchive { .. }
+    );
+
     for cell in &segmented.cells {
         let roi = inspect_card_rois(&cell.normalized_128x140)?;
         let edge_lock_detected = detect_left_edge_padlock(&norm, cell.bounds);
@@ -695,9 +869,19 @@ fn analyze_rgba_frame(
                 CARD_NORM_WIDTH,
                 CARD_NORM_HEIGHT,
             )?;
-            let mut decision = pack.feature_index.search(phash, &emb);
-            // Strict Fail-Closed micro-shift retry: if the initial crop missed by 2–4px jitter,
-            // probe an 8-neighbor sub-window (keeping identical S1>=0.995 & margin>=0.015 gates).
+            let mut decision =
+                pack.feature_index
+                    .search_with_prefixes(phash, &emb, allowed_prefixes);
+            // Skip completely empty trailing background slots on the final partially-filled row
+            if in_verified_warehouse
+                && decision.is_unknown
+                && decision.top1_similarity < 0.78
+                && is_empty_fgo_grid_slot(&cell.normalized_128x140)
+            {
+                continue;
+            }
+            // Strict Fail-Closed micro-shift retry: if the initial crop missed by 2–6px jitter,
+            // probe neighboring sub-windows with identical category-scoped Fail-Closed gates.
             if decision.is_unknown {
                 for (dx, dy) in [
                     (0.0f32, -4.0f32),
@@ -708,7 +892,14 @@ fn analyze_rgba_frame(
                     (3.0, -4.0),
                     (-3.0, 4.0),
                     (3.0, 4.0),
+                    (0.0, -6.0),
+                    (0.0, 6.0),
+                    (-5.0, 0.0),
+                    (5.0, 0.0),
                 ] {
+                    if (dx.abs() > 4.0 || dy.abs() > 4.0) && decision.top1_similarity < 0.80 {
+                        break;
+                    }
                     let shifted = LogicalRect::new(
                         (cell.bounds.x + dx).clamp(0.0, (norm.width.saturating_sub(16)) as f32),
                         (cell.bounds.y + dy).clamp(0.0, (norm.height.saturating_sub(16)) as f32),
@@ -727,7 +918,9 @@ fn analyze_rgba_frame(
                         compute_center_dhash64(&patch, CARD_NORM_WIDTH, CARD_NORM_HEIGHT),
                         extract_center_embedding_128(&patch, CARD_NORM_WIDTH, CARD_NORM_HEIGHT),
                     ) {
-                        let cand = pack.feature_index.search(sp, &se);
+                        let cand =
+                            pack.feature_index
+                                .search_with_prefixes(sp, &se, allowed_prefixes);
                         if !cand.is_unknown {
                             decision = cand;
                             break;
@@ -1191,14 +1384,15 @@ where
         Ok::<(RgbaFrame, FgoUiScreenState), anyhow::Error>((norm, state))
     };
 
-    // Wait smoothly for FGO CN fade-in/fade-out/scene transitions (up to 2.2s, polling every 220ms)
-    // so we never double-tap mid-animation.
+    // Wait smoothly for FGO CN fade-in/fade-out/scene transitions (up to 3.1s, polling every 220ms).
+    // Crucially, NEVER exit early on `LoadingTransition` or `Unknown` — wait until a real settled
+    // FGO UI screen appears so we never scan a black fade frame or double-tap mid-animation!
     let wait_until_state_changes = |prev_state: FgoUiScreenState| async move {
         if !wait_for_settle {
             tokio::time::sleep(Duration::from_millis(5)).await;
             return Ok::<(), anyhow::Error>(());
         }
-        for _ in 0..10u32 {
+        for _ in 0..14u32 {
             if is_cancelled() {
                 anyhow::bail!("navigation cancelled by stop/panic-stop");
             }
@@ -1207,8 +1401,12 @@ where
             let cal = ViewportCalibrator::calibrate_frame(&frame)?;
             let norm = ViewportCalibrator::normalize_frame_to_1080p(&frame, &cal.transform)?;
             let curr = detect_fgo_screen_state(&norm.data, norm.width, norm.height);
-            if curr != prev_state {
-                tokio::time::sleep(Duration::from_millis(260)).await;
+            let is_settled_ui = !matches!(
+                curr,
+                FgoUiScreenState::LoadingTransition | FgoUiScreenState::Unknown
+            );
+            if curr != prev_state && is_settled_ui {
+                tokio::time::sleep(Duration::from_millis(280)).await;
                 break;
             }
         }
@@ -1223,7 +1421,9 @@ where
         _ => 0usize,
     };
 
-    for step in 0..6u32 {
+    let mut back_taps = 0u32;
+    let mut loading_waits = 0u32;
+    for step in 0..12u32 {
         if is_cancelled() {
             anyhow::bail!("navigation cancelled by stop/panic-stop");
         }
@@ -1351,10 +1551,64 @@ where
                     return Ok(is_empty);
                 }
             }
-            FgoUiScreenState::Unknown => {
-                if wait_for_settle && *ai_budget > 0 {
+            FgoUiScreenState::LoadingTransition => {
+                loading_waits += 1;
+                if loading_waits > 5 {
+                    log_warn("nav", "持续检测到黑屏/加载过渡画面，保持安全不盲点并继续");
+                    return Ok(false);
+                }
+                on_progress("nav:等待场景切换动画完成".to_owned(), 1);
+                log_info(
+                    "nav",
+                    format!("检测到场景加载/黑屏过渡，等待稳定 ({loading_waits}/5)"),
+                );
+                if wait_for_settle {
+                    tokio::time::sleep(Duration::from_millis(450)).await;
+                }
+            }
+            FgoUiScreenState::HubWithMenuButton => {
+                on_progress("nav:点击右下角「菜单」打开导航栏".to_owned(), 1);
+                log_info(
+                    "nav",
+                    format!(
+                        "位于主界面/功能页，点击右下角「菜单」({:.0}, {:.0}) 展开底部导航",
+                        PT_BOTTOM_RIGHT_MENU.x, PT_BOTTOM_RIGHT_MENU.y
+                    ),
+                );
+                driver.tap(PT_BOTTOM_RIGHT_MENU, tap_hold).await?;
+                wait_until_state_changes(state).await?;
+            }
+            FgoUiScreenState::MenuDockOpen {
+                formation_x,
+                formation_y,
+            } => {
+                let pt = LogicalPoint::new(formation_x as f32, formation_y as f32);
+                on_progress("nav:点击底部菜单「编队」进入编制界面".to_owned(), 2);
+                log_info(
+                    "nav",
+                    format!(
+                        "底部菜单已展开，点击「编队」({formation_x}, {formation_y}) 进入编制菜单"
+                    ),
+                );
+                driver.tap(pt, tap_hold).await?;
+                wait_until_state_changes(state).await?;
+            }
+            FgoUiScreenState::SubPageWithBackButton => {
+                if back_taps < 4 {
+                    back_taps += 1;
+                    on_progress(format!("nav:返回上级界面 ({back_taps}/4)"), 1);
+                    log_info(
+                        "nav",
+                        format!(
+                            "位于非仓库子界面，点击左上角「关闭/返回」({:.0}, {:.0}) 退回上级 ({back_taps}/4)",
+                            PT_CLOSE_BACK.x, PT_CLOSE_BACK.y
+                        ),
+                    );
+                    driver.tap(PT_CLOSE_BACK, tap_hold).await?;
+                    wait_until_state_changes(state).await?;
+                } else if wait_for_settle && *ai_budget > 0 {
                     let goal = format!(
-                        "导航至 FGO {} 的 {} 页签（若存在遮挡弹窗请先安全关闭）",
+                        "从当前子界面安全返回并导航至 FGO {} 的 {} 页签",
                         if want_sa {
                             "灵基保管室"
                         } else {
@@ -1370,7 +1624,39 @@ where
                         AiRecoveryScope::Navigation,
                         state,
                         &goal,
-                        "本地规则未识别到编制/灵基一览/灵基保管室画面 (Unknown)",
+                        "连续点击左上角返回 4 次后仍位于子界面",
+                        wait_for_settle,
+                    )
+                    .await?
+                    {
+                        continue;
+                    }
+                    return Ok(false);
+                } else {
+                    log_warn("nav", "连续返回 4 次后仍未到达编制/主界面，安全停止导航");
+                    return Ok(false);
+                }
+            }
+            FgoUiScreenState::Unknown => {
+                if wait_for_settle && *ai_budget > 0 {
+                    let goal = format!(
+                        "导航至 FGO {} 的 {} 页签（若存在公告/活动弹窗请先安全关闭，或在主界面点击右下角菜单进入编队）",
+                        if want_sa {
+                            "灵基保管室"
+                        } else {
+                            "灵基一览"
+                        },
+                        asset_category
+                    );
+                    if execute_bounded_ai_recovery(
+                        driver,
+                        data_root,
+                        ai_budget,
+                        &norm,
+                        AiRecoveryScope::Navigation,
+                        state,
+                        &goal,
+                        "本地规则未识别到标准 FGO 导航入口 (Unknown)",
                         wait_for_settle,
                     )
                     .await?
@@ -1380,9 +1666,9 @@ where
                 }
                 log_warn(
                     "nav",
-                    "未识别到标准 FGO 编制/仓库界面 (Unknown)，保持安全不盲点并继续",
+                    "未识别到标准 FGO 编制/仓库/菜单界面 (Unknown)，保持安全不盲点并继续",
                 );
-                // Unknown screen (e.g. unit test synthetic grid or non-standard menu): do not tap blindly
+                // Unknown screen (e.g. battle or synthetic test grid): do not tap blindly
                 return Ok(false);
             }
         }
@@ -1527,29 +1813,53 @@ where
         145,
         885,
     );
-    // Iteratively nudge via modal interior swipe (up to 2 nudges) until thumb enters [345..425]
-    // and dynamic 3-button `种类` row is visible.
-    for nudge in 0..2u32 {
-        let in_zone = after_thumb.is_some_and(|ty| (345.0..=425.0).contains(&ty));
-        let has_kind_row = in_zone
-            && find_filter_kind_row_y(&scrolled.data, scrolled.width, scrolled.height).is_some();
-        if has_kind_row {
+    // Iteratively nudge via modal interior swipe (up to 4 nudges) until the full-height `种类`
+    // row is centered cleanly (`y ∈ 360..760`) AND all 3 buttons (`从者/经验值/芙芙`) sample white/blue.
+    for nudge in 0..4u32 {
+        let in_zone = after_thumb.is_some_and(|ty| (340.0..=445.0).contains(&ty));
+        let detected_kind_y = if in_zone {
+            find_filter_kind_row_y(&scrolled.data, scrolled.width, scrolled.height)
+        } else {
+            None
+        };
+        let row_ready = detected_kind_y.is_some_and(|ky| {
+            if !(360.0..=760.0).contains(&ky) {
+                return false;
+            }
+            let (s1, _) = sample_filter_button_state(
+                &scrolled,
+                LogicalPoint::new(PT_FILTER_KIND_SERVANT.x, ky),
+            );
+            let (s2, _) =
+                sample_filter_button_state(&scrolled, LogicalPoint::new(PT_FILTER_KIND_EXP.x, ky));
+            let (s3, _) =
+                sample_filter_button_state(&scrolled, LogicalPoint::new(PT_FILTER_KIND_FOU.x, ky));
+            s1.is_some() && s2.is_some() && s3.is_some()
+        });
+        if row_ready {
             break;
         }
-        let go_down = after_thumb.is_none_or(|ty| ty < 345.0);
+        let go_down = match (after_thumb, detected_kind_y) {
+            (_, Some(ky)) if ky > 760.0 => true,
+            (_, Some(ky)) if ky < 360.0 => false,
+            (Some(ty), _) if ty > 435.0 => false,
+            _ => true,
+        };
         log_info(
             "filter",
             format!(
-                "筛选弹窗第 {} 次微调 (当前 thumb={:?}，方向={})",
+                "筛选弹窗第 {} 次微调 (当前 thumb={:?} kind_y={:?}，方向={})",
                 nudge + 1,
                 after_thumb,
+                detected_kind_y,
                 if go_down { "向下滚" } else { "向上回退" }
             ),
         );
+        // Smaller, controlled interior drag (260px) so we never overshoot past the `种类` section
         let (sy, ey) = if go_down {
-            (760.0, 380.0)
+            (740.0, 480.0)
         } else {
-            (420.0, 680.0)
+            (460.0, 700.0)
         };
         driver
             .swipe(
@@ -1665,8 +1975,18 @@ where
             );
             driver.tap(pt_fou, tap_hold).await?;
             if wait_for_settle {
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                tokio::time::sleep(Duration::from_millis(240)).await;
             }
+        }
+        if wait_for_settle {
+            let verify_frame = capture_norm().await?;
+            let (v1, _) = sample_filter_button_state(&verify_frame, pt_svt);
+            let (v2, _) = sample_filter_button_state(&verify_frame, pt_exp);
+            let (v3, _) = sample_filter_button_state(&verify_frame, pt_fou);
+            log_info(
+                "filter",
+                format!("筛选点击后校验: 从者={v1:?} · 经验值={v2:?} · 芙芙={v3:?}"),
+            );
         }
         log_info(
             "filter",
@@ -1885,6 +2205,7 @@ where
 
     let mut page_idx = 0u32;
     let mut filter_dismiss_retries = 0u32;
+    let mut loading_wait_retries = 0u32;
     while !container_known_empty && page_idx < effective_max_pages {
         if is_cancelled() {
             anyhow::bail!("inventory scan cancelled by stop/panic-stop");
@@ -1897,13 +2218,28 @@ where
         let analyzed =
             analyze_rgba_frame(&frame, loaded_pack, icon_cache_dir.as_deref(), render_ov)?;
 
-        // Guard: if a FilterDialog modal is unexpectedly covering the grid, dismiss it and retry once
-        // instead of scanning modal buttons as `__unknown__` cards.
+        // Guard: if a LoadingTransition fade frame or unexpected FilterDialog covers the grid,
+        // wait / dismiss and retry cleanly instead of scanning transition frames as `__unknown__`.
         let curr_screen = detect_fgo_screen_state(
             &analyzed.norm_frame.data,
             analyzed.norm_frame.width,
             analyzed.norm_frame.height,
         );
+        if matches!(curr_screen, FgoUiScreenState::LoadingTransition) && loading_wait_retries < 6 {
+            loading_wait_retries += 1;
+            log_info(
+                "scan",
+                format!(
+                    "第 {} 页检测到场景加载黑屏过渡，等待稳定后重截 ({loading_wait_retries}/6)",
+                    page_idx + 1
+                ),
+            );
+            if wait_for_settle {
+                tokio::time::sleep(Duration::from_millis(360)).await;
+            }
+            continue;
+        }
+        loading_wait_retries = 0;
         if matches!(curr_screen, FgoUiScreenState::FilterDialog) {
             filter_dismiss_retries += 1;
             if filter_dismiss_retries > 2 {

@@ -174,7 +174,7 @@ where
 }
 
 /// Classified FGO CN warehouse/navigation screen state on a normalized `1920x1080` frame
-/// (pixel-calibrated against live FGO CN `编制` / `灵基一览` / `灵基保管室` / `筛选设定` frames).
+/// (pixel-calibrated against live FGO CN `编制` / `灵基一览` / `灵基保管室` / `筛选设定` / `菜单` frames).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FgoUiScreenState {
@@ -190,6 +190,18 @@ pub enum FgoUiScreenState {
         archive_capacity: Option<u32>,
     },
     FilterDialog,
+    /// Bottom navigation dock expanded after tapping bottom-right `菜单`; `formation_x/y` points
+    /// dynamically to the detected leftmost `编队` dock button center.
+    MenuDockOpen {
+        formation_x: u32,
+        formation_y: u32,
+    },
+    /// Any top-level hub/event/terminal/shop/room screen exposing the bottom-right `菜单` button.
+    HubWithMenuButton,
+    /// Any nested non-warehouse sub-page exposing the top-left `< 关闭 / 返回` button.
+    SubPageWithBackButton,
+    /// Dark scene-fade or loading transition frame (must wait for settle, never tap or scan).
+    LoadingTransition,
     Unknown,
 }
 
@@ -293,13 +305,111 @@ pub fn detect_fgo_screen_state(rgba: &[u8], width: u32, height: u32) -> FgoUiScr
         return FgoUiScreenState::Inventory { active_tab };
     }
 
+    // 4. Bottom-right white `菜单` / `关闭` pill (`x=1660..1895, y=935..1015`, calibrated on 01_formation.png)
+    let is_bright_neutral = |(r, g, b): (f32, f32, f32)| -> bool {
+        r > 195.0 && g > 195.0 && b > 190.0 && (r - b).abs() < 35.0 && (r - g).abs() < 25.0
+    };
+    let has_bottom_right_menu = is_bright_neutral(sample_avg_rgb(1700, 995, 6))
+        && is_bright_neutral(sample_avg_rgb(1780, 955, 6))
+        && is_bright_neutral(sample_avg_rgb(1860, 995, 6))
+        && {
+            let (br, bg, bb) = sample_avg_rgb(1780, 1028, 5);
+            (0.299 * br + 0.587 * bg + 0.114 * bb) < 175.0
+        };
+    if has_bottom_right_menu {
+        // Check if the expanded 6-button bottom Menu Dock (`编队 / 强化 / 召唤 / 商店 / 好友 / 个人空间`)
+        // is open across `x ∈ 30..1620, y ∈ 955..1035`: look for >= 4 separated metallic-blue dock buttons.
+        let mut dock_clusters: Vec<(u32, u32)> = Vec::new();
+        let mut in_btn = false;
+        let mut c0 = 0u32;
+        for x in (30..=1620u32).step_by(4) {
+            let mut blue_hits = 0u32;
+            for &y in &[965u32, 985, 1005, 1025] {
+                let p = ((y * width + x) * 4) as usize;
+                let (r, g, b) = (rgba[p] as i32, rgba[p + 1] as i32, rgba[p + 2] as i32);
+                if b > 110 && (b - r) > 35 && b >= g {
+                    blue_hits += 1;
+                }
+            }
+            let is_dock_blue = blue_hits >= 2;
+            if is_dock_blue && !in_btn {
+                in_btn = true;
+                c0 = x;
+            } else if !is_dock_blue && in_btn {
+                in_btn = false;
+                let w = x.saturating_sub(c0);
+                if (95..=285).contains(&w) {
+                    dock_clusters.push((c0, x.saturating_sub(4)));
+                }
+            }
+        }
+        if in_btn {
+            let w = 1620u32.saturating_sub(c0);
+            if (95..=285).contains(&w) {
+                dock_clusters.push((c0, 1620));
+            }
+        }
+        if dock_clusters.len() >= 4
+            && dock_clusters.first().is_some_and(|&(x0, _)| x0 < 360)
+            && dock_clusters.last().is_some_and(|&(_, x1)| x1 > 1050)
+        {
+            let (fx0, fx1) = dock_clusters[0];
+            let formation_x = ((fx0 + fx1) / 2).clamp(100, 360);
+            return FgoUiScreenState::MenuDockOpen {
+                formation_x,
+                formation_y: 1000,
+            };
+        }
+        return FgoUiScreenState::HubWithMenuButton;
+    }
+
+    // 5. Top-left `< 关闭` / `< 返回` pill (`x=28..257, y=16..112`, pixel-identical across FGO CN sub-pages)
+    let has_top_left_back = {
+        let top_w = sample_avg_rgb(140, 26, 4);
+        let right_w = sample_avg_rgb(220, 62, 5);
+        let bot_w = sample_avg_rgb(140, 98, 4);
+        let arrow = sample_avg_rgb(55, 62, 5);
+        let below = sample_avg_rgb(140, 126, 5);
+        let below_luma = 0.299 * below.0 + 0.587 * below.1 + 0.114 * below.2;
+        is_bright_neutral(top_w)
+            && is_bright_neutral(right_w)
+            && is_bright_neutral(bot_w)
+            && arrow.0 < 195.0
+            && arrow.2 + 5.0 >= arrow.0
+            && below_luma < 205.0
+    };
+    if has_top_left_back {
+        return FgoUiScreenState::SubPageWithBackButton;
+    }
+
+    // 6. Dark fade / loading transition frame (e.g. FormationMenu -> Inventory fade-to-black or
+    //    Fou loading screen): interior is uniformly near-black (`mean_luma < 16`) with zero bright pixels.
+    let mut luma_sum = 0.0f32;
+    let mut luma_cnt = 0.0f32;
+    let mut bright_interior = 0u32;
+    for y in (160..=920u32).step_by(16) {
+        for x in (200..=1720u32).step_by(16) {
+            let p = ((y * width + x) * 4) as usize;
+            let lum =
+                0.299 * rgba[p] as f32 + 0.587 * rgba[p + 1] as f32 + 0.114 * rgba[p + 2] as f32;
+            luma_sum += lum;
+            if lum > 80.0 {
+                bright_interior += 1;
+            }
+            luma_cnt += 1.0;
+        }
+    }
+    if luma_cnt > 0.0 && (luma_sum / luma_cnt) < 16.0 && bright_interior == 0 {
+        return FgoUiScreenState::LoadingTransition;
+    }
+
     FgoUiScreenState::Unknown
 }
 
-/// Dynamically locates the vertical center `y` of a 3-button row (`x = 641, 960, 1278` with dark
-/// modal margins at `x = 330` and `x = 1580`) inside FGO CN's `筛选设定` modal (`y ∈ 320..820`).
-/// When the modal scrollbar thumb sits in `[340..425]`, returns the exact live `y` center of the
-/// `种类（从者 / 经验值 / 芙芙）` row regardless of ±150px scroll variance.
+/// Dynamically locates the vertical center `y` of a full-height 3-button row (`x = 641, 960, 1278`
+/// with dark modal margins at `x = 330` and `x = 1580`) inside FGO CN's `筛选设定` modal
+/// (`y ∈ 260..860`). When the modal scrollbar thumb sits in `[340..435]`, returns the exact live
+/// vertical center `y` of the `种类（从者 / 经验值 / 芙芙）` row regardless of ±180px scroll variance.
 pub fn find_filter_kind_row_y(rgba: &[u8], width: u32, height: u32) -> Option<f32> {
     if width < 1900 || height < 1060 || rgba.len() != (width as usize) * (height as usize) * 4 {
         return None;
@@ -309,19 +419,20 @@ pub fn find_filter_kind_row_y(rgba: &[u8], width: u32, height: u32) -> Option<f3
         (rgba[p] as i32, rgba[p + 1] as i32, rgba[p + 2] as i32)
     };
     let is_btn = |(r, g, b): (i32, i32, i32)| -> bool {
-        (r > 185 && g > 185 && b > 180) || (b - r > 55 && b > 140)
+        (r > 180 && g > 180 && b > 175 && (r - b).abs() < 35) || (b - r > 45 && b > 130)
     };
-    let is_bg = |(r, g, b): (i32, i32, i32)| -> bool { r < 95 && g < 115 && b < 150 };
+    let is_bg = |(r, g, b): (i32, i32, i32)| -> bool { r < 105 && g < 120 && b < 155 };
 
-    // Group contiguous matching scanlines into bands and pick the bottommost band >= 36px tall
-    // (excludes `宝具类型` above `种类` if both happen to be visible simultaneously).
+    // Sample left-blank interiors of the 3 buttons (`从者 [504..780]`, `经验值 [832..1092]`,
+    // `芙芙 [1152..1412]`) so centered Chinese button text is never touched. Require a full
+    // unclipped band >= 48px tall so edge-clipped buttons never return an off-center `y`.
     let mut bands: Vec<(u32, u32)> = Vec::new();
     let mut in_band = false;
     let mut b0 = 0u32;
-    for y in (320..=820u32).step_by(4) {
-        let ok = is_btn(px(541, y))
+    for y in (260..=860u32).step_by(2) {
+        let ok = is_btn(px(545, y))
             && is_btn(px(860, y))
-            && is_btn(px(1178, y))
+            && is_btn(px(1175, y))
             && is_bg(px(330, y))
             && is_bg(px(1580, y));
         if ok && !in_band {
@@ -329,13 +440,13 @@ pub fn find_filter_kind_row_y(rgba: &[u8], width: u32, height: u32) -> Option<f3
             b0 = y;
         } else if !ok && in_band {
             in_band = false;
-            if y.saturating_sub(b0) >= 36 {
-                bands.push((b0, y.saturating_sub(4)));
+            if y.saturating_sub(b0) >= 48 {
+                bands.push((b0, y.saturating_sub(2)));
             }
         }
     }
-    if in_band && 820u32.saturating_sub(b0) >= 36 {
-        bands.push((b0, 820));
+    if in_band && 860u32.saturating_sub(b0) >= 48 {
+        bands.push((b0, 860));
     }
     bands.last().map(|&(y0, y1)| (y0 as f32 + y1 as f32) * 0.5)
 }
@@ -378,7 +489,10 @@ pub fn compute_dynamic_scan_max_pages(
             .saturating_add(overflow_allowance),
     };
     let estimated_rows = estimated_items.div_ceil(effective_cols);
-    estimated_rows.saturating_add(margin).clamp(10, 2000)
+    // Real FGO overlap-preserving swipes advance ~0.83 net rows/page (due to periodic 6x1 clipped
+    // frames), so scale row count by 1.25x before adding safety margin to guarantee reaching bottom.
+    let estimated_pages = estimated_rows.saturating_mul(125).div_ceil(100);
+    estimated_pages.saturating_add(margin).clamp(10, 2000)
 }
 
 /// Canonical `1920x1080` tab bounding boxes for FGO CN `灵基一览` / `灵基保管室` top-left tabs.
@@ -772,7 +886,7 @@ mod tests {
 
     #[test]
     fn computes_dynamic_max_pages_without_hardcoded_capacity_ceiling() {
-        // Live recognized 638 / 1000 on 6 cols -> ceil(638/6) + 20 = 127 pages
+        // Live recognized 638 / 1000 on 6 cols -> ceil(107 * 1.25) + 20 = 154 pages
         let r = TabCapacityReading {
             tab_index: 0,
             current_count: 638,
@@ -780,9 +894,19 @@ mod tests {
         };
         assert_eq!(
             compute_dynamic_scan_max_pages(6, Some(r), None, 1000, 100, 20),
-            127
+            154
         );
-        // Anniversary expansion to 1800 / 2000 on 6 cols -> ceil(1800/6) + 20 = 320 pages (not capped!)
+        // Live recognized 841 / 1000 on 6 cols -> ceil(141 * 1.25) + 20 = 197 pages (reaches bottom!)
+        let ce = TabCapacityReading {
+            tab_index: 1,
+            current_count: 841,
+            capacity_limit: 1000,
+        };
+        assert_eq!(
+            compute_dynamic_scan_max_pages(6, Some(ce), None, 1000, 100, 20),
+            197
+        );
+        // Anniversary expansion to 1800 / 2000 on 6 cols -> ceil(300 * 1.25) + 20 = 395 pages (not capped!)
         let expanded = TabCapacityReading {
             tab_index: 0,
             current_count: 1800,
@@ -790,12 +914,12 @@ mod tests {
         };
         assert_eq!(
             compute_dynamic_scan_max_pages(6, Some(expanded), None, 1000, 100, 20),
-            320
+            395
         );
         // Fallback when live counter unavailable: configurable capacity + overflow
         assert_eq!(
             compute_dynamic_scan_max_pages(6, None, None, 1500, 100, 20),
-            287
+            354
         );
         // Explicit user override takes precedence
         assert_eq!(
@@ -867,6 +991,44 @@ mod tests {
         assert_eq!(
             detect_fgo_screen_state(&fd, 1920, 1080),
             FgoUiScreenState::FilterDialog
+        );
+
+        // 5. HubWithMenuButton (bottom-right white `菜单` pill)
+        let mut hub = vec![80u8; 1920 * 1080 * 4];
+        paint_full(&mut hub, 1665, 940, 225, 70, [230, 232, 234, 255]);
+        paint_full(&mut hub, 1665, 1018, 225, 20, [95, 120, 145, 255]);
+        assert_eq!(
+            detect_fgo_screen_state(&hub, 1920, 1080),
+            FgoUiScreenState::HubWithMenuButton
+        );
+
+        // 6. MenuDockOpen (bottom-right pill + 6 blue dock buttons)
+        let mut dock = hub.clone();
+        for i in 0..6u32 {
+            paint_full(&mut dock, 60 + i * 255, 955, 210, 80, [45, 110, 195, 255]);
+        }
+        assert!(matches!(
+            detect_fgo_screen_state(&dock, 1920, 1080),
+            FgoUiScreenState::MenuDockOpen {
+                formation_x: 155..=175,
+                formation_y: 1000
+            }
+        ));
+
+        // 7. SubPageWithBackButton (top-left `< 关闭` pill)
+        let mut sub = vec![80u8; 1920 * 1080 * 4];
+        paint_full(&mut sub, 28, 16, 228, 94, [232, 232, 232, 255]);
+        paint_full(&mut sub, 42, 46, 30, 32, [130, 145, 175, 255]);
+        assert_eq!(
+            detect_fgo_screen_state(&sub, 1920, 1080),
+            FgoUiScreenState::SubPageWithBackButton
+        );
+
+        // 8. LoadingTransition (dark fade screen)
+        let black = vec![10u8; 1920 * 1080 * 4];
+        assert_eq!(
+            detect_fgo_screen_state(&black, 1920, 1080),
+            FgoUiScreenState::LoadingTransition
         );
     }
 }

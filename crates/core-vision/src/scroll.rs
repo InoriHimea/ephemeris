@@ -218,8 +218,9 @@ impl<T> ScrollDeduplicator<T> {
                     } else {
                         1
                     };
-                    row_lcs_known_matches(sig_a, sig_b) >= min_known
-                        && row_lcs_similarity(sig_a, sig_b) >= ROW_OVERLAP_MIN_SIMILARITY
+                    let lcs_ok = row_lcs_known_matches(sig_a, sig_b) >= min_known
+                        && row_lcs_similarity(sig_a, sig_b) >= ROW_OVERLAP_MIN_SIMILARITY;
+                    lcs_ok || row_positional_overlap_match(sig_a, sig_b)
                 });
             if all_match {
                 best_overlap = overlap;
@@ -276,6 +277,48 @@ impl<T> ScrollDeduplicator<T> {
             .flat_map(|(_, items)| items)
             .collect()
     }
+}
+
+/// Positional column-by-column overlap check for rows of identical column count that contain
+/// partial `__unknown__` slots (e.g. a 6-card row with 2–3 known cards and 3–4 unrecognized cards).
+/// Prevents duplicating the same row across consecutive scrolled pages while strictly rejecting any
+/// row that has conflicting known cards in the same column.
+fn row_positional_overlap_match(a: &[CellRowSignature], b: &[CellRowSignature]) -> bool {
+    if a.is_empty() || a.len() != b.len() {
+        return false;
+    }
+    let mut known_matches = 0usize;
+    let mut known_mismatches = 0usize;
+    let mut compatible_slots = 0usize;
+    for (ca, cb) in a.iter().zip(b.iter()) {
+        let a_known = ca.asset_id != UNKNOWN_ASSET_ID;
+        let b_known = cb.asset_id != UNKNOWN_ASSET_ID;
+        match (a_known, b_known) {
+            (true, true) => {
+                if ca == cb {
+                    known_matches += 1;
+                    compatible_slots += 1;
+                } else {
+                    known_mismatches += 1;
+                }
+            }
+            (false, false) => {
+                if ca.is_locked == cb.is_locked {
+                    compatible_slots += 1;
+                }
+            }
+            // One side resolved while the other was transiently unknown: compatible if lock agrees
+            (true, false) | (false, true) => {
+                if ca.is_locked == cb.is_locked {
+                    compatible_slots += 1;
+                }
+            }
+        }
+    }
+    let min_known = if a.len() >= 4 { 2 } else { 1 };
+    known_mismatches == 0
+        && known_matches >= min_known
+        && (compatible_slots as f32 / a.len() as f32) >= 0.80
 }
 
 /// Counts Longest Common Subsequence matches between two row signatures where `asset_id` is known.
@@ -460,5 +503,42 @@ mod tests {
             0
         );
         assert!(dedup.is_at_end());
+    }
+
+    #[test]
+    fn positional_overlap_deduplicates_rows_with_four_unknowns() {
+        let make_row = |ids: [&str; 6]| {
+            let sigs = ids
+                .iter()
+                .map(|id| CellRowSignature {
+                    asset_id: (*id).to_owned(),
+                    level: None,
+                    is_locked: true,
+                })
+                .collect();
+            let items = ids.iter().map(|id| (*id).to_owned()).collect();
+            (sigs, items)
+        };
+        let mut dedup = ScrollDeduplicator::new();
+        let r0 = make_row([
+            "ce:1",
+            UNKNOWN_ASSET_ID,
+            UNKNOWN_ASSET_ID,
+            UNKNOWN_ASSET_ID,
+            UNKNOWN_ASSET_ID,
+            "ce:6",
+        ]);
+        let r0_dup = make_row([
+            "ce:1",
+            UNKNOWN_ASSET_ID,
+            UNKNOWN_ASSET_ID,
+            UNKNOWN_ASSET_ID,
+            UNKNOWN_ASSET_ID,
+            "ce:6",
+        ]);
+        let r1 = make_row(["ce:7", "ce:8", "ce:9", "ce:10", "ce:11", "ce:12"]);
+        assert_eq!(dedup.merge_screen(vec![r0]), 1);
+        assert_eq!(dedup.merge_screen(vec![r0_dup, r1]), 1);
+        assert_eq!(dedup.into_items().len(), 12);
     }
 }

@@ -362,6 +362,12 @@ pub fn normalize_cn_servants(servants: &[AtlasServant], pack_version: &str) -> V
             });
             continue;
         }
+        // Skip non-obtainable enemy bosses (`99xxxxx`, e.g. Beast III/R) and battle-only
+        // transformation forms (`collection_no == 0`, e.g. Super Aoko `2501500` / Hyde `600710`)
+        // that never exist in a player's warehouse and would otherwise collide with playable faces.
+        if svt.collection_no == 0 || (9_900_000..10_000_000).contains(&svt.id) {
+            continue;
+        }
 
         let is_welfare_4star = svt.rarity >= 4
             && match (

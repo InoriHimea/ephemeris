@@ -336,16 +336,42 @@ impl FeatureIndex {
     /// Runs cosine similarity reranking grouped by `asset_id_idx` (so multiple ascension/costume
     /// portraits of the same servant never reduce its own Top-1/Top-2 margin) with strict Fail-Closed gating.
     pub fn search(&self, query_phash: u64, query_vec: &[f32; FEATURE_DIM]) -> MatchDecision {
+        self.search_with_prefixes(query_phash, query_vec, &[])
+    }
+
+    /// Category-scoped variant of `search`: when `allowed_prefixes` is non-empty (e.g.
+    /// `&["svt:", "exp:", "fou:"]`, `&["ce:"]`, or `&["cc:"]` inside a verified FGO warehouse tab),
+    /// restricts candidate evaluation strictly to matching asset IDs so cross-category artwork
+    /// (such as Bond CEs or Command Codes depicting the same servant) never degrades Top-1/Top-2
+    /// margin or causes cross-category misidentification.
+    pub fn search_with_prefixes(
+        &self,
+        query_phash: u64,
+        query_vec: &[f32; FEATURE_DIM],
+        allowed_prefixes: &[&str],
+    ) -> MatchDecision {
         if self.records.is_empty() {
             return Self::unknown_decision(0.0, 0.0);
         }
 
-        // For catalogs up to 16,384 portrait records (~0.3ms exact scan), evaluate all records directly
-        // so lighting/JPEG differences never drop the true match out of the pHash shortlist.
+        let is_allowed = |asset_idx: u32| -> bool {
+            if allowed_prefixes.is_empty() {
+                return true;
+            }
+            self.asset_ids
+                .get(asset_idx as usize)
+                .is_some_and(|id| allowed_prefixes.iter().any(|p| id.starts_with(p)))
+        };
+
+        // For catalogs up to 16,384 portrait records (~0.3ms exact scan), evaluate all eligible
+        // records directly so lighting/JPEG differences never drop the true match out of shortlist.
         let mut best_by_asset: std::collections::HashMap<u32, f32> =
             std::collections::HashMap::new();
         if self.records.len() <= 16_384 {
             for rec in &self.records {
+                if !is_allowed(rec.asset_id_idx) {
+                    continue;
+                }
                 let sim = cosine_similarity(query_vec, &rec.vec);
                 best_by_asset
                     .entry(rec.asset_id_idx)
@@ -361,6 +387,7 @@ impl FeatureIndex {
                 .records
                 .iter()
                 .enumerate()
+                .filter(|(_, rec)| is_allowed(rec.asset_id_idx))
                 .map(|(i, rec)| ((rec.phash ^ query_phash).count_ones(), i))
                 .collect();
             candidates.sort_unstable_by_key(|&(dist, _)| dist);
@@ -395,13 +422,31 @@ impl FeatureIndex {
         let s2 = second_sim.max(0.0);
         let raw_margin = best_sim - s2;
 
-        // Fail-Closed calibrated gate (`T2-09`):
-        // Zero-mean spatial correlation requires `r1 >= 0.950` and `r1 - r2 >= 0.060`
-        // (verified on live FGO CN frames: true matches 0.966..0.985, false matches < 0.80).
-        // Accepted matches calibrate monotonically into `[0.995, 1.000]` to satisfy the SDK contract.
+        // Fail-Closed calibrated geometric gates (`T2-09`):
+        // 1. Standard gate: `r1 >= 0.950` and `r1 - r2 >= 0.060`.
+        // 2. Ultra-high similarity gate: when `r1 >= 0.978` (L2 distance squared <= 0.044), a
+        //    margin `>= 0.025` already proves >2.1x closer L2 distance to Top-1 than Top-2 (e.g.
+        //    similar-face servant variants / ascensions) while staying well above SDK 0.015 floor.
+        // 3. Category-scoped unambiguous gates: inside a verified FGO tab (`!allowed_prefixes.is_empty()`),
+        //    cards with subtle `装备中` badges or 50%-dimmed Second Archive locked overlays scoring
+        //    `0.900..0.950` (with `margin >= 0.130`) or `0.865..0.900` (with huge `margin >= 0.180`,
+        //    meaning `r2 <= 0.72` — zero plausible competing asset in that entire tab) are unambiguous.
         const MIN_PEARSON_R1: f32 = 0.950;
         const MIN_PEARSON_MARGIN: f32 = 0.060;
-        if best_sim < MIN_PEARSON_R1 || raw_margin < MIN_PEARSON_MARGIN {
+        const ULTRA_HIGH_R1: f32 = 0.978;
+        const ULTRA_HIGH_MARGIN: f32 = 0.025;
+        const SCOPED_UNAMBIGUOUS_R1: f32 = 0.900;
+        const SCOPED_UNAMBIGUOUS_MARGIN: f32 = 0.130;
+        const SCOPED_DIMMED_R1: f32 = 0.865;
+        const SCOPED_DIMMED_MARGIN: f32 = 0.180;
+
+        let accepted = (best_sim >= MIN_PEARSON_R1 && raw_margin >= MIN_PEARSON_MARGIN)
+            || (best_sim >= ULTRA_HIGH_R1 && raw_margin >= ULTRA_HIGH_MARGIN)
+            || (!allowed_prefixes.is_empty()
+                && ((best_sim >= SCOPED_UNAMBIGUOUS_R1
+                    && raw_margin >= SCOPED_UNAMBIGUOUS_MARGIN)
+                    || (best_sim >= SCOPED_DIMMED_R1 && raw_margin >= SCOPED_DIMMED_MARGIN)));
+        if !accepted {
             return Self::unknown_decision(best_sim.max(0.0), s2);
         }
 
@@ -412,9 +457,15 @@ impl FeatureIndex {
             return Self::unknown_decision(best_sim.max(0.0), s2);
         };
 
+        let floor_r1 = if !allowed_prefixes.is_empty() && best_sim < SCOPED_UNAMBIGUOUS_R1 {
+            SCOPED_DIMMED_R1
+        } else if !allowed_prefixes.is_empty() && best_sim < MIN_PEARSON_R1 {
+            SCOPED_UNAMBIGUOUS_R1
+        } else {
+            MIN_PEARSON_R1
+        };
         let calibrated_conf = (MIN_SIMILARITY_THRESHOLD
-            + (1.0 - MIN_SIMILARITY_THRESHOLD)
-                * ((best_sim - MIN_PEARSON_R1) / (1.0 - MIN_PEARSON_R1)))
+            + (1.0 - MIN_SIMILARITY_THRESHOLD) * ((best_sim - floor_r1) / (1.0 - floor_r1)))
             .clamp(MIN_SIMILARITY_THRESHOLD, 1.0);
         let calibrated_s2 = (calibrated_conf - raw_margin.min(0.5)).max(0.0);
 
@@ -529,5 +580,52 @@ mod tests {
         assert!(decision.is_unknown);
         assert!(decision.force_locked);
         assert_eq!(decision.asset_id, UNKNOWN_ASSET_ID);
+    }
+
+    #[test]
+    fn category_scoped_search_prevents_cross_category_margin_collision() {
+        let mut v_svt = [0.0f32; FEATURE_DIM];
+        v_svt[0] = 1.0;
+        // A Craft Essence portrait nearly identical to the Servant portrait
+        let mut v_ce = [0.0f32; FEATURE_DIM];
+        v_ce[0] = 0.995;
+        v_ce[1] = (1.0f32 - 0.995 * 0.995).sqrt();
+        // An unrelated second Servant
+        let mut v_other_svt = [0.0f32; FEATURE_DIM];
+        v_other_svt[2] = 1.0;
+
+        let index = FeatureIndex::new(
+            vec![
+                "svt:100100".into(),
+                "ce:9400010".into(),
+                "svt:200100".into(),
+            ],
+            vec![
+                FeatureRecord {
+                    asset_id_idx: 0,
+                    phash: 0,
+                    vec: v_svt,
+                },
+                FeatureRecord {
+                    asset_id_idx: 1,
+                    phash: 0,
+                    vec: v_ce,
+                },
+                FeatureRecord {
+                    asset_id_idx: 2,
+                    phash: 0,
+                    vec: v_other_svt,
+                },
+            ],
+        );
+
+        // Unfiltered search collides with the similar CE and fails closed
+        let unfiltered = index.search(0, &v_svt);
+        assert!(unfiltered.is_unknown);
+
+        // Servant-tab scoped search ignores `ce:*` and resolves cleanly
+        let scoped = index.search_with_prefixes(0, &v_svt, &["svt:", "exp:", "fou:"]);
+        assert!(!scoped.is_unknown);
+        assert_eq!(scoped.asset_id, "svt:100100");
     }
 }
