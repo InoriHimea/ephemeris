@@ -62,10 +62,8 @@ const PT_TAB_CENTERS: [LogicalPoint; 3] = [
     LogicalPoint::new(710.0, 190.0), // 指令纹章
 ];
 const PT_FILTER_OPEN: LogicalPoint = LogicalPoint::new(1459.0, 196.0);
-const PT_FILTER_SCROLL_START: LogicalPoint = LogicalPoint::new(1706.0, 205.0);
-/// Target Y=392 compensates for ~13px drag lag on MuMu/Android so the thumb lands around y=375..385,
-/// centering the `种类（从者/经验值/芙芙）` row cleanly around y=580..680 inside the modal.
-const PT_FILTER_SCROLL_END: LogicalPoint = LogicalPoint::new(1706.0, 392.0);
+/// Fallback vertical center of the `种类（从者/经验值/芙芙）` row, used only when the dynamic
+/// `find_filter_kind_row_y` locator fails right before tapping (final sample still validates).
 const PT_FILTER_KIND_SERVANT: LogicalPoint = LogicalPoint::new(641.0, 674.0);
 const PT_FILTER_KIND_EXP: LogicalPoint = LogicalPoint::new(960.0, 674.0);
 const PT_FILTER_KIND_FOU: LogicalPoint = LogicalPoint::new(1278.0, 674.0);
@@ -1452,9 +1450,9 @@ where
     let mut close_taps = 0u32;
     let mut loading_waits = 0u32;
     let mut unknown_rechecks = 0u32;
-    // 3 overlay closes + 4 back taps + loading waits + 3 unknown rechecks + hub/menu/formation hops
+    // 8 overlay closes + 4 back taps + loading waits + 3 unknown rechecks + hub/menu/formation hops
     // + tab switch.
-    for step in 0..20u32 {
+    for step in 0..24u32 {
         if is_cancelled() {
             anyhow::bail!("navigation cancelled by stop/panic-stop");
         }
@@ -1629,19 +1627,22 @@ where
                 wait_until_state_changes(state).await?;
             }
             FgoUiScreenState::ModalWithTopRightClose => {
-                if close_taps >= 3 {
+                // FGO CN chains multiple announcement pages: each `X` tap reveals the next one,
+                // so allow up to 8 consecutive close taps and NEVER interleave back-button taps
+                // between them (that is what caused the rc.20 close/back ping-pong loop).
+                if close_taps >= 8 {
                     log_warn(
                         "nav",
-                        "连续 3 次点击右上角「关闭」后弹层仍未消失，停止导航（不扫描）",
+                        "连续 8 次点击右上角「关闭」后仍有弹层，停止导航（不扫描）",
                     );
                     return Ok(NavOutcome::NotReached);
                 }
                 close_taps += 1;
-                on_progress(format!("nav:关闭全屏弹层 ({close_taps}/3)"), 1);
+                on_progress(format!("nav:关闭全屏弹层 ({close_taps}/8)"), 1);
                 log_info(
                     "nav",
                     format!(
-                        "检测到全屏弹层（如游戏公告），点击右上角「关闭」({:.0}, {:.0}) ({close_taps}/3)",
+                        "检测到全屏弹层（如游戏公告），点击右上角「关闭」({:.0}, {:.0}) ({close_taps}/8)",
                         PT_TOP_RIGHT_CLOSE.x, PT_TOP_RIGHT_CLOSE.y
                     ),
                 );
@@ -1819,7 +1820,6 @@ where
     }
 
     on_progress("filter:打开游戏内「筛选」并设为仅从者".to_owned(), 3);
-    let mut modal_norm = init;
     let mut opened = false;
     for open_try in 0..2u32 {
         log_info(
@@ -1842,14 +1842,13 @@ where
             if wait_for_settle {
                 tokio::time::sleep(Duration::from_millis(220)).await;
             }
-            modal_norm = capture_norm().await?;
-            last_state =
-                detect_fgo_screen_state(&modal_norm.data, modal_norm.width, modal_norm.height);
+            let probe = capture_norm().await?;
+            last_state = detect_fgo_screen_state(&probe.data, probe.width, probe.height);
             if matches!(last_state, FgoUiScreenState::FilterDialog) {
                 opened = true;
                 if wait_for_settle {
+                    // Let the fade-in animation finish; the settled frame is captured below.
                     tokio::time::sleep(Duration::from_millis(220)).await;
-                    modal_norm = capture_norm().await?;
                 }
                 break;
             }
@@ -1870,48 +1869,18 @@ where
         return Ok(());
     }
 
-    // Read the modal scrollbar strictly within `y = 145..885` so the white `决定` button (`y=915..985`)
-    // is NEVER mistaken for the scrollbar thumb!
-    let modal_thumb = estimate_scrollbar_thumb_y_in_range(
-        &modal_norm.data,
-        modal_norm.width,
-        modal_norm.height,
-        1706,
-        145,
-        885,
-    );
-    let drag_start_y = modal_thumb
-        .unwrap_or(PT_FILTER_SCROLL_START.y)
-        .clamp(160.0, 340.0);
-    log_info(
-        "filter",
-        format!(
-            "拖拽筛选弹窗滚动条 ({:.0}, {:.0}) -> ({:.0}, {:.0})（实测 thumb={:?}）",
-            PT_FILTER_SCROLL_START.x,
-            drag_start_y,
-            PT_FILTER_SCROLL_END.x,
-            PT_FILTER_SCROLL_END.y,
-            modal_thumb
-        ),
-    );
-    driver
-        .swipe(
-            LogicalPoint::new(PT_FILTER_SCROLL_START.x, drag_start_y),
-            PT_FILTER_SCROLL_END,
-            SwipeOptions {
-                duration_ms: 420,
-                end_hold_ms: 160,
-                steps: 20,
-            },
-        )
-        .await?;
-    if wait_for_settle {
-        tokio::time::sleep(Duration::from_millis(450)).await;
-    }
-    if is_cancelled() {
-        anyhow::bail!("filter cancelled by stop/panic-stop");
-    }
+    // NOTE: do NOT pre-scroll after opening. On live 2026-12-15 frames the dialog opens with the
+    // `种类` row already visible; the old unconditional `1706,340 -> 1706,392` thumb drag pushed
+    // it straight out of view (rc.20 field log 17:12:40).
 
+    // `种类` row visibility check + scroll-to-row, calibrated on live 2026-12-15 frames:
+    // - The dialog opens at the TOP of the effect-checkbox list (`攻击力提升…`), with the
+    //   `种类（从者/经验值/芙芙）` row ABOVE it (`y ≈ 320..400`) and fully visible at open time
+    //   (thumb ≈ 395, list track ≈ 145..530 for its 2-step thumb).
+    // - The full-height button band is `>= 64px` tall; interior drags move the thumb only ~24px
+    //   per 300px drag (rubber-band), so scrolling MUST be driven by measured thumb deltas,
+    //   not fixed interior drags.
+    // Step 1: check whether the row is already visible; do NOT scroll when it is.
     let mut scrolled = capture_norm().await?;
     let mut after_thumb = estimate_scrollbar_thumb_y_in_range(
         &scrolled.data,
@@ -1921,137 +1890,100 @@ where
         145,
         885,
     );
-    // Iteratively nudge via modal interior swipe (up to 4 nudges) until the full-height `种类`
-    // row is centered cleanly (`y ∈ 360..760`) AND all 3 buttons (`从者/经验值/芙芙`) sample white/blue.
-    for nudge in 0..4u32 {
-        let in_zone = after_thumb.is_some_and(|ty| (340.0..=445.0).contains(&ty));
-        let detected_kind_y = if in_zone {
-            find_filter_kind_row_y(&scrolled.data, scrolled.width, scrolled.height)
-        } else {
-            None
-        };
-        let row_ready = detected_kind_y.is_some_and(|ky| {
-            if !(360.0..=760.0).contains(&ky) {
-                return false;
-            }
-            let (s1, _) = sample_filter_button_state(
+    let mut kind_y = find_filter_kind_row_y(&scrolled.data, scrolled.width, scrolled.height);
+    let mut row_ready = kind_y.is_some_and(|ky| {
+        (280.0..=780.0).contains(&ky)
+            && sample_filter_button_state(
                 &scrolled,
                 LogicalPoint::new(PT_FILTER_KIND_SERVANT.x, ky),
-            );
-            let (s2, _) =
-                sample_filter_button_state(&scrolled, LogicalPoint::new(PT_FILTER_KIND_EXP.x, ky));
-            let (s3, _) =
-                sample_filter_button_state(&scrolled, LogicalPoint::new(PT_FILTER_KIND_FOU.x, ky));
-            s1.is_some() && s2.is_some() && s3.is_some()
-        });
-        if row_ready {
-            break;
-        }
-        let go_down = match (after_thumb, detected_kind_y) {
-            (_, Some(ky)) if ky > 760.0 => true,
-            (_, Some(ky)) if ky < 360.0 => false,
-            (Some(ty), _) if ty > 435.0 => false,
-            _ => true,
-        };
-        log_info(
-            "filter",
-            format!(
-                "筛选弹窗第 {} 次微调 (当前 thumb={:?} kind_y={:?}，方向={})",
-                nudge + 1,
-                after_thumb,
-                detected_kind_y,
-                if go_down { "向下滚" } else { "向上回退" }
-            ),
-        );
-        // Smaller, controlled interior drag (260px) so we never overshoot past the `种类` section
-        let (sy, ey) = if go_down {
-            (740.0, 480.0)
-        } else {
-            (460.0, 700.0)
-        };
-        driver
-            .swipe(
-                LogicalPoint::new(960.0, sy),
-                LogicalPoint::new(960.0, ey),
-                SwipeOptions {
-                    duration_ms: 420,
-                    end_hold_ms: 140,
-                    steps: 18,
-                },
             )
-            .await?;
-        if wait_for_settle {
-            tokio::time::sleep(Duration::from_millis(420)).await;
-        }
-        scrolled = capture_norm().await?;
-        after_thumb = estimate_scrollbar_thumb_y_in_range(
-            &scrolled.data,
-            scrolled.width,
-            scrolled.height,
-            1706,
-            145,
-            885,
-        );
-    }
-
-    let mut kind_y = find_filter_kind_row_y(&scrolled.data, scrolled.width, scrolled.height)
-        .unwrap_or(PT_FILTER_KIND_SERVANT.y);
-    let mut pt_svt = LogicalPoint::new(PT_FILTER_KIND_SERVANT.x, kind_y);
-    let mut pt_exp = LogicalPoint::new(PT_FILTER_KIND_EXP.x, kind_y);
-    let mut pt_fou = LogicalPoint::new(PT_FILTER_KIND_FOU.x, kind_y);
-
-    let (mut svt_sel, mut svt_rgb) = sample_filter_button_state(&scrolled, pt_svt);
-    let (mut exp_sel, mut exp_rgb) = sample_filter_button_state(&scrolled, pt_exp);
-    let (mut fou_sel, mut fou_rgb) = sample_filter_button_state(&scrolled, pt_fou);
+            .0
+            .is_some()
+            && sample_filter_button_state(&scrolled, LogicalPoint::new(PT_FILTER_KIND_EXP.x, ky))
+                .0
+                .is_some()
+            && sample_filter_button_state(&scrolled, LogicalPoint::new(PT_FILTER_KIND_FOU.x, ky))
+                .0
+                .is_some()
+    });
     log_info(
         "filter",
         format!(
-            "种类行采样 (thumb={:?} kind_y={kind_y:.1}): 从者={svt_sel:?} rgb={svt_rgb:?} · 经验值={exp_sel:?} rgb={exp_rgb:?} · 芙芙={fou_sel:?} rgb={fou_rgb:?}",
-            after_thumb
+            "打开后直接检测: thumb={after_thumb:?} kind_y={:?} ready={row_ready}",
+            kind_y.map(|y| y.round())
         ),
     );
 
-    // Deterministic retry (no AI budget): when the `种类` row is not exposed / not sampling as
-    // white-or-blue yet, re-scroll the modal body by alternating amounts up to 3 times and
-    // re-locate the row each time. Every failed attempt dumps the modal frame + probe values to
-    // `<data_root>/filter_debug/` so a live run always leaves concrete evidence for calibration.
-    if svt_sel.is_none() || exp_sel.is_none() || fou_sel.is_none() {
+    // Step 2: if not visible, drive the modal scrollbar thumb itself in small measured steps
+    // (max 4 rounds). Dragging the thumb by its own position delta avoids the interior-drag
+    // rubber-band overshoot observed on live frames.
+    if !row_ready {
         dump_filter_debug_frame(
             data_root,
             "initial",
             &scrolled,
             &format!(
-                "thumb={after_thumb:?} kind_y={kind_y:.1} svt={svt_rgb:?} exp={exp_rgb:?} fou={fou_rgb:?}"
+                "thumb={after_thumb:?} kind_y={:?} ready=false",
+                kind_y.map(|y| y.round())
             ),
         );
-        // Alternating scroll plan: (start_y, end_y) of an interior drag (positive = content moves up).
-        let retry_plan: [(f32, f32, &str); 3] = [
-            (740.0, 440.0, "向下滚 300px"),
-            (440.0, 740.0, "向上回滚 300px"),
-            (700.0, 560.0, "向下滚 140px"),
-        ];
-        for (attempt, (sy, ey, label)) in retry_plan.iter().enumerate() {
+        for round in 0..4u32 {
             if is_cancelled() {
                 anyhow::bail!("filter cancelled by stop/panic-stop");
             }
-            if svt_sel.is_some() && exp_sel.is_some() && fou_sel.is_some() {
-                break;
-            }
+            let Some(ty) = after_thumb else {
+                log_warn(
+                    "filter",
+                    format!("第 {round}/4 轮未读取到弹窗滚动条 thumb，尝试在弹窗内小幅下滚"),
+                );
+                driver
+                    .swipe(
+                        LogicalPoint::new(960.0, 560.0),
+                        LogicalPoint::new(960.0, 500.0),
+                        SwipeOptions {
+                            duration_ms: 360,
+                            end_hold_ms: 140,
+                            steps: 14,
+                        },
+                    )
+                    .await?;
+                if wait_for_settle {
+                    tokio::time::sleep(Duration::from_millis(450)).await;
+                }
+                scrolled = capture_norm().await?;
+                after_thumb = estimate_scrollbar_thumb_y_in_range(
+                    &scrolled.data,
+                    scrolled.width,
+                    scrolled.height,
+                    1706,
+                    145,
+                    885,
+                );
+                continue;
+            };
+            // Field-verified thumb→content map (2026-12-15): thumb ≈ 156 = list top (`稀有度/职阶`),
+            // thumb ≈ 346..395 = `种类` row visible (dialog default), thumb ≈ 446 = effect-checkbox list.
+            // A requested thumb drag lands at ~0.83x (346 -> 256 requested, landed 271), so overshoot
+            // the aim by 1/0.83 to converge on the target band in one or two rounds.
+            const KIND_THUMB_TARGET: f32 = 340.0;
+            let go_down = ty < KIND_THUMB_TARGET;
+            let drag_from = ty.clamp(150.0, 520.0);
+            let drag_to = (KIND_THUMB_TARGET + (KIND_THUMB_TARGET - ty) / 0.83).clamp(150.0, 520.0);
             log_info(
                 "filter",
                 format!(
-                    "种类行未就绪，确定性重试 {}/3：{label} ({sy:.0}->{ey:.0})",
-                    attempt + 1
+                    "第 {round}/4 轮拖动弹窗滚动条 thumb {drag_from:.0}->{drag_to:.0} (目标={KIND_THUMB_TARGET}, 方向={})",
+                    if go_down { "向下" } else { "向上" }
                 ),
             );
             driver
                 .swipe(
-                    LogicalPoint::new(960.0, *sy),
-                    LogicalPoint::new(960.0, *ey),
+                    LogicalPoint::new(1706.0, drag_from),
+                    LogicalPoint::new(1706.0, drag_to),
                     SwipeOptions {
-                        duration_ms: 420,
-                        end_hold_ms: 140,
-                        steps: 18,
+                        duration_ms: 360,
+                        end_hold_ms: 180,
+                        steps: 16,
                     },
                 )
                 .await?;
@@ -2067,57 +1999,65 @@ where
                 145,
                 885,
             );
-            // Only trust a located row; never fall back to the fixed default `y` while retrying.
-            let Some(found_y) =
-                find_filter_kind_row_y(&scrolled.data, scrolled.width, scrolled.height)
-            else {
-                log_warn(
-                    "filter",
-                    format!(
-                        "重试 {}/3 仍未定位到「种类」行 (thumb={after_thumb:?})",
-                        attempt + 1
-                    ),
-                );
-                dump_filter_debug_frame(
-                    data_root,
-                    &format!("retry{}", attempt + 1),
-                    &scrolled,
-                    &format!("thumb={after_thumb:?} kind_y=None"),
-                );
-                continue;
-            };
-            kind_y = found_y;
-            pt_svt = LogicalPoint::new(PT_FILTER_KIND_SERVANT.x, kind_y);
-            pt_exp = LogicalPoint::new(PT_FILTER_KIND_EXP.x, kind_y);
-            pt_fou = LogicalPoint::new(PT_FILTER_KIND_FOU.x, kind_y);
-            let r1 = sample_filter_button_state(&scrolled, pt_svt);
-            let r2 = sample_filter_button_state(&scrolled, pt_exp);
-            let r3 = sample_filter_button_state(&scrolled, pt_fou);
-            svt_sel = r1.0;
-            svt_rgb = r1.1;
-            exp_sel = r2.0;
-            exp_rgb = r2.1;
-            fou_sel = r3.0;
-            fou_rgb = r3.1;
+            kind_y = find_filter_kind_row_y(&scrolled.data, scrolled.width, scrolled.height);
+            row_ready = kind_y.is_some_and(|ky| {
+                (280.0..=780.0).contains(&ky)
+                    && sample_filter_button_state(
+                        &scrolled,
+                        LogicalPoint::new(PT_FILTER_KIND_SERVANT.x, ky),
+                    )
+                    .0
+                    .is_some()
+                    && sample_filter_button_state(
+                        &scrolled,
+                        LogicalPoint::new(PT_FILTER_KIND_EXP.x, ky),
+                    )
+                    .0
+                    .is_some()
+                    && sample_filter_button_state(
+                        &scrolled,
+                        LogicalPoint::new(PT_FILTER_KIND_FOU.x, ky),
+                    )
+                    .0
+                    .is_some()
+            });
             log_info(
                 "filter",
                 format!(
-                    "重试 {}/3 采样 (thumb={after_thumb:?} kind_y={kind_y:.1}): 从者={svt_sel:?} rgb={svt_rgb:?} · 经验值={exp_sel:?} rgb={exp_rgb:?} · 芙芙={fou_sel:?} rgb={fou_rgb:?}",
-                    attempt + 1
+                    "第 {round}/4 轮后: thumb={after_thumb:?} kind_y={:?} ready={row_ready}",
+                    kind_y.map(|y| y.round())
                 ),
             );
-            if svt_sel.is_none() || exp_sel.is_none() || fou_sel.is_none() {
-                dump_filter_debug_frame(
-                    data_root,
-                    &format!("retry{}", attempt + 1),
-                    &scrolled,
-                    &format!(
-                        "thumb={after_thumb:?} kind_y={kind_y:.1} svt={svt_rgb:?} exp={exp_rgb:?} fou={fou_rgb:?}"
-                    ),
-                );
+            if row_ready {
+                break;
             }
+            dump_filter_debug_frame(
+                data_root,
+                &format!("scroll_round{}", round + 1),
+                &scrolled,
+                &format!(
+                    "thumb={after_thumb:?} kind_y={:?} ready=false",
+                    kind_y.map(|y| y.round())
+                ),
+            );
         }
     }
+
+    let mut kind_y = kind_y.unwrap_or(PT_FILTER_KIND_SERVANT.y);
+    let mut pt_svt = LogicalPoint::new(PT_FILTER_KIND_SERVANT.x, kind_y);
+    let mut pt_exp = LogicalPoint::new(PT_FILTER_KIND_EXP.x, kind_y);
+    let mut pt_fou = LogicalPoint::new(PT_FILTER_KIND_FOU.x, kind_y);
+
+    let (mut svt_sel, mut svt_rgb) = sample_filter_button_state(&scrolled, pt_svt);
+    let (mut exp_sel, mut exp_rgb) = sample_filter_button_state(&scrolled, pt_exp);
+    let (mut fou_sel, mut fou_rgb) = sample_filter_button_state(&scrolled, pt_fou);
+    log_info(
+        "filter",
+        format!(
+            "种类行采样 (thumb={:?} kind_y={kind_y:.1}): 从者={svt_sel:?} rgb={svt_rgb:?} · 经验值={exp_sel:?} rgb={exp_rgb:?} · 芙芙={fou_sel:?} rgb={fou_rgb:?}",
+            after_thumb
+        ),
+    );
 
     // If deterministic scrollbar + swipe still didn't expose `种类`, consult the bounded AI Advisor
     // inside `FilterDialog` bounds once to recover scroll position before falling back to `取消`.

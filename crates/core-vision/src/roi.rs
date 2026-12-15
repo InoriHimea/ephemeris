@@ -478,7 +478,35 @@ pub fn find_filter_kind_row_y(rgba: &[u8], width: u32, height: u32) -> Option<f3
     if in_band && 860u32.saturating_sub(b0) >= 48 {
         bands.push((b0, 860));
     }
-    bands.last().map(|&(y0, y1)| (y0 as f32 + y1 as f32) * 0.5)
+
+    // Disambiguate `种类` from other 3-button rows (`宝具类型`, `属性(秩序/中立/混沌)`,
+    // `属性(善/中庸/恶)`, ...). Live frames (2026-12-15) show the `种类` row is the only one directly
+    // followed by the 2-button `效果类型筛选适用对象` row (`宝具` / `持有技能`, centers `x≈800/1120`,
+    // nothing at `x=545` / `x=1380`). Require such a 2-button band within `[y1+40, y1+330]`.
+    let has_two_button_row_below = |y1: u32| -> bool {
+        let mut run = 0u32;
+        let mut best = 0u32;
+        let lo = y1 + 40;
+        let hi = (y1 + 330).min(860);
+        let mut y = lo;
+        while y <= hi {
+            let ok = is_btn(px(800, y))
+                && is_btn(px(1120, y))
+                && !is_btn(px(545, y))
+                && !is_btn(px(1380, y))
+                && is_bg(px(330, y))
+                && is_bg(px(1580, y));
+            run = if ok { run + 2 } else { 0 };
+            best = best.max(run);
+            y += 2;
+        }
+        best >= 40
+    };
+    bands
+        .iter()
+        .rev()
+        .find(|&&(_, y1)| has_two_button_row_below(y1))
+        .map(|&(y0, y1)| (y0 as f32 + y1 as f32) * 0.5)
 }
 
 /// Live recognized capacity counter (`current / capacity_limit`) from FGO CN's active
@@ -964,6 +992,36 @@ mod tests {
         assert_eq!(parse_bottom_ocr_text("宝具Lv.5"), (None, Some(5)));
         assert_eq!(parse_bottom_ocr_text("NP 3"), (None, Some(3)));
         assert_eq!(parse_bottom_ocr_text("MAX"), (Some(100), None));
+    }
+
+    #[test]
+    fn filter_kind_row_locator_requires_two_button_row_below() {
+        let paint = |buf: &mut [u8], x0: u32, y0: u32, w: u32, h: u32, rgba: [u8; 4]| {
+            for y in y0..(y0 + h).min(1080) {
+                for x in x0..(x0 + w).min(1920) {
+                    let p = ((y * 1920 + x) * 4) as usize;
+                    buf[p..p + 4].copy_from_slice(&rgba);
+                }
+            }
+        };
+        let blue = [64u8, 117, 206, 255];
+        // Dark-blue modal body (matches live `is_bg`: r<105 g<120 b<155).
+        let mut frame = vec![0u8; 1920 * 1080 * 4];
+        for px in frame.chunks_exact_mut(4) {
+            px.copy_from_slice(&[38, 60, 90, 255]);
+        }
+        // 3-button `种类` row at y=320..400 (button spans cover probe x=545 / 860 / 1175).
+        paint(&mut frame, 504, 320, 276, 80, blue);
+        paint(&mut frame, 824, 320, 276, 80, blue);
+        paint(&mut frame, 1142, 320, 276, 80, blue);
+        // Only a 3-button row (e.g. `属性(秩序/中立/混沌)`) -> must NOT be treated as `种类`.
+        assert_eq!(find_filter_kind_row_y(&frame, 1920, 1080), None);
+
+        // Add the 2-button `效果类型筛选适用对象` row below (x≈662..940 and 980..1260).
+        paint(&mut frame, 662, 545, 278, 95, blue);
+        paint(&mut frame, 980, 545, 278, 95, blue);
+        let y = find_filter_kind_row_y(&frame, 1920, 1080).expect("kind row located");
+        assert!((355.0..=365.0).contains(&y), "kind row center was {y}");
     }
 
     #[test]

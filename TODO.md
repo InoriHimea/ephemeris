@@ -1,6 +1,6 @@
 # Ephemeris（星历）研发任务规划（TODO & Execution Backlog）
 
-- **对应基线**：`spec-v1.1.0` · 当前工程版本：`v1.0.0-rc.20` · 功能追溯源：[feature.md](feature.md) · **已完成归档（45 项）**：[TODO-m.md](TODO-m.md)
+- **对应基线**：`spec-v1.1.0` · 当前工程版本：`v1.0.0-rc.21` · 功能追溯源：[feature.md](feature.md) · **已完成归档（45 项）**：[TODO-m.md](TODO-m.md)
 - **当前状态**：Phase 0 及 M1–M4 的全部跨平台 Rust 核心引擎、安全护栏、Wasmtime `.epkg` 沙箱、FGO 国服 4 大官方插件、Flutter Desktop Windows 控制台、CI 流水线及文档均已完成并通过 `MockReplay` 全量单测/对抗测试/并发 Dry-Run 压测（已移入 [TODO-m.md](TODO-m.md)）。
 - **以下为仅依赖物理 Windows 宿主机 / 真实游戏账号环境的实机验收门禁，以及 V2 远期扩展待办**：
 
@@ -25,6 +25,12 @@
     - [x] `ephemerisd/src/live_runner.rs` 导航：返回 `NavOutcome{Ready,ReadyEmpty,NotReached}`；弹层关闭分支（最多 3 次）；`Unknown` 先复核 3 次再判定；步数 12→20；`NotReached` 时盘点报错中止（不扫描、不写账本，会话进入 `FAILED`）。
     - [x] `ephemerisd/src/live_runner.rs` 筛选：种类行未就绪时确定性重试 3 轮（交替滚动）、重试期间不回退固定 `y=674`；失败自动存 `~/.ephemeris/filter_debug/`（PNG+TXT，保留最近 12 组）。
     - [x] 版本 `1.0.0-rc.20`（`Cargo.toml` + `Cargo.lock`）、`CHANGELOG.md` rc.20 条目。
+  - **rc.20 实机结果（2026-12-15 17:10–17:13，日志 + `filter_debug` 截图 + adb 只读复现）**：
+    - [x] fail-closed 生效：17:10:58 从子界面启动，导航循环 9 步后正确中止，**未写账本**（rc.19 曾写入 116 条垃圾 `__unknown__`）。
+    - [x] 识别：17:12 盘点第 1–9 页全部 `命中=12/6 未知=0`（rc.18 同类数据 unknown 5.4%）；仍需整库重扫验证整体比率。
+    - [ ] 导航循环（已在 rc.21 修）：公告连发多张，rc.20 的 X 预算仅 3 次且中间夹返回点击，`SubPage ↔ Modal` 乒乓后超限。
+    - [ ] 筛选（已在 rc.21 修，待实机验）：弹窗打开时「种类」行本已可见（thumb≈346，y 320–400），rc.20 无条件拖 thumb 把它推出视野；且 `find_filter_kind_row_y` 会把其他 3 按钮行误认为种类行。实测 thumb→内容映射：156=列表顶（稀有度/职阶）、346=种类、446=效果复选框区。
+  - **rc.21 已含改动**：导航 X 关闭预算 3→8 且期间不点返回，步数 20→24；筛选改为「先检测，已就绪不滚动；否则按 thumb 目标 340（0.83 衰减补偿）最多 4 轮」；`find_filter_kind_row_y` 增加「下方紧跟双按钮行（宝具/持有技能）」判别（6 帧实测零误判）并补单测；删除失效常量；修复 `modal_norm` 不再读取的赋值。版本 `1.0.0-rc.21`。
   - **环境备忘**：本机未装 Visual Studio C++ Build Tools（无 MSVC `link.exe`），`target/` 无历史产物，`rc.19` 包由 CI 构建；已将 stable 由 1.95.0 更新到 1.100.1（`rc.19` 要求 rustc 1.97）。本人选择**不在本机安装构建组件**，改走 CI 验证。
   - **发布步骤**（用户确认「推送到 CI 构建」）：先推 `main` 并确认 `Run Windows Clippy & workspace tests` 变绿，再单独推注解 tag `v1.0.0-rc.20` 触发 Release。
   - **剩余未完成**：
