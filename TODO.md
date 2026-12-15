@@ -51,7 +51,7 @@
       - rc.23 发布：main `1203c38` Linux Core 49582961725 / Windows 49582961661 success；tag `v1.0.0-rc.23` Release run 49584354939 success；GitHub Releases 已发布（非 draft，2026-12-15T16:10:57Z）`ephemeris-v1.0.0-rc.23-windows-x64.zip`（51,139,068 bytes）+ `.sha256`。
       - [ ] 本人实机复验 rc.23：保管室从者阶段应记 0 件且不写垃圾行；从「游戏公告」页启动验证任意页面导航。
       - [ ] 安全遗留（阻塞 FEAT-FGO-16 加锁）：空背景格子越过 `FEAT-SAFE-02` 的 0.995/0.015 门槛被认成具体从者。写操作前必须补「格内确有卡面」判定（卡框/星级/等级 ROI 存在性），不能只靠特征相似度。
-      - [ ] 账本中 `01a27a61-…` 那条保管室从者快照是垃圾数据；rc.23 重扫后会产生新快照（取最新），旧快照是否删除待本人决定（删除属于破坏性操作）。
+      - [x] 垃圾快照已删除（本人 2026-12-16 同意）：`01a27a61-4508-706d-b13a-1652160bdea7`（保管室从者，36 条 assets）已从 `warehouse_snapshots`/`assets` 删除；删除前用 SQLite backup API 备份到 `~/.ephemeris/backup-before-delete-20261216-001616.db`。
     - [ ] 任意页面启动仍未实测：rc.21/rc.22 两次实测都从「编制菜单」开始。
   - **rc.21 发布**：main `e60b17a` 两套 CI（Linux Core 49525085883 / Windows 49525086036）success；tag `v1.0.0-rc.21` Release run 49526663157 success；GitHub Releases 已发布 `ephemeris-v1.0.0-rc.21-windows-x64.zip`（51,137,714 bytes）+ `.sha256`。过程中 CI 抓到并已修复一处 clippy（`chunks_exact_to_as_chunks`，测试代码）。
   - **待本人实机验 rc.21**：[ ] 从公告/子页面发起盘点能自动关多张公告并进入仓库；[ ] 筛选打开后「种类」行直接命中并勾选「仅从者」；[ ] 整库重扫统计 `__unknown__` 比率（对比 rc.18 的 5.4%）。若仍失败，取 `~/.ephemeris/filter_debug/` 与日志 `[filter]`/`[nav]` 行。
