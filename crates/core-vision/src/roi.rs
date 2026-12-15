@@ -200,6 +200,10 @@ pub enum FgoUiScreenState {
     HubWithMenuButton,
     /// Any nested non-warehouse sub-page exposing the top-left `< 关闭 / 返回` button.
     SubPageWithBackButton,
+    /// Full-screen overlay with a top-right white `X` close box (e.g. `游戏公告`, event pop-ups).
+    /// Calibrated on a live `游戏公告` frame: the box frame reads `≈(12, 38, 51)` at both top
+    /// corners while warehouse / formation screens are bright (`> 145`) at the same points.
+    ModalWithTopRightClose,
     /// Dark scene-fade or loading transition frame (must wait for settle, never tap or scan).
     LoadingTransition,
     Unknown,
@@ -380,6 +384,32 @@ pub fn detect_fgo_screen_state(rgba: &[u8], width: u32, height: u32) -> FgoUiScr
     };
     if has_top_left_back {
         return FgoUiScreenState::SubPageWithBackButton;
+    }
+
+    // 5b. Top-right white `X` close box (`x=1818..1898, y=4..96`): dark blue-black frame on two
+    // corners + a large white glyph inside. Checked after the warehouse / hub / sub-page states so
+    // a recognized screen always wins; this only catches overlays such as `游戏公告`.
+    let has_top_right_close = {
+        let (fr, fg, fb) = sample_avg_rgb(1826, 20, 3);
+        let (cr, cg, cb) = sample_avg_rgb(1858, 8, 3);
+        let dark_frame = fr < 45.0 && fg < 70.0 && fb < 95.0 && cr < 45.0 && cg < 70.0 && cb < 95.0;
+        if !dark_frame {
+            false
+        } else {
+            let mut white = 0u32;
+            for y in 14..88u32 {
+                for x in 1822..1894u32 {
+                    let p = ((y * width + x) * 4) as usize;
+                    if rgba[p] > 225 && rgba[p + 1] > 225 && rgba[p + 2] > 225 {
+                        white += 1;
+                    }
+                }
+            }
+            white >= 220
+        }
+    };
+    if has_top_right_close {
+        return FgoUiScreenState::ModalWithTopRightClose;
     }
 
     // 6. Dark fade / loading transition frame (e.g. FormationMenu -> Inventory fade-to-black or
@@ -1022,6 +1052,26 @@ mod tests {
         assert_eq!(
             detect_fgo_screen_state(&sub, 1920, 1080),
             FgoUiScreenState::SubPageWithBackButton
+        );
+
+        // 7b. ModalWithTopRightClose (`游戏公告`: dark top bar + top-right white `X` box,
+        //     no top-left back pill, no bottom-right menu pill)
+        let mut modal = vec![80u8; 1920 * 1080 * 4];
+        paint_full(&mut modal, 0, 0, 1920, 104, [34, 34, 31, 255]);
+        paint_full(&mut modal, 1806, 2, 104, 102, [12, 38, 51, 255]);
+        paint_full(&mut modal, 1822, 14, 72, 74, [246, 246, 242, 255]);
+        paint_full(&mut modal, 1850, 42, 16, 18, [12, 38, 51, 255]);
+        assert_eq!(
+            detect_fgo_screen_state(&modal, 1920, 1080),
+            FgoUiScreenState::ModalWithTopRightClose
+        );
+        // Same geometry with a bright frame (not an overlay) must NOT classify as the modal.
+        let mut bright = vec![80u8; 1920 * 1080 * 4];
+        paint_full(&mut bright, 1806, 2, 104, 102, [183, 247, 250, 255]);
+        paint_full(&mut bright, 1822, 14, 72, 74, [246, 246, 242, 255]);
+        assert_eq!(
+            detect_fgo_screen_state(&bright, 1920, 1080),
+            FgoUiScreenState::Unknown
         );
 
         // 8. LoadingTransition (dark fade screen)

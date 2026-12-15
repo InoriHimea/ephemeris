@@ -6,7 +6,7 @@ use crate::ai_assistant::{
     configured_ai_recovery_budget, consult_error_recovery_advisor, AiRecoveryAction,
     AiRecoveryScope,
 };
-use crate::runtime_log::{log_debug, log_info, log_warn};
+use crate::runtime_log::{log_debug, log_error, log_info, log_warn};
 use anyhow::{Context, Result};
 use core_hal::{
     decode_png_to_rgba, encode_rgba_to_png, open_live_driver, DeviceDriver, RgbaFrame,
@@ -50,6 +50,8 @@ const SCROLLBAR_AT_TOP_MAX_Y: f32 = 295.0;
 
 /// Pixel-calibrated `1920x1080` FGO CN navigation & filter button coordinates.
 const PT_CLOSE_BACK: LogicalPoint = LogicalPoint::new(140.0, 58.0);
+/// Top-right white `X` close box of full-screen overlays (`游戏公告`, event pop-ups).
+const PT_TOP_RIGHT_CLOSE: LogicalPoint = LogicalPoint::new(1858.0, 52.0);
 const PT_BOTTOM_RIGHT_MENU: LogicalPoint = LogicalPoint::new(1778.0, 978.0);
 const PT_FORMATION_INVENTORY: LogicalPoint = LogicalPoint::new(1400.0, 709.0);
 const PT_FORMATION_SECOND_ARCHIVE: LogicalPoint = LogicalPoint::new(1380.0, 934.0);
@@ -454,6 +456,7 @@ fn format_fgo_screen_state_label(state: FgoUiScreenState) -> String {
         FgoUiScreenState::MenuDockOpen { .. } => "底部菜单栏（已展开）".to_owned(),
         FgoUiScreenState::HubWithMenuButton => "主界面/功能页（含菜单入口）".to_owned(),
         FgoUiScreenState::SubPageWithBackButton => "子界面（含返回按钮）".to_owned(),
+        FgoUiScreenState::ModalWithTopRightClose => "全屏弹层（右上角关闭）".to_owned(),
         FgoUiScreenState::LoadingTransition => "场景切换/加载过渡中".to_owned(),
         FgoUiScreenState::Unknown => "通用/未知界面".to_owned(),
     }
@@ -604,6 +607,7 @@ fn analyze_rgba_frame(
             | FgoUiScreenState::MenuDockOpen { .. }
             | FgoUiScreenState::HubWithMenuButton
             | FgoUiScreenState::SubPageWithBackButton
+            | FgoUiScreenState::ModalWithTopRightClose
             | FgoUiScreenState::LoadingTransition
     ) {
         let mut anchors: Vec<InspectedCellSummary> = Vec::new();
@@ -781,6 +785,19 @@ fn analyze_rgba_frame(
                     0,
                     "subpage_back",
                     "左上角「关闭/返回」".to_owned(),
+                    rect,
+                    false,
+                ));
+            }
+            FgoUiScreenState::ModalWithTopRightClose => {
+                let rect = LogicalRect::new(1806.0, 2.0, 104.0, 102.0);
+                if let Some(ref mut ov) = overlay {
+                    draw_rect(ov, rect, [0, 200, 255, 255], 3);
+                }
+                anchors.push(make_ui_anchor_cell(
+                    0,
+                    "modal_close",
+                    "右上角「关闭」".to_owned(),
                     rect,
                     false,
                 ));
@@ -1351,10 +1368,20 @@ async fn execute_bounded_ai_recovery(
     }
 }
 
+/// Outcome of `ensure_target_container_and_tab`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavOutcome {
+    /// Target warehouse tab is on screen and ready to scan.
+    Ready,
+    /// Target container is confirmed empty (e.g. `灵基保管室空间 0/300`).
+    ReadyEmpty,
+    /// Navigation gave up without reaching a recognized warehouse screen. Callers must NOT scan.
+    NotReached,
+}
+
 /// Automatically navigates between `编制` / `灵基一览` (`inventory`) / `灵基保管室` (`second_archive`),
 /// switches `灵基保管室 → 所持栏位` view mode when scanning Second Archive, and taps the target
 /// `从者` / `概念礼装` / `指令纹章` tab if not already active.
-/// Returns `Ok(true)` if the target container is confirmed empty (e.g. `灵基保管室空间 0/300`).
 #[allow(clippy::too_many_arguments)]
 async fn ensure_target_container_and_tab<F>(
     driver: &dyn DeviceDriver,
@@ -1365,7 +1392,7 @@ async fn ensure_target_container_and_tab<F>(
     wait_for_settle: bool,
     cancel_rx: Option<&watch::Receiver<bool>>,
     on_progress: &mut F,
-) -> Result<bool>
+) -> Result<NavOutcome>
 where
     F: FnMut(String, u8),
 {
@@ -1422,8 +1449,12 @@ where
     };
 
     let mut back_taps = 0u32;
+    let mut close_taps = 0u32;
     let mut loading_waits = 0u32;
-    for step in 0..12u32 {
+    let mut unknown_rechecks = 0u32;
+    // 3 overlay closes + 4 back taps + loading waits + 3 unknown rechecks + hub/menu/formation hops
+    // + tab switch.
+    for step in 0..20u32 {
         if is_cancelled() {
             anyhow::bail!("navigation cancelled by stop/panic-stop");
         }
@@ -1497,7 +1528,7 @@ where
                     wait_until_state_changes(state).await?;
                 } else {
                     log_info("nav", format!("已就绪：灵基一览 tab#{active_tab}"));
-                    return Ok(false);
+                    return Ok(NavOutcome::Ready);
                 }
             }
             FgoUiScreenState::SecondArchive {
@@ -1548,14 +1579,18 @@ where
                             archive_current, archive_capacity
                         ),
                     );
-                    return Ok(is_empty);
+                    return Ok(if is_empty {
+                        NavOutcome::ReadyEmpty
+                    } else {
+                        NavOutcome::Ready
+                    });
                 }
             }
             FgoUiScreenState::LoadingTransition => {
                 loading_waits += 1;
                 if loading_waits > 5 {
-                    log_warn("nav", "持续检测到黑屏/加载过渡画面，保持安全不盲点并继续");
-                    return Ok(false);
+                    log_warn("nav", "持续检测到黑屏/加载过渡画面，停止导航（不扫描）");
+                    return Ok(NavOutcome::NotReached);
                 }
                 on_progress("nav:等待场景切换动画完成".to_owned(), 1);
                 log_info(
@@ -1591,6 +1626,26 @@ where
                     ),
                 );
                 driver.tap(pt, tap_hold).await?;
+                wait_until_state_changes(state).await?;
+            }
+            FgoUiScreenState::ModalWithTopRightClose => {
+                if close_taps >= 3 {
+                    log_warn(
+                        "nav",
+                        "连续 3 次点击右上角「关闭」后弹层仍未消失，停止导航（不扫描）",
+                    );
+                    return Ok(NavOutcome::NotReached);
+                }
+                close_taps += 1;
+                on_progress(format!("nav:关闭全屏弹层 ({close_taps}/3)"), 1);
+                log_info(
+                    "nav",
+                    format!(
+                        "检测到全屏弹层（如游戏公告），点击右上角「关闭」({:.0}, {:.0}) ({close_taps}/3)",
+                        PT_TOP_RIGHT_CLOSE.x, PT_TOP_RIGHT_CLOSE.y
+                    ),
+                );
+                driver.tap(PT_TOP_RIGHT_CLOSE, tap_hold).await?;
                 wait_until_state_changes(state).await?;
             }
             FgoUiScreenState::SubPageWithBackButton => {
@@ -1631,13 +1686,27 @@ where
                     {
                         continue;
                     }
-                    return Ok(false);
+                    return Ok(NavOutcome::NotReached);
                 } else {
-                    log_warn("nav", "连续返回 4 次后仍未到达编制/主界面，安全停止导航");
-                    return Ok(false);
+                    log_warn(
+                        "nav",
+                        "连续返回 4 次后仍未到达编制/主界面，停止导航（不扫描）",
+                    );
+                    return Ok(NavOutcome::NotReached);
                 }
             }
             FgoUiScreenState::Unknown => {
+                // `Unknown` can be a transient frame (scene fade-in right after tapping into the
+                // warehouse). Re-capture a few times before concluding the screen is truly unknown.
+                if wait_for_settle && unknown_rechecks < 3 {
+                    unknown_rechecks += 1;
+                    log_info(
+                        "nav",
+                        format!("画面暂未识别 (Unknown)，等待稳定后复核 ({unknown_rechecks}/3)"),
+                    );
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    continue;
+                }
                 if wait_for_settle && *ai_budget > 0 {
                     let goal = format!(
                         "导航至 FGO {} 的 {} 页签（若存在公告/活动弹窗请先安全关闭，或在主界面点击右下角菜单进入编队）",
@@ -1666,14 +1735,53 @@ where
                 }
                 log_warn(
                     "nav",
-                    "未识别到标准 FGO 编制/仓库/菜单界面 (Unknown)，保持安全不盲点并继续",
+                    "未识别到标准 FGO 编制/仓库/菜单界面 (Unknown)，停止导航且不扫描（请手动进入灵基一览后重试）",
                 );
-                // Unknown screen (e.g. battle or synthetic test grid): do not tap blindly
-                return Ok(false);
+                // Unknown screen (e.g. battle or synthetic test grid): do not tap blindly, and
+                // never fall through to scanning an unrecognized screen.
+                return Ok(NavOutcome::NotReached);
             }
         }
     }
-    Ok(false)
+    log_warn("nav", "导航步数用尽仍未到达目标仓库页，停止导航（不扫描）");
+    Ok(NavOutcome::NotReached)
+}
+
+/// Best-effort evidence dump for the in-game filter automation: saves the normalized modal frame
+/// as `<data_root>/filter_debug/<epoch_ms>_<tag>.png` plus a sibling `.txt` with probe values, and
+/// keeps only the 12 most recent PNG/TXT pairs (ordered by file modification time). Never fails the scan.
+fn dump_filter_debug_frame(data_root: &Path, tag: &str, frame: &RgbaFrame, note: &str) {
+    let dir = data_root.join("filter_debug");
+    let stem = format!("{}_{}", now_epoch_ms(), tag);
+    let png = dir.join(format!("{stem}.png"));
+    if write_parent_dir(&png).is_err() || encode_rgba_to_png(frame, &png).is_err() {
+        return;
+    }
+    let _ = std::fs::write(dir.join(format!("{stem}.txt")), note);
+    // Retention: keep newest 12 pairs. Sort by mtime (stable name tie-break) so two dumps written in
+    // the same millisecond are never mis-ordered, and delete each PNG together with its TXT.
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let p = e.path();
+                if p.extension().and_then(|x| x.to_str()) != Some("png") {
+                    return None;
+                }
+                let mt = e.metadata().and_then(|m| m.modified()).ok()?;
+                Some((mt, p))
+            })
+            .collect(),
+        Err(_) => return,
+    };
+    files.sort();
+    if files.len() <= 12 {
+        return;
+    }
+    for (_, old_png) in &files[..files.len() - 12] {
+        let _ = std::fs::remove_file(old_png.with_extension("txt"));
+        let _ = std::fs::remove_file(old_png);
+    }
 }
 
 /// Automatically applies FGO CN's in-game `筛选 → 种类：仅从者` filter (`从者=白选中, 经验值=蓝, 芙芙=蓝`).
@@ -1902,6 +2010,114 @@ where
             after_thumb
         ),
     );
+
+    // Deterministic retry (no AI budget): when the `种类` row is not exposed / not sampling as
+    // white-or-blue yet, re-scroll the modal body by alternating amounts up to 3 times and
+    // re-locate the row each time. Every failed attempt dumps the modal frame + probe values to
+    // `<data_root>/filter_debug/` so a live run always leaves concrete evidence for calibration.
+    if svt_sel.is_none() || exp_sel.is_none() || fou_sel.is_none() {
+        dump_filter_debug_frame(
+            data_root,
+            "initial",
+            &scrolled,
+            &format!(
+                "thumb={after_thumb:?} kind_y={kind_y:.1} svt={svt_rgb:?} exp={exp_rgb:?} fou={fou_rgb:?}"
+            ),
+        );
+        // Alternating scroll plan: (start_y, end_y) of an interior drag (positive = content moves up).
+        let retry_plan: [(f32, f32, &str); 3] = [
+            (740.0, 440.0, "向下滚 300px"),
+            (440.0, 740.0, "向上回滚 300px"),
+            (700.0, 560.0, "向下滚 140px"),
+        ];
+        for (attempt, (sy, ey, label)) in retry_plan.iter().enumerate() {
+            if is_cancelled() {
+                anyhow::bail!("filter cancelled by stop/panic-stop");
+            }
+            if svt_sel.is_some() && exp_sel.is_some() && fou_sel.is_some() {
+                break;
+            }
+            log_info(
+                "filter",
+                format!(
+                    "种类行未就绪，确定性重试 {}/3：{label} ({sy:.0}->{ey:.0})",
+                    attempt + 1
+                ),
+            );
+            driver
+                .swipe(
+                    LogicalPoint::new(960.0, *sy),
+                    LogicalPoint::new(960.0, *ey),
+                    SwipeOptions {
+                        duration_ms: 420,
+                        end_hold_ms: 140,
+                        steps: 18,
+                    },
+                )
+                .await?;
+            if wait_for_settle {
+                tokio::time::sleep(Duration::from_millis(450)).await;
+            }
+            scrolled = capture_norm().await?;
+            after_thumb = estimate_scrollbar_thumb_y_in_range(
+                &scrolled.data,
+                scrolled.width,
+                scrolled.height,
+                1706,
+                145,
+                885,
+            );
+            // Only trust a located row; never fall back to the fixed default `y` while retrying.
+            let Some(found_y) =
+                find_filter_kind_row_y(&scrolled.data, scrolled.width, scrolled.height)
+            else {
+                log_warn(
+                    "filter",
+                    format!(
+                        "重试 {}/3 仍未定位到「种类」行 (thumb={after_thumb:?})",
+                        attempt + 1
+                    ),
+                );
+                dump_filter_debug_frame(
+                    data_root,
+                    &format!("retry{}", attempt + 1),
+                    &scrolled,
+                    &format!("thumb={after_thumb:?} kind_y=None"),
+                );
+                continue;
+            };
+            kind_y = found_y;
+            pt_svt = LogicalPoint::new(PT_FILTER_KIND_SERVANT.x, kind_y);
+            pt_exp = LogicalPoint::new(PT_FILTER_KIND_EXP.x, kind_y);
+            pt_fou = LogicalPoint::new(PT_FILTER_KIND_FOU.x, kind_y);
+            let r1 = sample_filter_button_state(&scrolled, pt_svt);
+            let r2 = sample_filter_button_state(&scrolled, pt_exp);
+            let r3 = sample_filter_button_state(&scrolled, pt_fou);
+            svt_sel = r1.0;
+            svt_rgb = r1.1;
+            exp_sel = r2.0;
+            exp_rgb = r2.1;
+            fou_sel = r3.0;
+            fou_rgb = r3.1;
+            log_info(
+                "filter",
+                format!(
+                    "重试 {}/3 采样 (thumb={after_thumb:?} kind_y={kind_y:.1}): 从者={svt_sel:?} rgb={svt_rgb:?} · 经验值={exp_sel:?} rgb={exp_rgb:?} · 芙芙={fou_sel:?} rgb={fou_rgb:?}",
+                    attempt + 1
+                ),
+            );
+            if svt_sel.is_none() || exp_sel.is_none() || fou_sel.is_none() {
+                dump_filter_debug_frame(
+                    data_root,
+                    &format!("retry{}", attempt + 1),
+                    &scrolled,
+                    &format!(
+                        "thumb={after_thumb:?} kind_y={kind_y:.1} svt={svt_rgb:?} exp={exp_rgb:?} fou={fou_rgb:?}"
+                    ),
+                );
+            }
+        }
+    }
 
     // If deterministic scrollbar + swipe still didn't expose `种类`, consult the bounded AI Advisor
     // inside `FilterDialog` bounds once to recover scroll position before falling back to `取消`.
@@ -2159,9 +2375,8 @@ where
     } else {
         0
     };
-    let mut container_known_empty = false;
     if params.auto_navigate {
-        container_known_empty = ensure_target_container_and_tab(
+        match ensure_target_container_and_tab(
             driver,
             ledger.data_root(),
             &mut ai_budget,
@@ -2171,9 +2386,27 @@ where
             cancel_rx.as_ref(),
             &mut on_progress,
         )
-        .await?;
-        if container_known_empty {
-            log_info("scan", "目标仓库识别为空 (0/300)，无需翻页直接完成");
+        .await?
+        {
+            NavOutcome::ReadyEmpty => {
+                container_known_empty = true;
+                log_info("scan", "目标仓库识别为空 (0/300)，无需翻页直接完成");
+            }
+            NavOutcome::Ready => {}
+            NavOutcome::NotReached => {
+                // Fail-closed: never segment / swipe / commit a ledger snapshot on an
+                // unrecognized screen (e.g. `游戏公告`, battle, shop).
+                log_error(
+                    "scan",
+                    "未能自动导航到目标仓库页，已中止本次盘点（未扫描、未写入账本）；请手动进入灵基一览/灵基保管室后重试",
+                );
+                on_progress("nav:failed_not_reached".to_owned(), 2);
+                anyhow::bail!(
+                    "auto-navigation did not reach the target warehouse screen ({}/{})",
+                    params.container_id,
+                    params.asset_category
+                );
+            }
         }
     }
 

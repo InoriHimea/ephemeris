@@ -1,10 +1,40 @@
 # Ephemeris（星历）研发任务规划（TODO & Execution Backlog）
 
-- **对应基线**：`spec-v1.1.0` · 当前工程版本：`v1.0.0-rc.9` · 功能追溯源：[feature.md](feature.md) · **已完成归档（45 项）**：[TODO-m.md](TODO-m.md)
+- **对应基线**：`spec-v1.1.0` · 当前工程版本：`v1.0.0-rc.20` · 功能追溯源：[feature.md](feature.md) · **已完成归档（45 项）**：[TODO-m.md](TODO-m.md)
 - **当前状态**：Phase 0 及 M1–M4 的全部跨平台 Rust 核心引擎、安全护栏、Wasmtime `.epkg` 沙箱、FGO 国服 4 大官方插件、Flutter Desktop Windows 控制台、CI 流水线及文档均已完成并通过 `MockReplay` 全量单测/对抗测试/并发 Dry-Run 压测（已移入 [TODO-m.md](TODO-m.md)）。
 - **以下为仅依赖物理 Windows 宿主机 / 真实游戏账号环境的实机验收门禁，以及 V2 远期扩展待办**：
 
 ---
+
+## [进行中] rc.18 本机实测反馈三项修复：识别 95%→目标、任意页面发起盘点、筛选动作（2026-12-15）
+
+- **原始目标**：针对 `v1.0.0-rc.18` 本机实测反馈修复三件事，使盘点可在任意页面一键启动且识别稳定。
+  - **用户原话要点**：识别约 95% 成功、约 5% 失败；必须手动进到管理仓库（仓库界面）才能开始执行，不能从任意页面开始执行盘点；筛选功能仍没有正常动作处理。
+  - **验收标准**：
+    - [ ] 验收-1 识别：在实机全仓盘点中 `__unknown__`/失败格占比由约 5% 降至可解释（剩余失败均有截图+原因归档）；连续 3 次全仓盘点结果一致。
+    - [ ] 验收-2 任意页面启动：从游戏内任意界面（主界面/菜单/其他列表页）点击「开始盘点」，程序自动导航至强化 → 从者/礼装一览 → 现行所持/保管室并完成盘点，全程无需手动操作。
+    - [ ] 验收-3 筛选：客户端「筛选」打开游戏内筛选弹窗后，各筛选按钮与滚动条动作真实生效，盘点按筛选结果执行。
+  - **授权边界**：只读盘点导航/点击均为非写入操作；不改安全护栏阈值（`FEAT-SAFE-02`）放松判定；不发版，除非本人另行要求。
+  - **状态**：进行中（2026-12-15 开始）；已同步至 `v1.0.0-rc.19`（本机运行的是 rc.19 发行包，本地仓库原落后 1 提交）。
+  - **已取证根因**（`~/.ephemeris/logs/ephemerisd-20261215.log` + `live_preview` / `audit_snapshots` 截图，15:17 实测停在「游戏公告」页）：
+    - 验收-2 导航：公告页关闭键是右上 `X`，rc.19 误判为 `SubPageWithBackButton` 并点左上 (140,58)；下一帧判为 `Unknown` 后直接放弃，无后续导航动作。
+    - 连带缺陷：导航放弃后未中止盘点，在公告页识别出 `7x2` 网格、连续翻页，并把 116 条 `__unknown__` 写入账本（`matched=0 unknown=26/45/45`）。
+    - 验收-3 筛选：`14:07:22 种类行采样 thumb=356 kind_y=798 从者=None rgb=(44,48,42)` → 「种类按钮颜色未全部匹配白/蓝，安全取消」；即行定位落到非按钮区后直接取消，未重试。
+  - **rc.20 已含改动**（本机无法编译，仅过 `cargo fmt --check`；编译/clippy/测试交由 GitHub Actions）：
+    - [x] `core-vision/src/roi.rs`：新增 `ModalWithTopRightClose` 状态（右上角 `X` 关闭框，实测公告页两角 `(12,38,51)` / 仓库页 `>145`），含正反例合成帧单测。
+    - [x] `ephemerisd/src/live_runner.rs` 导航：返回 `NavOutcome{Ready,ReadyEmpty,NotReached}`；弹层关闭分支（最多 3 次）；`Unknown` 先复核 3 次再判定；步数 12→20；`NotReached` 时盘点报错中止（不扫描、不写账本，会话进入 `FAILED`）。
+    - [x] `ephemerisd/src/live_runner.rs` 筛选：种类行未就绪时确定性重试 3 轮（交替滚动）、重试期间不回退固定 `y=674`；失败自动存 `~/.ephemeris/filter_debug/`（PNG+TXT，保留最近 12 组）。
+    - [x] 版本 `1.0.0-rc.20`（`Cargo.toml` + `Cargo.lock`）、`CHANGELOG.md` rc.20 条目。
+  - **环境备忘**：本机未装 Visual Studio C++ Build Tools（无 MSVC `link.exe`），`target/` 无历史产物，`rc.19` 包由 CI 构建；已将 stable 由 1.95.0 更新到 1.100.1（`rc.19` 要求 rustc 1.97）。本人选择**不在本机安装构建组件**，改走 CI 验证。
+  - **发布步骤**（用户确认「推送到 CI 构建」）：先推 `main` 并确认 `Run Windows Clippy & workspace tests` 变绿，再单独推注解 tag `v1.0.0-rc.20` 触发 Release。
+  - **剩余未完成**：
+    - [ ] CI 验证：`main` 上 clippy + workspace tests 全绿；`v1.0.0-rc.20` Release 产出 ZIP。
+    - [ ] 验收-2 实机：从「游戏公告」/主界面/子页面点击盘点，确认自动关闭弹层并导航进仓库（需本人用 rc.20 包实测）。
+    - [ ] 验收-3 实机：筛选仍未做坐标校准；rc.20 实测若仍失败，取 `~/.ephemeris/filter_debug/` 文件定位（探针位置错还是阈值错）。
+    - [ ] 验收-1 识别：5% 失败尚未归类。起点：`~/.ephemeris/exports/acc-main_1797314864790.json` + `live_preview` PNG，逐条看 `__unknown__` 的页码/位置分布，区分固定卡（特征缺失）/固定位置（网格相位）/随机（光照、去重）。**不得放宽 `FEAT-SAFE-02` 的 0.995/0.015 阈值**。
+    - [ ] rc.21 候选：扫描循环中段守卫（B 服 SDK 弹窗盘点中途出现时中止，而不是继续滑）。此项刻意未在 rc.20 加入，避免误杀过渡帧。
+    - [ ] 文档断层（既存）：`CHANGELOG.md` 自 rc.10 起至 rc.19 无条目，rc.20 条目紧跟 rc.9；暂不回填。
+  - **证据**：见 [TODO-m.md](TODO-m.md) 同名节（完成后移入）。
 
 ## 待本地 Windows 实机执行的验收门禁（Hardware / Live-Device Gates）
 
