@@ -1,6 +1,6 @@
 # Ephemeris（星历）研发任务规划（TODO & Execution Backlog）
 
-- **对应基线**：`spec-v1.1.0` · 当前工程版本：`v1.0.0-rc.22` · 功能追溯源：[feature.md](feature.md) · **已完成归档（45 项）**：[TODO-m.md](TODO-m.md)
+- **对应基线**：`spec-v1.1.0` · 当前工程版本：`v1.0.0-rc.23` · 功能追溯源：[feature.md](feature.md) · **已完成归档（45 项）**：[TODO-m.md](TODO-m.md)
 - **当前状态**：Phase 0 及 M1–M4 的全部跨平台 Rust 核心引擎、安全护栏、Wasmtime `.epkg` 沙箱、FGO 国服 4 大官方插件、Flutter Desktop Windows 控制台、CI 流水线及文档均已完成并通过 `MockReplay` 全量单测/对抗测试/并发 Dry-Run 压测（已移入 [TODO-m.md](TODO-m.md)）。
 - **以下为仅依赖物理 Windows 宿主机 / 真实游戏账号环境的实机验收门禁，以及 V2 远期扩展待办**：
 
@@ -45,7 +45,12 @@
     - [x] `find_filter_kind_row_y` 不改：新帧（`种类` y=583/395）与旧帧均正确命中，职阶/副属性等行不误判。
     - [x] 筛选 fail-closed：要求筛选但画面不是仓库、弹窗打不开、找不到「种类」行、按钮采样失败、勾选后校验不符 → 点「取消」并 `bail!`，批量盘点整段中止（`server.rs` 批量循环遇 `Err` 即停，不写快照）。
     - [x] CI 验证：main `bec24ec` Linux Core 49569246000 / Windows 49569246114 均 success；注解 tag `v1.0.0-rc.22` 已推，Release run 49572538456 success；GitHub Releases `v1.0.0-rc.22` 已发布（非 draft，2026-12-15T15:18:01Z）：`ephemeris-v1.0.0-rc.22-windows-x64.zip`（51,137,597 bytes）+ `.sha256`。
-    - [ ] 实机复验（本人）：保管室从者阶段筛选生效并给出真实从者数；整库重扫后看 5 阶段是否全部完成。
+    - [x] 实机复验 rc.22（2026-12-15 23:41–23:45，本人只跑 2 个从者阶段）：灵基一览从者 `items=342 matched=341 unknown=1`；保管室筛选第 9 轮定位到「种类」行（thumb=379, kind_y=551）并勾选校验通过。
+    - [ ] 新缺陷（rc.23 修）：保管室实际 0 个从者，筛选后游戏显示「没有符合设定条件的对象。」，扫描把空背景切成 `7x3` 网格，写入 36 条垃圾记录（快照 `01a27a61-…`，33 条 `__unknown__`、3 条误认「源赖光」置信度 0.996 margin 0.189）。截图 `live_preview/scan_1797349524484_4.png`。
+      - rc.23 改动：`core-vision::is_empty_list_notice`（暗灰面板 + 一行白字；114 张历史帧仅此 1 张命中）+ 扫描首帧命中即按 0 件记录、不切格；含合成帧单测。
+      - [ ] 安全遗留（阻塞 FEAT-FGO-16 加锁）：空背景格子越过 `FEAT-SAFE-02` 的 0.995/0.015 门槛被认成具体从者。写操作前必须补「格内确有卡面」判定（卡框/星级/等级 ROI 存在性），不能只靠特征相似度。
+      - [ ] 账本中 `01a27a61-…` 那条保管室从者快照是垃圾数据；rc.23 重扫后会产生新快照（取最新），旧快照是否删除待本人决定（删除属于破坏性操作）。
+    - [ ] 任意页面启动仍未实测：rc.21/rc.22 两次实测都从「编制菜单」开始。
   - **rc.21 发布**：main `e60b17a` 两套 CI（Linux Core 49525085883 / Windows 49525086036）success；tag `v1.0.0-rc.21` Release run 49526663157 success；GitHub Releases 已发布 `ephemeris-v1.0.0-rc.21-windows-x64.zip`（51,137,714 bytes）+ `.sha256`。过程中 CI 抓到并已修复一处 clippy（`chunks_exact_to_as_chunks`，测试代码）。
   - **待本人实机验 rc.21**：[ ] 从公告/子页面发起盘点能自动关多张公告并进入仓库；[ ] 筛选打开后「种类」行直接命中并勾选「仅从者」；[ ] 整库重扫统计 `__unknown__` 比率（对比 rc.18 的 5.4%）。若仍失败，取 `~/.ephemeris/filter_debug/` 与日志 `[filter]`/`[nav]` 行。
   - **环境备忘**：本机未装 Visual Studio C++ Build Tools（无 MSVC `link.exe`），`target/` 无历史产物，`rc.19` 包由 CI 构建；已将 stable 由 1.95.0 更新到 1.100.1（`rc.19` 要求 rustc 1.97）。本人选择**不在本机安装构建组件**，改走 CI 验证。

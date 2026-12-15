@@ -23,10 +23,10 @@ use core_vision::{
     compute_center_dhash64, compute_dynamic_scan_max_pages, crop_and_resize_rgba,
     decode_features_bin, detect_active_tab_capacity, detect_fgo_screen_state,
     estimate_scrollbar_thumb_y_at_x, estimate_scrollbar_thumb_y_in_range,
-    extract_center_embedding_128, find_filter_kind_row_y, inspect_card_rois, viewport_diff_ratio,
-    CellRowSignature, FeatureIndex, FgoUiScreenState, GridSegmenter, ScrollDeduplicator,
-    CARD_NORM_HEIGHT, CARD_NORM_WIDTH, FGO_GRID_VIEWPORT, FGO_SECOND_ARCHIVE_VIEWPORT,
-    SCROLL_END_HOLD_MS,
+    extract_center_embedding_128, find_filter_kind_row_y, inspect_card_rois, is_empty_list_notice,
+    viewport_diff_ratio, CellRowSignature, FeatureIndex, FgoUiScreenState, GridSegmenter,
+    ScrollDeduplicator, CARD_NORM_HEIGHT, CARD_NORM_WIDTH, FGO_GRID_VIEWPORT,
+    FGO_SECOND_ARCHIVE_VIEWPORT, SCROLL_END_HOLD_MS,
 };
 use ephemeris_plugin_sdk::{
     AssetRecord, CatalogEntry, LogicalPoint, LogicalRect, UNKNOWN_ASSET_ID,
@@ -2458,6 +2458,23 @@ where
             continue;
         }
         filter_dismiss_retries = 0;
+        // An in-game filter that matches nothing replaces the grid with a centered
+        // `没有符合设定条件的对象。` notice; record the stage as empty instead of segmenting the
+        // bare background into phantom cells.
+        if page_idx == 0
+            && is_empty_list_notice(
+                &analyzed.norm_frame.data,
+                analyzed.norm_frame.width,
+                analyzed.norm_frame.height,
+            )
+        {
+            log_info(
+                "scan",
+                "列表显示「没有符合设定条件的对象。」，本阶段按 0 件记录（不切格、不识别）",
+            );
+            reached_pixel_end = true;
+            break;
+        }
         if page_idx == 0 {
             first_overlay = analyzed.overlay_frame;
             // Live-calibrate dynamic page ceiling from actual active tab `current / capacity_limit`

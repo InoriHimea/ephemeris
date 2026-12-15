@@ -509,6 +509,54 @@ pub fn find_filter_kind_row_y(rgba: &[u8], width: u32, height: u32) -> Option<f3
         .map(|&(y0, y1)| (y0 as f32 + y1 as f32) * 0.5)
 }
 
+/// Detects FGO CN's centered `没有符合设定条件的对象。` notice that replaces the warehouse grid
+/// when an in-game filter matches nothing (e.g. `仅从者` on a Second Archive that only holds EXP
+/// cards). Live frame 2026-12-15 (rc.22): a uniform dark-grey panel (`≈(44..51, 53..59, 58..65)`,
+/// per-channel std `< 10`) spans `y ≈ 545..780` with one line of white text at `y ≈ 630..690`.
+/// Without this check the empty background was segmented into a phantom `7x3` grid and written to
+/// the ledger as 33 `__unknown__` plus 3 false matches.
+pub fn is_empty_list_notice(rgba: &[u8], width: u32, height: u32) -> bool {
+    if width < 1900 || height < 1060 || rgba.len() != (width as usize) * (height as usize) * 4 {
+        return false;
+    }
+    // Probe x-range is shared by the Second Archive (panel x≈222..1390) and the wider Inventory
+    // grid, whose centered panel shifts right; both contain x = 430..1340.
+    let dark_uniform = |y0: u32, y1: u32| -> bool {
+        let mut sum = [0f64; 3];
+        let mut sq = [0f64; 3];
+        let mut n = 0f64;
+        for y in (y0..y1).step_by(2) {
+            for x in (430..1340u32).step_by(3) {
+                let p = ((y * width + x) * 4) as usize;
+                let px = [rgba[p] as f64, rgba[p + 1] as f64, rgba[p + 2] as f64];
+                for ((s, q), v) in sum.iter_mut().zip(sq.iter_mut()).zip(px) {
+                    *s += v;
+                    *q += v * v;
+                }
+                n += 1.0;
+            }
+        }
+        (0..3).all(|c| {
+            let mean = sum[c] / n;
+            let var = (sq[c] / n - mean * mean).max(0.0);
+            mean < 80.0 && var.sqrt() < 14.0
+        })
+    };
+    if !dark_uniform(560, 610) || !dark_uniform(700, 765) {
+        return false;
+    }
+    let mut white = 0u32;
+    for y in 630..690u32 {
+        for x in 650..1120u32 {
+            let p = ((y * width + x) * 4) as usize;
+            if rgba[p] > 200 && rgba[p + 1] > 200 && rgba[p + 2] > 200 {
+                white += 1;
+            }
+        }
+    }
+    white >= 1500
+}
+
 /// Live recognized capacity counter (`current / capacity_limit`) from FGO CN's active
 /// warehouse tab header (`从者` / `概念礼装` / `指令纹章` in both Inventory and Second Archive).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1022,6 +1070,34 @@ mod tests {
         paint(&mut frame, 980, 545, 278, 95, blue);
         let y = find_filter_kind_row_y(&frame, 1920, 1080).expect("kind row located");
         assert!((355.0..=365.0).contains(&y), "kind row center was {y}");
+    }
+
+    #[test]
+    fn empty_list_notice_detection() {
+        let paint = |buf: &mut [u8], x0: u32, y0: u32, w: u32, h: u32, rgba: [u8; 4]| {
+            for y in y0..(y0 + h).min(1080) {
+                for x in x0..(x0 + w).min(1920) {
+                    let p = ((y * 1920 + x) * 4) as usize;
+                    buf[p..p + 4].copy_from_slice(&rgba);
+                }
+            }
+        };
+        // Bright crystalline background behind the panel (as on the live Second Archive frame).
+        let mut frame = vec![0u8; 1920 * 1080 * 4];
+        paint(&mut frame, 0, 0, 1920, 1080, [150, 175, 190, 255]);
+        assert!(!is_empty_list_notice(&frame, 1920, 1080));
+
+        // Dark-grey notice panel with one line of white text.
+        paint(&mut frame, 222, 545, 1168, 235, [48, 56, 61, 255]);
+        assert!(
+            !is_empty_list_notice(&frame, 1920, 1080),
+            "panel without text must not match"
+        );
+        paint(&mut frame, 470, 640, 650, 40, [245, 245, 245, 255]);
+        assert!(is_empty_list_notice(&frame, 1920, 1080));
+
+        // Wrong buffer size never matches.
+        assert!(!is_empty_list_notice(&frame[..16], 1920, 1080));
     }
 
     #[test]
