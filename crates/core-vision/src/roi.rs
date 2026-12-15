@@ -1055,12 +1055,14 @@ mod tests {
         );
 
         // 7b. ModalWithTopRightClose (`游戏公告`: dark top bar + top-right white `X` box,
-        //     no top-left back pill, no bottom-right menu pill)
+        //     no top-left back pill, no bottom-right menu pill). The white glyph sits INSIDE the
+        //     dark frame (live frame: 478 white pixels inside `x=1822..1894, y=14..88`) so both
+        //     corner probes `(1826, 20)` and `1858, 8` stay on the dark blue-black frame.
         let mut modal = vec![80u8; 1920 * 1080 * 4];
         paint_full(&mut modal, 0, 0, 1920, 104, [34, 34, 31, 255]);
         paint_full(&mut modal, 1806, 2, 104, 102, [12, 38, 51, 255]);
-        paint_full(&mut modal, 1822, 14, 72, 74, [246, 246, 242, 255]);
-        paint_full(&mut modal, 1850, 42, 16, 18, [12, 38, 51, 255]);
+        paint_full(&mut modal, 1840, 24, 36, 56, [246, 246, 242, 255]);
+        paint_full(&mut modal, 1852, 42, 12, 20, [12, 38, 51, 255]);
         assert_eq!(
             detect_fgo_screen_state(&modal, 1920, 1080),
             FgoUiScreenState::ModalWithTopRightClose
@@ -1068,7 +1070,7 @@ mod tests {
         // Same geometry with a bright frame (not an overlay) must NOT classify as the modal.
         let mut bright = vec![80u8; 1920 * 1080 * 4];
         paint_full(&mut bright, 1806, 2, 104, 102, [183, 247, 250, 255]);
-        paint_full(&mut bright, 1822, 14, 72, 74, [246, 246, 242, 255]);
+        paint_full(&mut bright, 1840, 24, 36, 56, [246, 246, 242, 255]);
         assert_eq!(
             detect_fgo_screen_state(&bright, 1920, 1080),
             FgoUiScreenState::Unknown
