@@ -296,6 +296,50 @@ pub fn detect_fgo_screen_state(rgba: &[u8], width: u32, height: u32) -> FgoUiScr
     FgoUiScreenState::Unknown
 }
 
+/// Dynamically locates the vertical center `y` of a 3-button row (`x = 641, 960, 1278` with dark
+/// modal margins at `x = 330` and `x = 1580`) inside FGO CN's `筛选设定` modal (`y ∈ 320..820`).
+/// When the modal scrollbar thumb sits in `[340..425]`, returns the exact live `y` center of the
+/// `种类（从者 / 经验值 / 芙芙）` row regardless of ±150px scroll variance.
+pub fn find_filter_kind_row_y(rgba: &[u8], width: u32, height: u32) -> Option<f32> {
+    if width < 1900 || height < 1060 || rgba.len() != (width as usize) * (height as usize) * 4 {
+        return None;
+    }
+    let px = |x: u32, y: u32| -> (i32, i32, i32) {
+        let p = ((y * width + x) * 4) as usize;
+        (rgba[p] as i32, rgba[p + 1] as i32, rgba[p + 2] as i32)
+    };
+    let is_btn = |(r, g, b): (i32, i32, i32)| -> bool {
+        (r > 185 && g > 185 && b > 180) || (b - r > 55 && b > 140)
+    };
+    let is_bg = |(r, g, b): (i32, i32, i32)| -> bool { r < 95 && g < 115 && b < 150 };
+
+    // Group contiguous matching scanlines into bands and pick the bottommost band >= 36px tall
+    // (excludes `宝具类型` above `种类` if both happen to be visible simultaneously).
+    let mut bands: Vec<(u32, u32)> = Vec::new();
+    let mut in_band = false;
+    let mut b0 = 0u32;
+    for y in (320..=820u32).step_by(4) {
+        let ok = is_btn(px(541, y))
+            && is_btn(px(860, y))
+            && is_btn(px(1178, y))
+            && is_bg(px(330, y))
+            && is_bg(px(1580, y));
+        if ok && !in_band {
+            in_band = true;
+            b0 = y;
+        } else if !ok && in_band {
+            in_band = false;
+            if y.saturating_sub(b0) >= 36 {
+                bands.push((b0, y.saturating_sub(4)));
+            }
+        }
+    }
+    if in_band && 820u32.saturating_sub(b0) >= 36 {
+        bands.push((b0, 820));
+    }
+    bands.last().map(|&(y0, y1)| (y0 as f32 + y1 as f32) * 0.5)
+}
+
 /// Live recognized capacity counter (`current / capacity_limit`) from FGO CN's active
 /// warehouse tab header (`从者` / `概念礼装` / `指令纹章` in both Inventory and Second Archive).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -23,9 +23,10 @@ use core_vision::{
     compute_center_dhash64, compute_dynamic_scan_max_pages, crop_and_resize_rgba,
     decode_features_bin, detect_active_tab_capacity, detect_fgo_screen_state,
     estimate_scrollbar_thumb_y_at_x, estimate_scrollbar_thumb_y_in_range,
-    extract_center_embedding_128, inspect_card_rois, viewport_diff_ratio, CellRowSignature,
-    FeatureIndex, FgoUiScreenState, GridSegmenter, ScrollDeduplicator, CARD_NORM_HEIGHT,
-    CARD_NORM_WIDTH, FGO_GRID_VIEWPORT, FGO_SECOND_ARCHIVE_VIEWPORT, SCROLL_END_HOLD_MS,
+    extract_center_embedding_128, find_filter_kind_row_y, inspect_card_rois, viewport_diff_ratio,
+    CellRowSignature, FeatureIndex, FgoUiScreenState, GridSegmenter, ScrollDeduplicator,
+    CARD_NORM_HEIGHT, CARD_NORM_WIDTH, FGO_GRID_VIEWPORT, FGO_SECOND_ARCHIVE_VIEWPORT,
+    SCROLL_END_HOLD_MS,
 };
 use ephemeris_plugin_sdk::{
     AssetRecord, CatalogEntry, LogicalPoint, LogicalRect, UNKNOWN_ASSET_ID,
@@ -590,12 +591,15 @@ fn analyze_rgba_frame(
                         LogicalRect::new(1682.0, (ty - 46.0).clamp(145.0, 800.0), 48.0, 92.0),
                         false,
                     ));
-                    if (335.0..=415.0).contains(&ty) {
-                        for (id, label, pt) in [
-                            ("kind_servant", "种类:从者", PT_FILTER_KIND_SERVANT),
-                            ("kind_exp", "种类:经验值", PT_FILTER_KIND_EXP),
-                            ("kind_fou", "种类:芙芙", PT_FILTER_KIND_FOU),
+                    if (335.0..=430.0).contains(&ty) {
+                        let kind_y = find_filter_kind_row_y(&norm.data, norm.width, norm.height)
+                            .unwrap_or(PT_FILTER_KIND_SERVANT.y);
+                        for (id, label, cx) in [
+                            ("kind_servant", "种类:从者", PT_FILTER_KIND_SERVANT.x),
+                            ("kind_exp", "种类:经验值", PT_FILTER_KIND_EXP.x),
+                            ("kind_fou", "种类:芙芙", PT_FILTER_KIND_FOU.x),
                         ] {
+                            let pt = LogicalPoint::new(cx, kind_y);
                             let (sel_opt, _) = sample_filter_button_state(&norm, pt);
                             let tag = match sel_opt {
                                 Some(true) => format!("{label}[已选中]"),
@@ -1187,6 +1191,31 @@ where
         Ok::<(RgbaFrame, FgoUiScreenState), anyhow::Error>((norm, state))
     };
 
+    // Wait smoothly for FGO CN fade-in/fade-out/scene transitions (up to 2.2s, polling every 220ms)
+    // so we never double-tap mid-animation.
+    let wait_until_state_changes = |prev_state: FgoUiScreenState| async move {
+        if !wait_for_settle {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            return Ok::<(), anyhow::Error>(());
+        }
+        for _ in 0..10u32 {
+            if is_cancelled() {
+                anyhow::bail!("navigation cancelled by stop/panic-stop");
+            }
+            tokio::time::sleep(Duration::from_millis(220)).await;
+            let frame = driver.capture_rgba_frame().await?;
+            let cal = ViewportCalibrator::calibrate_frame(&frame)?;
+            let norm = ViewportCalibrator::normalize_frame_to_1080p(&frame, &cal.transform)?;
+            let curr = detect_fgo_screen_state(&norm.data, norm.width, norm.height);
+            if curr != prev_state {
+                tokio::time::sleep(Duration::from_millis(260)).await;
+                break;
+            }
+        }
+        Ok(())
+    };
+    let _ = nav_sleep;
+
     let want_sa = container_id == "second_archive";
     let target_tab = match asset_category {
         "craft_essence" | "ce_exp" => 1usize,
@@ -1217,7 +1246,7 @@ where
                     ),
                 );
                 driver.tap(PT_FILTER_CANCEL, tap_hold).await?;
-                tokio::time::sleep(nav_sleep).await;
+                wait_until_state_changes(state).await?;
             }
             FgoUiScreenState::FormationMenu => {
                 if want_sa {
@@ -1241,8 +1270,7 @@ where
                     );
                     driver.tap(PT_FORMATION_INVENTORY, tap_hold).await?;
                 }
-                tokio::time::sleep(Duration::from_millis(if wait_for_settle { 950 } else { 5 }))
-                    .await;
+                wait_until_state_changes(state).await?;
             }
             FgoUiScreenState::Inventory { active_tab } => {
                 if want_sa {
@@ -1255,12 +1283,7 @@ where
                         ),
                     );
                     driver.tap(PT_CLOSE_BACK, tap_hold).await?;
-                    tokio::time::sleep(Duration::from_millis(if wait_for_settle {
-                        900
-                    } else {
-                        5
-                    }))
-                    .await;
+                    wait_until_state_changes(state).await?;
                 } else if active_tab != target_tab {
                     on_progress(format!("nav:切换页签 -> tab#{target_tab}"), 2);
                     log_info(
@@ -1271,7 +1294,7 @@ where
                         ),
                     );
                     driver.tap(PT_TAB_CENTERS[target_tab], tap_hold).await?;
-                    tokio::time::sleep(nav_sleep).await;
+                    wait_until_state_changes(state).await?;
                 } else {
                     log_info("nav", format!("已就绪：灵基一览 tab#{active_tab}"));
                     return Ok(false);
@@ -1293,12 +1316,7 @@ where
                         ),
                     );
                     driver.tap(PT_CLOSE_BACK, tap_hold).await?;
-                    tokio::time::sleep(Duration::from_millis(if wait_for_settle {
-                        900
-                    } else {
-                        5
-                    }))
-                    .await;
+                    wait_until_state_changes(state).await?;
                 } else if !showing_archive_contents {
                     on_progress("nav:切换为「灵基保管室 → 所持栏位」视图".to_owned(), 2);
                     log_info(
@@ -1309,7 +1327,7 @@ where
                         ),
                     );
                     driver.tap(PT_SA_SHOW_ARCHIVE_BTN, tap_hold).await?;
-                    tokio::time::sleep(nav_sleep).await;
+                    wait_until_state_changes(state).await?;
                 } else if active_tab != target_tab {
                     on_progress(format!("nav:保管室切换页签 -> tab#{target_tab}"), 2);
                     log_info(
@@ -1320,7 +1338,7 @@ where
                         ),
                     );
                     driver.tap(PT_TAB_CENTERS[target_tab], tap_hold).await?;
-                    tokio::time::sleep(nav_sleep).await;
+                    wait_until_state_changes(state).await?;
                 } else {
                     let is_empty = archive_current == Some(0);
                     log_info(
@@ -1420,23 +1438,35 @@ where
             ),
         );
         driver.tap(PT_FILTER_OPEN, tap_hold).await?;
-        if wait_for_settle {
-            tokio::time::sleep(Duration::from_millis(550)).await;
+        // Poll up to 2.4s (11 × 220ms) for FGO CN's FilterDialog fade-in animation to complete
+        let max_polls = if wait_for_settle { 11u32 } else { 1u32 };
+        let mut last_state = init_state;
+        for _ in 0..max_polls {
+            if is_cancelled() {
+                anyhow::bail!("filter cancelled by stop/panic-stop");
+            }
+            if wait_for_settle {
+                tokio::time::sleep(Duration::from_millis(220)).await;
+            }
+            modal_norm = capture_norm().await?;
+            last_state =
+                detect_fgo_screen_state(&modal_norm.data, modal_norm.width, modal_norm.height);
+            if matches!(last_state, FgoUiScreenState::FilterDialog) {
+                opened = true;
+                if wait_for_settle {
+                    tokio::time::sleep(Duration::from_millis(220)).await;
+                    modal_norm = capture_norm().await?;
+                }
+                break;
+            }
         }
-        if is_cancelled() {
-            anyhow::bail!("filter cancelled by stop/panic-stop");
-        }
-        modal_norm = capture_norm().await?;
-        let modal_state =
-            detect_fgo_screen_state(&modal_norm.data, modal_norm.width, modal_norm.height);
-        if matches!(modal_state, FgoUiScreenState::FilterDialog) {
-            opened = true;
+        if opened {
             break;
         }
         log_warn(
             "filter",
             format!(
-                "点击筛选第 {} 次后未检测到 FilterDialog（当前={modal_state:?}）",
+                "点击筛选第 {} 次等待 2.4s 后仍未检测到 FilterDialog（当前={last_state:?}）",
                 open_try + 1
             ),
         );
@@ -1475,14 +1505,14 @@ where
             LogicalPoint::new(PT_FILTER_SCROLL_START.x, drag_start_y),
             PT_FILTER_SCROLL_END,
             SwipeOptions {
-                duration_ms: 380,
-                end_hold_ms: 140,
-                steps: 18,
+                duration_ms: 420,
+                end_hold_ms: 160,
+                steps: 20,
             },
         )
         .await?;
     if wait_for_settle {
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        tokio::time::sleep(Duration::from_millis(450)).await;
     }
     if is_cancelled() {
         anyhow::bail!("filter cancelled by stop/panic-stop");
@@ -1497,20 +1527,34 @@ where
         145,
         885,
     );
-    // If thin scrollbar drag didn't reach `y ≈ 369` (e.g. ADB swipe velocity or narrow thumb hit),
-    // nudge by dragging the modal interior upward as a reliable fallback.
-    if after_thumb.is_none_or(|ty| ty < 345.0) {
+    // Iteratively nudge via modal interior swipe (up to 2 nudges) until thumb enters [345..425]
+    // and dynamic 3-button `种类` row is visible.
+    for nudge in 0..2u32 {
+        let in_zone = after_thumb.is_some_and(|ty| (345.0..=425.0).contains(&ty));
+        let has_kind_row = in_zone
+            && find_filter_kind_row_y(&scrolled.data, scrolled.width, scrolled.height).is_some();
+        if has_kind_row {
+            break;
+        }
+        let go_down = after_thumb.is_none_or(|ty| ty < 345.0);
         log_info(
             "filter",
             format!(
-                "筛选滚动条当前 {:?} 尚未到达种类区 (~369)，使用内容区上滑补调",
-                after_thumb
+                "筛选弹窗第 {} 次微调 (当前 thumb={:?}，方向={})",
+                nudge + 1,
+                after_thumb,
+                if go_down { "向下滚" } else { "向上回退" }
             ),
         );
+        let (sy, ey) = if go_down {
+            (760.0, 380.0)
+        } else {
+            (420.0, 680.0)
+        };
         driver
             .swipe(
-                LogicalPoint::new(960.0, 760.0),
-                LogicalPoint::new(960.0, 360.0),
+                LogicalPoint::new(960.0, sy),
+                LogicalPoint::new(960.0, ey),
                 SwipeOptions {
                     duration_ms: 420,
                     end_hold_ms: 140,
@@ -1519,7 +1563,7 @@ where
             )
             .await?;
         if wait_for_settle {
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            tokio::time::sleep(Duration::from_millis(420)).await;
         }
         scrolled = capture_norm().await?;
         after_thumb = estimate_scrollbar_thumb_y_in_range(
@@ -1532,13 +1576,19 @@ where
         );
     }
 
-    let (mut svt_sel, mut svt_rgb) = sample_filter_button_state(&scrolled, PT_FILTER_KIND_SERVANT);
-    let (mut exp_sel, mut exp_rgb) = sample_filter_button_state(&scrolled, PT_FILTER_KIND_EXP);
-    let (mut fou_sel, mut fou_rgb) = sample_filter_button_state(&scrolled, PT_FILTER_KIND_FOU);
+    let mut kind_y = find_filter_kind_row_y(&scrolled.data, scrolled.width, scrolled.height)
+        .unwrap_or(PT_FILTER_KIND_SERVANT.y);
+    let mut pt_svt = LogicalPoint::new(PT_FILTER_KIND_SERVANT.x, kind_y);
+    let mut pt_exp = LogicalPoint::new(PT_FILTER_KIND_EXP.x, kind_y);
+    let mut pt_fou = LogicalPoint::new(PT_FILTER_KIND_FOU.x, kind_y);
+
+    let (mut svt_sel, mut svt_rgb) = sample_filter_button_state(&scrolled, pt_svt);
+    let (mut exp_sel, mut exp_rgb) = sample_filter_button_state(&scrolled, pt_exp);
+    let (mut fou_sel, mut fou_rgb) = sample_filter_button_state(&scrolled, pt_fou);
     log_info(
         "filter",
         format!(
-            "种类行采样 (thumb={:?}): 从者={svt_sel:?} rgb={svt_rgb:?} · 经验值={exp_sel:?} rgb={exp_rgb:?} · 芙芙={fou_sel:?} rgb={fou_rgb:?}",
+            "种类行采样 (thumb={:?} kind_y={kind_y:.1}): 从者={svt_sel:?} rgb={svt_rgb:?} · 经验值={exp_sel:?} rgb={exp_rgb:?} · 芙芙={fou_sel:?} rgb={fou_rgb:?}",
             after_thumb
         ),
     );
@@ -1557,16 +1607,21 @@ where
             FgoUiScreenState::FilterDialog,
             "在筛选设定弹窗中滑动使「种类（从者 / 经验值 / 芙芙）」三个按钮居中可见",
             &format!(
-                "规则滑动后 thumb={after_thumb:?}，种类采样未命中白/蓝按钮 (svt={svt_rgb:?}, exp={exp_rgb:?}, fou={fou_rgb:?})"
+                "规则滑动后 thumb={after_thumb:?} kind_y={kind_y:.1}，种类采样未命中白/蓝按钮 (svt={svt_rgb:?}, exp={exp_rgb:?}, fou={fou_rgb:?})"
             ),
             wait_for_settle,
         )
         .await?
     {
         scrolled = capture_norm().await?;
-        let r1 = sample_filter_button_state(&scrolled, PT_FILTER_KIND_SERVANT);
-        let r2 = sample_filter_button_state(&scrolled, PT_FILTER_KIND_EXP);
-        let r3 = sample_filter_button_state(&scrolled, PT_FILTER_KIND_FOU);
+        kind_y = find_filter_kind_row_y(&scrolled.data, scrolled.width, scrolled.height)
+            .unwrap_or(PT_FILTER_KIND_SERVANT.y);
+        pt_svt = LogicalPoint::new(PT_FILTER_KIND_SERVANT.x, kind_y);
+        pt_exp = LogicalPoint::new(PT_FILTER_KIND_EXP.x, kind_y);
+        pt_fou = LogicalPoint::new(PT_FILTER_KIND_FOU.x, kind_y);
+        let r1 = sample_filter_button_state(&scrolled, pt_svt);
+        let r2 = sample_filter_button_state(&scrolled, pt_exp);
+        let r3 = sample_filter_button_state(&scrolled, pt_fou);
         svt_sel = r1.0;
         svt_rgb = r1.1;
         exp_sel = r2.0;
@@ -1576,7 +1631,7 @@ where
         log_info(
             "filter",
             format!(
-                "AI 纠偏后种类行重采: 从者={svt_sel:?} rgb={svt_rgb:?} · 经验值={exp_sel:?} rgb={exp_rgb:?} · 芙芙={fou_sel:?} rgb={fou_rgb:?}"
+                "AI 纠偏后种类行重采 (kind_y={kind_y:.1}): 从者={svt_sel:?} rgb={svt_rgb:?} · 经验值={exp_sel:?} rgb={exp_rgb:?} · 芙芙={fou_sel:?} rgb={fou_rgb:?}"
             ),
         );
     }
@@ -1584,24 +1639,33 @@ where
     // Only toggle if all 3 buttons are clearly recognized as white/blue (fail-safe against UI shifts)
     if let (Some(svt_on), Some(exp_on), Some(fou_on)) = (svt_sel, exp_sel, fou_sel) {
         if !svt_on {
-            log_info("filter", "勾选「从者」 (641, 674)");
-            driver.tap(PT_FILTER_KIND_SERVANT, tap_hold).await?;
+            log_info(
+                "filter",
+                format!("勾选「从者」 ({:.0}, {:.0})", pt_svt.x, pt_svt.y),
+            );
+            driver.tap(pt_svt, tap_hold).await?;
             if wait_for_settle {
-                tokio::time::sleep(Duration::from_millis(180)).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
         if exp_on {
-            log_info("filter", "取消勾选「经验值」 (960, 674)");
-            driver.tap(PT_FILTER_KIND_EXP, tap_hold).await?;
+            log_info(
+                "filter",
+                format!("取消勾选「经验值」 ({:.0}, {:.0})", pt_exp.x, pt_exp.y),
+            );
+            driver.tap(pt_exp, tap_hold).await?;
             if wait_for_settle {
-                tokio::time::sleep(Duration::from_millis(180)).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
         if fou_on {
-            log_info("filter", "取消勾选「芙芙」 (1278, 674)");
-            driver.tap(PT_FILTER_KIND_FOU, tap_hold).await?;
+            log_info(
+                "filter",
+                format!("取消勾选「芙芙」 ({:.0}, {:.0})", pt_fou.x, pt_fou.y),
+            );
+            driver.tap(pt_fou, tap_hold).await?;
             if wait_for_settle {
-                tokio::time::sleep(Duration::from_millis(180)).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
         log_info(
@@ -1623,27 +1687,34 @@ where
         driver.tap(PT_FILTER_CANCEL, tap_hold).await?;
     }
 
-    if wait_for_settle {
-        tokio::time::sleep(Duration::from_millis(480)).await;
+    // Poll up to 2.0s for FilterDialog fade-out animation to finish cleanly
+    let close_polls = if wait_for_settle { 9u32 } else { 1u32 };
+    let mut still_open = false;
+    for _ in 0..close_polls {
+        if wait_for_settle {
+            tokio::time::sleep(Duration::from_millis(220)).await;
+        }
+        let verify_closed = capture_norm().await?;
+        still_open = matches!(
+            detect_fgo_screen_state(
+                &verify_closed.data,
+                verify_closed.width,
+                verify_closed.height
+            ),
+            FgoUiScreenState::FilterDialog
+        );
+        if !still_open {
+            break;
+        }
     }
-
-    // Fail-safe verification: confirm FilterDialog is actually closed so scanning never runs on modal
-    let verify_closed = capture_norm().await?;
-    if matches!(
-        detect_fgo_screen_state(
-            &verify_closed.data,
-            verify_closed.width,
-            verify_closed.height
-        ),
-        FgoUiScreenState::FilterDialog
-    ) {
+    if still_open {
         log_warn(
             "filter",
             "筛选弹窗仍未关闭，再次点击「取消」(1229, 951) 强制收起",
         );
         driver.tap(PT_FILTER_CANCEL, tap_hold).await?;
         if wait_for_settle {
-            tokio::time::sleep(Duration::from_millis(450)).await;
+            tokio::time::sleep(Duration::from_millis(800)).await;
         }
     }
     Ok(())

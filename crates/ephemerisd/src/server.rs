@@ -1386,143 +1386,245 @@ async fn run_live_session_worker(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let audit_rel = format!(
-        "audit_snapshots/{}/{}_live_scan.png",
-        params.account_profile_id.as_str(),
-        now_epoch_ms()
-    );
-    let audit_abs = state.ledger.data_root().join(&audit_rel);
-
-    let scan_params = InventoryScanParams {
-        account_profile_id: params.account_profile_id.clone(),
-        game_id: params.game_id.clone(),
-        device_uri: params.device_uri.clone(),
-        container_id,
-        asset_category,
-        max_pages,
-        single_page: !scroll_enabled,
-        skip_materials,
-        auto_navigate,
-        apply_in_game_filter,
-        auto_detect_capacity,
-        fallback_capacity_limit,
-        overflow_allowance,
-        safety_margin_pages,
-        pack_path: None,
-        output_json_path: None,
-        output_csv_path: None,
-        overlay_output_path: Some(audit_abs.to_string_lossy().into_owned()),
+    // Expand `"all"` container/category into ordered multi-stage scan targets so a single click
+    // automatically switches tabs (`从者 -> 概念礼装 -> 指令纹章`) and/or containers (`现行所持 -> 灵基保管室`).
+    let target_containers: Vec<String> = if container_id == "all" {
+        vec!["inventory".to_owned(), "second_archive".to_owned()]
+    } else {
+        vec![container_id.clone()]
     };
+    let mut scan_targets: Vec<(String, String)> = Vec::new();
+    for c in &target_containers {
+        if asset_category == "all" {
+            scan_targets.push((c.clone(), "servant".to_owned()));
+            scan_targets.push((c.clone(), "craft_essence".to_owned()));
+            if c == "inventory" {
+                scan_targets.push((c.clone(), "command_code".to_owned()));
+            }
+        } else if !(c == "second_archive" && asset_category == "command_code") {
+            scan_targets.push((c.clone(), asset_category.clone()));
+        }
+    }
+    if scan_targets.is_empty() {
+        scan_targets.push(("inventory".to_owned(), "servant".to_owned()));
+    }
+    let total_stages = scan_targets.len();
+    let batch_auto_nav = auto_navigate || total_stages > 1;
+    if total_stages > 1 {
+        log_info(
+            "scan",
+            format!(
+                "启动多页签/双仓批量盘点：共 {total_stages} 个阶段 -> {:?}",
+                scan_targets
+            ),
+        );
+    }
 
-    let state_for_cb = Arc::clone(&state);
-    let sid_for_cb = sid.clone();
-    let events_for_preview = state.events_tx.clone();
-    let res = tokio::select! {
-        r = scan_live_inventory(
-            &scan_params,
-            &state.ledger,
-            Some(cancel_rx.clone()),
-            move |step, pct| {
-                let st = Arc::clone(&state_for_cb);
-                let sid_c = sid_for_cb.clone();
-                tokio::spawn(async move {
-                    let updated = st.sessions.lock().await.update_progress(&sid_c, step, pct);
-                    if let Some(s) = updated {
-                        let _ = st.events_tx.send(RpcNotification::new(
-                            "event.session_state_changed",
-                            serde_json::to_value(&s).unwrap_or(Value::Null),
-                        ));
-                    }
-                });
+    let mut total_pages_all = 0u32;
+    let mut total_items_all = 0usize;
+    let mut total_matched_all = 0usize;
+    let mut total_unknown_all = 0usize;
+    let mut total_locked_all = 0usize;
+    let mut last_report: Option<core_ipc::InventoryScanResult> = None;
+    let mut last_audit_rel = String::new();
+    let mut stage_error: Option<anyhow::Error> = None;
+
+    for (stage_idx, (stage_container, stage_category)) in scan_targets.iter().enumerate() {
+        if *cancel_rx.borrow() {
+            return;
+        }
+        let stage_label = format!(
+            "[{}/{} {}·{}]",
+            stage_idx + 1,
+            total_stages,
+            if stage_container == "second_archive" {
+                "保管室"
+            } else {
+                "所持"
             },
-            move |preview| {
-                let _ = events_for_preview.send(RpcNotification::new(
-                    "event.preview_updated",
-                    serde_json::to_value(&preview).unwrap_or(Value::Null),
-                ));
-            },
-        ) => Some(r),
-        _ = async {
-            let mut rx = cancel_rx.clone();
-            let _ = rx.changed().await;
-        } => None,
-    };
+            match stage_category.as_str() {
+                "craft_essence" => "礼装",
+                "command_code" => "纹章",
+                _ => "从者",
+            }
+        );
+
+        let audit_rel = format!(
+            "audit_snapshots/{}/{}_{}_{}_live_scan.png",
+            params.account_profile_id.as_str(),
+            now_epoch_ms(),
+            stage_container,
+            stage_category
+        );
+        let audit_abs = state.ledger.data_root().join(&audit_rel);
+
+        let scan_params = InventoryScanParams {
+            account_profile_id: params.account_profile_id.clone(),
+            game_id: params.game_id.clone(),
+            device_uri: params.device_uri.clone(),
+            container_id: stage_container.clone(),
+            asset_category: stage_category.clone(),
+            max_pages,
+            single_page: !scroll_enabled,
+            skip_materials,
+            auto_navigate: batch_auto_nav,
+            apply_in_game_filter: apply_in_game_filter && stage_category == "servant",
+            auto_detect_capacity,
+            fallback_capacity_limit,
+            overflow_allowance,
+            safety_margin_pages,
+            pack_path: None,
+            output_json_path: None,
+            output_csv_path: None,
+            overlay_output_path: Some(audit_abs.to_string_lossy().into_owned()),
+        };
+
+        let state_for_cb = Arc::clone(&state);
+        let sid_for_cb = sid.clone();
+        let events_for_preview = state.events_tx.clone();
+        let stage_prefix = if total_stages > 1 {
+            format!("{stage_label} ")
+        } else {
+            String::new()
+        };
+        let stage_base_pct = ((stage_idx * 95) / total_stages.max(1)) as u8;
+        let stage_span_pct = (95 / total_stages.max(1)).max(1) as u8;
+
+        let res = tokio::select! {
+            r = scan_live_inventory(
+                &scan_params,
+                &state.ledger,
+                Some(cancel_rx.clone()),
+                move |step, pct| {
+                    let st = Arc::clone(&state_for_cb);
+                    let sid_c = sid_for_cb.clone();
+                    let mapped_pct = if total_stages > 1 {
+                        stage_base_pct.saturating_add(((pct as u16 * stage_span_pct as u16) / 100) as u8).min(98)
+                    } else {
+                        pct
+                    };
+                    let prefixed_step = format!("{stage_prefix}{step}");
+                    tokio::spawn(async move {
+                        let updated = st.sessions.lock().await.update_progress(&sid_c, prefixed_step, mapped_pct);
+                        if let Some(s) = updated {
+                            let _ = st.events_tx.send(RpcNotification::new(
+                                "event.session_state_changed",
+                                serde_json::to_value(&s).unwrap_or(Value::Null),
+                            ));
+                        }
+                    });
+                },
+                move |preview| {
+                    let _ = events_for_preview.send(RpcNotification::new(
+                        "event.preview_updated",
+                        serde_json::to_value(&preview).unwrap_or(Value::Null),
+                    ));
+                },
+            ) => Some(r),
+            _ = async {
+                let mut rx = cancel_rx.clone();
+                let _ = rx.changed().await;
+            } => None,
+        };
+
+        if *cancel_rx.borrow() {
+            return;
+        }
+
+        match res {
+            Some(Ok(report)) => {
+                total_pages_all = total_pages_all.saturating_add(report.pages_scanned);
+                total_items_all = total_items_all.saturating_add(report.total_items);
+                total_matched_all = total_matched_all.saturating_add(report.matched_count);
+                total_unknown_all = total_unknown_all.saturating_add(report.unknown_count);
+                total_locked_all = total_locked_all.saturating_add(report.locked_count);
+                last_audit_rel = audit_rel;
+                last_report = Some(report);
+            }
+            Some(Err(err)) => {
+                stage_error = Some(err);
+                break;
+            }
+            None => return,
+        }
+    }
 
     if *cancel_rx.borrow() {
         return;
     }
 
-    match res {
-        Some(Ok(report)) => {
-            let mode = if scroll_enabled {
-                "scroll"
-            } else {
-                "single_page"
-            };
+    if let Some(err) = stage_error {
+        tracing::warn!(session_id = %sid, error = %err, "live device worker failed");
+        log_error("scan", format!("盘点会话失败 ({sid}): {err}"));
+        let failed = state
+            .sessions
+            .lock()
+            .await
+            .fail_session(&sid, format!("error:{err}"));
+        if let Some(s) = failed {
+            let _ = state.events_tx.send(RpcNotification::new(
+                "event.session_state_changed",
+                serde_json::to_value(&s).unwrap_or(Value::Null),
+            ));
+        }
+    } else if let Some(report) = last_report {
+        let mode = if scroll_enabled {
+            "scroll"
+        } else {
+            "single_page"
+        };
+        let step = if total_stages > 1 {
+            format!(
+                "scanned:{mode} [{} stages={total_stages} pages={total_pages_all} items={total_items_all} matched={total_matched_all} locked={total_locked_all}]",
+                report.transport
+            )
+        } else {
             let cap_info = match (report.header_current_count, report.header_capacity_limit) {
                 (Some(cur), Some(cap)) => {
                     format!(" cap={cur}/{cap} max_pages={}", report.effective_max_pages)
                 }
                 _ => format!(" max_pages={}", report.effective_max_pages),
             };
-            let step = format!(
+            format!(
                 "scanned:{mode} [{} pages={} items={} matched={} locked={}{cap_info}]",
                 report.transport,
                 report.pages_scanned,
                 report.total_items,
                 report.matched_count,
                 report.locked_count
-            );
-            let _ = state.ledger.record_audit_log(
-                &params.account_profile_id,
-                &sid,
-                &plugin_id,
-                AuditEventType::ScanCompleted,
-                &step,
-                &json!({ "device_uri": params.device_uri, "dry_run": is_dry_run, "scroll": scroll_enabled }),
-                &json!({
-                    "snapshot_id": report.snapshot_id,
-                    "transport": report.transport,
-                    "pages_scanned": report.pages_scanned,
-                    "effective_max_pages": report.effective_max_pages,
-                    "header_current_count": report.header_current_count,
-                    "header_capacity_limit": report.header_capacity_limit,
-                    "reached_end": report.reached_end,
-                    "total_items": report.total_items,
-                    "matched": report.matched_count,
-                    "unknown": report.unknown_count,
-                    "locked": report.locked_count,
-                    "elapsed_ms": report.elapsed_ms,
-                }),
-                report
-                    .overlay_output_path
-                    .as_ref()
-                    .map(|_| audit_rel.as_str()),
-                now_epoch_ms(),
-            );
-            let completed = state.sessions.lock().await.complete_session(&sid, step);
-            if let Some(s) = completed {
-                let _ = state.events_tx.send(RpcNotification::new(
-                    "event.session_state_changed",
-                    serde_json::to_value(&s).unwrap_or(Value::Null),
-                ));
-            }
+            )
+        };
+        let _ = state.ledger.record_audit_log(
+            &params.account_profile_id,
+            &sid,
+            &plugin_id,
+            AuditEventType::ScanCompleted,
+            &step,
+            &json!({ "device_uri": params.device_uri, "dry_run": is_dry_run, "scroll": scroll_enabled, "stages": total_stages }),
+            &json!({
+                "snapshot_id": report.snapshot_id,
+                "transport": report.transport,
+                "stages": total_stages,
+                "pages_scanned": total_pages_all,
+                "total_items": total_items_all,
+                "matched": total_matched_all,
+                "unknown": total_unknown_all,
+                "locked": total_locked_all,
+                "elapsed_ms": report.elapsed_ms,
+            }),
+            report
+                .overlay_output_path
+                .as_ref()
+                .map(|_| last_audit_rel.as_str()),
+            now_epoch_ms(),
+        );
+        let completed = state.sessions.lock().await.complete_session(&sid, step);
+        if let Some(s) = completed {
+            let _ = state.events_tx.send(RpcNotification::new(
+                "event.session_state_changed",
+                serde_json::to_value(&s).unwrap_or(Value::Null),
+            ));
         }
-        Some(Err(err)) => {
-            tracing::warn!(session_id = %sid, error = %err, "live device worker failed");
-            let failed = state
-                .sessions
-                .lock()
-                .await
-                .fail_session(&sid, format!("error:{err}"));
-            if let Some(s) = failed {
-                let _ = state.events_tx.send(RpcNotification::new(
-                    "event.session_state_changed",
-                    serde_json::to_value(&s).unwrap_or(Value::Null),
-                ));
-            }
-        }
-        None => {}
     }
 }
 

@@ -100,6 +100,7 @@ class _DashboardPageState extends State<DashboardPage> {
                         items: const [
                           DropdownMenuItem(value: 'inventory', child: Text('现行所持')),
                           DropdownMenuItem(value: 'second_archive', child: Text('灵基保管室')),
+                          DropdownMenuItem(value: 'all', child: Text('全部仓库')),
                         ],
                         onChanged: (v) {
                           if (v != null) {
@@ -107,7 +108,7 @@ class _DashboardPageState extends State<DashboardPage> {
                               _scanContainer = v;
                               if (_scanContainer == 'second_archive' &&
                                   _scanCategory == 'command_code') {
-                                _scanCategory = 'servant';
+                                _scanCategory = 'all';
                               }
                             });
                           }
@@ -117,9 +118,10 @@ class _DashboardPageState extends State<DashboardPage> {
                         value: _scanCategory,
                         isDense: true,
                         items: [
+                          const DropdownMenuItem(value: 'all', child: Text('全部')),
                           const DropdownMenuItem(value: 'servant', child: Text('从者')),
                           const DropdownMenuItem(value: 'craft_essence', child: Text('概念礼装')),
-                          if (_scanContainer == 'inventory')
+                          if (_scanContainer != 'second_archive')
                             const DropdownMenuItem(value: 'command_code', child: Text('指令纹章')),
                         ],
                         onChanged: (v) {
@@ -127,7 +129,7 @@ class _DashboardPageState extends State<DashboardPage> {
                         },
                       ),
                       Tooltip(
-                        message: '盘点前自动在【编制 / 灵基一览 / 灵基保管室】间切换仓库并点击目标页签（保管室自动切至「保管室→所持」查看真实存入项）',
+                        message: '盘点前自动在【编制 / 灵基一览 / 灵基保管室】间切换仓库并点击目标页签（选「全部」时将自动依次切换所有页签/仓库）',
                         child: FilterChip(
                           label: const Text('自动切仓/页签', style: TextStyle(fontSize: 12)),
                           selected: _autoNavigate,
@@ -135,7 +137,7 @@ class _DashboardPageState extends State<DashboardPage> {
                           onSelected: (v) => setState(() => _autoNavigate = v),
                         ),
                       ),
-                      if (_scanCategory == 'servant') ...[
+                      if (_scanCategory == 'servant' || _scanCategory == 'all') ...[
                         Tooltip(
                           message: '盘点从者时自动过滤种火/芙芙并在进入底部素材区后自动提前停扫',
                           child: FilterChip(
