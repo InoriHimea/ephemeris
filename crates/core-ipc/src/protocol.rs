@@ -752,6 +752,21 @@ pub struct AiConfigDto {
     pub has_api_key: bool,
     #[serde(default)]
     pub system_prompt_extra: String,
+    /// When `true` (and `enabled == true`), invokes the VLM as a strictly bounded error-recovery
+    /// advisor when deterministic navigation/filter steps fail, subject to hard coordinate &
+    /// non-destructive guardrails.
+    #[serde(default = "default_true")]
+    pub enable_error_recovery: bool,
+    /// Maximum AI error-recovery advisor consultations allowed per scan session (`0..=5`).
+    #[serde(default = "default_ai_recovery_max_attempts")]
+    pub max_recovery_attempts: u32,
+    /// Resolved persistent config file path (e.g. `C:\Users\<user>\.ephemeris\ai_config.json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<String>,
+}
+
+fn default_ai_recovery_max_attempts() -> u32 {
+    3
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -26,6 +26,8 @@ class _AiAssistantPageState extends State<AiAssistantPage> {
   );
 
   bool _enabled = true;
+  bool _enableErrorRecovery = true;
+  int _maxRecoveryAttempts = 3;
   bool _obscureApiKey = true;
   bool _hydratedFromDaemon = false;
   bool _showRawJson = false;
@@ -97,6 +99,8 @@ class _AiAssistantPageState extends State<AiAssistantPage> {
   void _syncFieldsFromConfig(AiConfigModel? cfg) {
     if (cfg == null) return;
     _enabled = cfg.enabled;
+    _enableErrorRecovery = cfg.enableErrorRecovery;
+    _maxRecoveryAttempts = cfg.maxRecoveryAttempts.clamp(1, 5);
     _providerCtrl.text = cfg.providerName;
     _baseUrlCtrl.text = cfg.baseUrl;
     _modelCtrl.text = cfg.model;
@@ -126,12 +130,15 @@ class _AiAssistantPageState extends State<AiAssistantPage> {
         apiKey: keyText,
         hasApiKey: keyText.isNotEmpty || (existingHasKey && keyText.contains('****')),
         systemPromptExtra: _extraPromptCtrl.text.trim(),
+        enableErrorRecovery: _enableErrorRecovery,
+        maxRecoveryAttempts: _maxRecoveryAttempts,
       ),
     );
     if (ok && mounted) {
       _syncFieldsFromConfig(widget.daemon.aiConfig);
+      final savedPath = widget.daemon.aiConfig?.configPath ?? '~/.ephemeris/ai_config.json';
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('AI 模型配置已保存至本地 ephemeris_data/ai_config.json')),
+        SnackBar(content: Text('AI 配置已持久保存至 $savedPath（更新版本不丢失）')),
       );
     }
   }
@@ -158,7 +165,7 @@ class _AiAssistantPageState extends State<AiAssistantPage> {
               const SizedBox(width: 12),
               Chip(
                 avatar: const Icon(Icons.shield_outlined, size: 16),
-                label: const Text('只读建议模式 · 绝不绕过锁定保护', style: TextStyle(fontSize: 12)),
+                label: const Text('安全护栏纠偏 · 绝不越界执行销毁/解锁', style: TextStyle(fontSize: 12)),
               ),
               const Spacer(),
               if (daemon.aiBusy)
@@ -205,9 +212,9 @@ class _AiAssistantPageState extends State<AiAssistantPage> {
                             ],
                           ),
                           const SizedBox(height: 6),
-                          const Text(
-                            '支持任何 OpenAI `/chat/completions` 兼容端点（云端或本地 Ollama）。API Key 仅保存在本机数据目录，绝不上传至非配置端点。',
-                            style: TextStyle(fontSize: 12, color: Colors.blueGrey),
+                          Text(
+                            '持久化路径：${daemon.aiConfig?.configPath ?? "~/.ephemeris/ai_config.json"}（存于用户主目录，更新版本配置与账本不丢失）。',
+                            style: const TextStyle(fontSize: 11, color: Colors.blueGrey),
                           ),
                           const SizedBox(height: 10),
                           Wrap(
@@ -282,6 +289,42 @@ class _AiAssistantPageState extends State<AiAssistantPage> {
                               border: OutlineInputBorder(),
                             ),
                           ),
+                          const SizedBox(height: 10),
+                          SwitchListTile(
+                            contentPadding: EdgeInsets.zero,
+                            dense: true,
+                            title: const Text(
+                              '启用 AI 错误动作纠偏顾问',
+                              style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+                            ),
+                            subtitle: const Text(
+                              '仅当导航/筛选失败卡住时介入；硬编码安全护栏禁止锁区/变还/保管室提交/越界坐标',
+                              style: TextStyle(fontSize: 11),
+                            ),
+                            value: _enableErrorRecovery,
+                            onChanged: (v) => setState(() => _enableErrorRecovery = v),
+                          ),
+                          if (_enableErrorRecovery)
+                            Row(
+                              children: [
+                                const Text('单次任务最大纠偏次数：', style: TextStyle(fontSize: 12)),
+                                const SizedBox(width: 8),
+                                DropdownButton<int>(
+                                  value: _maxRecoveryAttempts,
+                                  isDense: true,
+                                  items: const [
+                                    DropdownMenuItem(value: 1, child: Text('1 次')),
+                                    DropdownMenuItem(value: 2, child: Text('2 次')),
+                                    DropdownMenuItem(value: 3, child: Text('3 次 (推荐)')),
+                                    DropdownMenuItem(value: 4, child: Text('4 次')),
+                                    DropdownMenuItem(value: 5, child: Text('5 次')),
+                                  ],
+                                  onChanged: (v) {
+                                    if (v != null) setState(() => _maxRecoveryAttempts = v);
+                                  },
+                                ),
+                              ],
+                            ),
                           const SizedBox(height: 12),
                           SizedBox(
                             width: double.infinity,

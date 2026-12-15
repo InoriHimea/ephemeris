@@ -27,24 +27,9 @@ struct Cli {
     #[arg(long, default_value = "info")]
     log_level: String,
 
-    /// Persistent SQLite ledger & audit snapshot directory (defaults to `<exe_dir>/ephemeris_data`).
+    /// Persistent config, SQLite ledger & logs directory (defaults to `~/.ephemeris`).
     #[arg(long)]
     data_dir: Option<PathBuf>,
-}
-
-fn resolve_default_data_dir() -> PathBuf {
-    if let Ok(env_dir) = std::env::var("EPHEMERIS_DATA_DIR") {
-        let trimmed = env_dir.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            return dir.join("ephemeris_data");
-        }
-    }
-    PathBuf::from("ephemeris_data")
 }
 
 #[tokio::main]
@@ -60,7 +45,17 @@ async fn main() -> anyhow::Result<()> {
         None => IpcEndpoint::default_user_endpoint(),
     };
 
-    let data_dir = cli.data_dir.unwrap_or_else(resolve_default_data_dir);
+    let data_dir = cli
+        .data_dir
+        .unwrap_or_else(ephemerisd::resolve_user_data_dir);
+    let migrated = ephemerisd::migrate_legacy_exe_data_if_needed(&data_dir);
+    if !migrated.is_empty() {
+        tracing::info!(
+            data_dir = %data_dir.display(),
+            files = ?migrated,
+            "migrated legacy ephemeris_data files into ~/.ephemeris"
+        );
+    }
     tracing::info!(
         managed = cli.managed,
         data_dir = %data_dir.display(),

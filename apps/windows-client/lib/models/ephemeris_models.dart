@@ -407,6 +407,9 @@ class AiConfigModel {
   final String apiKey;
   final bool hasApiKey;
   final String systemPromptExtra;
+  final bool enableErrorRecovery;
+  final int maxRecoveryAttempts;
+  final String? configPath;
 
   const AiConfigModel({
     required this.enabled,
@@ -416,6 +419,9 @@ class AiConfigModel {
     required this.apiKey,
     required this.hasApiKey,
     required this.systemPromptExtra,
+    this.enableErrorRecovery = true,
+    this.maxRecoveryAttempts = 3,
+    this.configPath,
   });
 
   factory AiConfigModel.fromJson(Map<String, dynamic> j) {
@@ -427,6 +433,9 @@ class AiConfigModel {
       apiKey: (j['api_key'] as String?) ?? '',
       hasApiKey: (j['has_api_key'] as bool?) ?? false,
       systemPromptExtra: (j['system_prompt_extra'] as String?) ?? '',
+      enableErrorRecovery: (j['enable_error_recovery'] as bool?) ?? true,
+      maxRecoveryAttempts: (j['max_recovery_attempts'] as num?)?.toInt() ?? 3,
+      configPath: j['config_path'] as String?,
     );
   }
 
@@ -438,6 +447,8 @@ class AiConfigModel {
         'api_key': apiKey,
         'has_api_key': hasApiKey,
         'system_prompt_extra': systemPromptExtra,
+        'enable_error_recovery': enableErrorRecovery,
+        'max_recovery_attempts': maxRecoveryAttempts,
       };
 }
 

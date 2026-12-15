@@ -1159,7 +1159,8 @@ async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse 
             Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
         },
         "ai.get_config" => {
-            let cfg = load_ai_config(state.ledger.data_root()).to_masked_dto();
+            let root = state.ledger.data_root();
+            let cfg = load_ai_config(root).to_masked_dto(root);
             RpcResponse::ok(id, serde_json::to_value(cfg).unwrap_or(Value::Null))
         }
         "ai.save_config" => match serde_json::from_value::<AiConfigDto>(req.params) {

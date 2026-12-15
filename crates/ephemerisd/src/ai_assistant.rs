@@ -6,7 +6,7 @@
 //! new screens/games, and advise on scanned FGO Box strategy — never bypasses lock guards
 //! or executes destructive writes autonomously.
 
-use crate::runtime_log::{log_error, log_info};
+use crate::runtime_log::{log_error, log_info, log_warn};
 use anyhow::{Context, Result};
 use core_hal::{decode_png_to_rgba, open_live_driver, RgbaFrame, ViewportCalibrator};
 use core_ipc::{
@@ -14,7 +14,8 @@ use core_ipc::{
     AiConfigDto, AiPointHint,
 };
 use core_ledger::LedgerStore;
-use core_vision::detect_fgo_screen_state;
+use core_vision::{detect_fgo_screen_state, FgoUiScreenState};
+use ephemeris_plugin_sdk::LogicalPoint;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -37,6 +38,18 @@ pub struct StoredAiConfig {
     pub api_key: String,
     #[serde(default)]
     pub system_prompt_extra: String,
+    #[serde(default = "default_true")]
+    pub enable_error_recovery: bool,
+    #[serde(default = "default_max_recovery_attempts")]
+    pub max_recovery_attempts: u32,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_recovery_attempts() -> u32 {
+    3
 }
 
 fn default_provider_name() -> String {
@@ -60,13 +73,15 @@ impl Default for StoredAiConfig {
             model: default_model(),
             api_key: String::new(),
             system_prompt_extra: String::new(),
+            enable_error_recovery: true,
+            max_recovery_attempts: 3,
         }
     }
 }
 
 impl StoredAiConfig {
     /// Converts to a safe client-facing DTO that masks the stored API key.
-    pub fn to_masked_dto(&self) -> AiConfigDto {
+    pub fn to_masked_dto(&self, data_root: &Path) -> AiConfigDto {
         let masked = mask_api_key(&self.api_key);
         AiConfigDto {
             enabled: self.enabled,
@@ -76,6 +91,9 @@ impl StoredAiConfig {
             api_key: masked,
             has_api_key: !self.api_key.trim().is_empty(),
             system_prompt_extra: self.system_prompt_extra.clone(),
+            enable_error_recovery: self.enable_error_recovery,
+            max_recovery_attempts: self.max_recovery_attempts.min(5),
+            config_path: Some(config_path(data_root).to_string_lossy().into_owned()),
         }
     }
 }
@@ -123,6 +141,8 @@ pub fn save_ai_config(data_root: &Path, incoming: &AiConfigDto) -> Result<AiConf
         current.api_key.clear();
     }
     current.system_prompt_extra = incoming.system_prompt_extra.trim().to_owned();
+    current.enable_error_recovery = incoming.enable_error_recovery;
+    current.max_recovery_attempts = incoming.max_recovery_attempts.min(5);
 
     std::fs::create_dir_all(data_root)?;
     let bytes = serde_json::to_vec_pretty(&current)?;
@@ -130,11 +150,16 @@ pub fn save_ai_config(data_root: &Path, incoming: &AiConfigDto) -> Result<AiConf
     log_info(
         "ai",
         format!(
-            "已保存 AI 配置: provider={} model={} base_url={} enabled={}",
-            current.provider_name, current.model, current.base_url, current.enabled
+            "已保存 AI 配置 ({}): provider={} model={} enabled={} error_recovery={} max_attempts={}",
+            config_path(data_root).display(),
+            current.provider_name,
+            current.model,
+            current.enabled,
+            current.enable_error_recovery,
+            current.max_recovery_attempts
         ),
     );
-    Ok(current.to_masked_dto())
+    Ok(current.to_masked_dto(data_root))
 }
 
 /// Captures a live device frame (or loads a PNG), encodes a compact `960x540` JPEG, and queries
@@ -472,6 +497,363 @@ fn encode_base64(input: &[u8]) -> String {
     out
 }
 
+/// Strict automation scope controlling which screen regions the AI Error-Recovery Advisor
+/// is permitted to suggest corrective actions inside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiRecoveryScope {
+    /// Recovering navigation (`编制` / `灵基一览` / `灵基保管室` / dismissing unexpected popups).
+    Navigation,
+    /// Recovering in-game `筛选设定` modal scrolling or `种类` button selection.
+    FilterDialog,
+    /// Recovering an unexpected UI obstruction during read-only grid scanning.
+    ScanGuard,
+}
+
+/// Whitelisted corrective action output from the bounded AI Error-Recovery Advisor.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AiRecoveryAction {
+    Tap(LogicalPoint),
+    Swipe(LogicalPoint, LogicalPoint),
+    Wait(u64),
+    Abort(String),
+}
+
+/// Guardrail-validated decision produced by `consult_error_recovery_advisor`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AiRecoveryDecision {
+    pub diagnosis: String,
+    pub reason: String,
+    pub action: AiRecoveryAction,
+    pub blocked_by_guardrail: Option<String>,
+}
+
+/// Returns the configured per-session AI recovery budget (`0` if AI or error-recovery is disabled).
+pub fn configured_ai_recovery_budget(data_root: &Path) -> u32 {
+    let cfg = load_ai_config(data_root);
+    if !cfg.enabled
+        || !cfg.enable_error_recovery
+        || cfg.base_url.trim().is_empty()
+        || cfg.model.trim().is_empty()
+    {
+        return 0;
+    }
+    cfg.max_recovery_attempts.min(5)
+}
+
+/// Consults the configured multimodal VLM as a strictly bounded error-recovery advisor when
+/// deterministic navigation/filter/scan steps fail. Every proposed coordinate & action is passed
+/// through hard Rust safety guardrails (`validate_and_clamp_recovery_advice`) before returning.
+pub async fn consult_error_recovery_advisor(
+    data_root: &Path,
+    norm_frame: &RgbaFrame,
+    scope: AiRecoveryScope,
+    screen_state: FgoUiScreenState,
+    goal: &str,
+    failure_context: &str,
+) -> Option<AiRecoveryDecision> {
+    let cfg = load_ai_config(data_root);
+    if !cfg.enabled
+        || !cfg.enable_error_recovery
+        || cfg.base_url.trim().is_empty()
+        || cfg.model.trim().is_empty()
+    {
+        return None;
+    }
+
+    let started = Instant::now();
+    let jpeg_bytes = match encode_frame_preview_jpeg(norm_frame, 960, 540, 76) {
+        Ok(b) => b,
+        Err(err) => {
+            log_warn("ai", format!("AI 纠偏截图编码失败: {err}"));
+            return None;
+        }
+    };
+    let data_uri = format!("data:image/jpeg;base64,{}", encode_base64(&jpeg_bytes));
+
+    let scope_desc = match scope {
+        AiRecoveryScope::Navigation => "导航纠偏（仅允许关闭遮挡弹窗、返回编制、进入灵基一览/保管室、切换页签）",
+        AiRecoveryScope::FilterDialog => "筛选弹窗纠偏（仅允许在筛选设定弹窗内滑动或勾选「从者」/取消「经验值」「芙芙」/点决定或取消）",
+        AiRecoveryScope::ScanGuard => "盘点异常纠偏（仅允许关闭意外弹窗或等待加载恢复列表画面）",
+    };
+
+    let sys_prompt = format!(
+        "你是 Ephemeris (FGO 只读自动化助手) 的安全纠偏顾问 (Error-Recovery Advisor)。\
+输入图片为标准 1920x1080 画面。当前允许范围：{scope_desc}。\n\
+【严格安全红线】：\n\
+1. 严禁建议任何贩卖、灵基变还、销毁、强化消耗、解除锁定、移动灵基确认、抽卡、圣晶石/道具消费动作。\n\
+2. 若画面处于危险操作、消耗确认弹窗、或无法确定安全恢复路径，必须返回 action=\"abort\" 且 risk_level=\"unsafe\"。\n\
+3. 只允许输出一个严格 JSON 对象（不要多余说明）：\n\
+{{\"diagnosis\":\"当前画面与失败原因\",\"risk_level\":\"safe|unsafe\",\"action\":\"tap|swipe|wait|abort\",\"x\":960,\"y\":540,\"x2\":null,\"y2\":null,\"reason\":\"单步纠偏理由\"}}\n\
+其中坐标严格使用 1920x1080 像素坐标系。"
+    );
+
+    let user_text = format!(
+        "当前目标：{goal}\n本地状态判定：{screen_state:?}\n失败上下文：{failure_context}\n请给出最安全的单步纠偏建议 JSON。"
+    );
+
+    let payload = json!({
+        "model": cfg.model,
+        "temperature": 0.1,
+        "messages": [
+            { "role": "system", "content": sys_prompt },
+            {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": user_text },
+                    { "type": "image_url", "image_url": { "url": data_uri } }
+                ]
+            }
+        ]
+    });
+
+    log_info(
+        "ai",
+        format!(
+            "触发 AI 纠偏顾问 ({scope:?}): model={} goal={goal}",
+            cfg.model
+        ),
+    );
+
+    let raw = match call_openai_chat_completions(&cfg, &payload).await {
+        Ok(text) => text,
+        Err(err) => {
+            log_warn("ai", format!("AI 纠偏顾问请求失败: {err}"));
+            return None;
+        }
+    };
+
+    let decision = validate_and_clamp_recovery_advice(&raw, scope, screen_state);
+    let elapsed_ms = started.elapsed().as_millis();
+    if let Some(ref blocked) = decision.blocked_by_guardrail {
+        log_warn(
+            "ai",
+            format!(
+                "AI 纠偏建议被安全护栏拦截 ({elapsed_ms}ms): {blocked} · diagnosis={}",
+                decision.diagnosis
+            ),
+        );
+    } else {
+        log_info(
+            "ai",
+            format!(
+                "AI 纠偏顾问通过安全校验 ({elapsed_ms}ms): action={:?} · diagnosis={} · reason={}",
+                decision.action, decision.diagnosis, decision.reason
+            ),
+        );
+    }
+    Some(decision)
+}
+
+/// Hard deterministic Rust safety guardrail validating every LLM error-recovery proposal.
+/// Guarantees zero out-of-bounds coordinates, zero forbidden-zone clicks, and zero destructive intent.
+pub fn validate_and_clamp_recovery_advice(
+    raw_reply: &str,
+    scope: AiRecoveryScope,
+    screen_state: FgoUiScreenState,
+) -> AiRecoveryDecision {
+    let reject = |diagnosis: String, reason: String, block_reason: String| AiRecoveryDecision {
+        diagnosis,
+        reason,
+        action: AiRecoveryAction::Abort(block_reason.clone()),
+        blocked_by_guardrail: Some(block_reason),
+    };
+
+    // 1. Parse JSON block cleanly
+    let json_slice = raw_reply
+        .find("```json")
+        .map(|i| &raw_reply[i + 7..])
+        .unwrap_or(raw_reply);
+    let Some(obj_start) = json_slice.find('{') else {
+        return reject(
+            "AI 返回非 JSON".into(),
+            String::new(),
+            "无法解析 AI 纠偏 JSON，Fail-Closed 中止".into(),
+        );
+    };
+    let Some(obj_end) = json_slice.rfind('}') else {
+        return reject(
+            "AI 返回不完整 JSON".into(),
+            String::new(),
+            "无法解析 AI 纠偏 JSON，Fail-Closed 中止".into(),
+        );
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&json_slice[obj_start..=obj_end]) else {
+        return reject(
+            "AI JSON 格式错误".into(),
+            String::new(),
+            "AI 纠偏 JSON 反序列化失败，Fail-Closed 中止".into(),
+        );
+    };
+
+    let diagnosis = parsed["diagnosis"]
+        .as_str()
+        .unwrap_or("未提供诊断")
+        .trim()
+        .to_owned();
+    let reason = parsed["reason"].as_str().unwrap_or("").trim().to_owned();
+    let risk = parsed["risk_level"]
+        .as_str()
+        .unwrap_or("unsafe")
+        .trim()
+        .to_ascii_lowercase();
+    let action_str = parsed["action"]
+        .as_str()
+        .unwrap_or("abort")
+        .trim()
+        .to_ascii_lowercase();
+
+    // 2. Risk level gate: MUST explicitly declare "safe"
+    if risk != "safe" {
+        return reject(
+            diagnosis,
+            reason,
+            format!("risk_level={risk} 非 safe，拒绝执行"),
+        );
+    }
+
+    // 3. Destructive / spend / unlock intent keyword blocklist
+    let combined_lower = format!("{diagnosis} {reason}").to_lowercase();
+    const FORBIDDEN_KEYWORDS: &[&str] = &[
+        "变还",
+        "贩卖",
+        "出售",
+        "销毁",
+        "分解",
+        "解除锁定",
+        "解锁",
+        "统一锁定",
+        "统一标记",
+        "抽卡",
+        "召唤",
+        "圣晶石",
+        "购买",
+        "充值",
+        "强化",
+        "消耗",
+        "burn",
+        "sell",
+        "unlock",
+        "gacha",
+        "summon",
+        "purchase",
+        "spend",
+    ];
+    for kw in FORBIDDEN_KEYWORDS {
+        if combined_lower.contains(kw) {
+            return reject(
+                diagnosis,
+                reason,
+                format!("检测到高危意图关键词「{kw}」，禁止越界执行"),
+            );
+        }
+    }
+
+    // Helper validating a 1920x1080 point against safe inner bounds & scene-specific forbidden zones
+    let validate_point = |x: f32, y: f32| -> std::result::Result<LogicalPoint, String> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err("坐标为非有限数值".into());
+        }
+        // Keep away from Android system edge gesture zones
+        if !(20.0..=1900.0).contains(&x) || !(20.0..=1060.0).contains(&y) {
+            return Err(format!(
+                "坐标 ({x:.0}, {y:.0}) 超出安全屏幕边界 [20..1900, 20..1060]"
+            ));
+        }
+        // Scope-specific modal boundary for FilterDialog
+        if scope == AiRecoveryScope::FilterDialog
+            && (!(140.0..=1780.0).contains(&x) || !(120.0..=1000.0).contains(&y))
+        {
+            return Err(format!(
+                "筛选纠偏坐标 ({x:.0}, {y:.0}) 超出筛选弹窗安全区 [140..1780, 120..1000]"
+            ));
+        }
+        // Never allow touching left-sidebar Lock/Tag buttons inside warehouse views
+        if matches!(
+            screen_state,
+            FgoUiScreenState::Inventory { .. } | FgoUiScreenState::SecondArchive { .. }
+        ) && x < 105.0
+            && (400.0..=720.0).contains(&y)
+        {
+            return Err(format!(
+                "坐标 ({x:.0}, {y:.0}) 命中左侧「统一锁定/统一标记」禁区，拒绝越界"
+            ));
+        }
+        // Never allow touching Second Archive bottom-right commit `决定` button (moves cards!)
+        if matches!(screen_state, FgoUiScreenState::SecondArchive { .. }) && x > 1540.0 && y > 880.0
+        {
+            return Err(format!(
+                "坐标 ({x:.0}, {y:.0}) 命中灵基保管室底部「决定」移动提交禁区，拒绝越界"
+            ));
+        }
+        Ok(LogicalPoint::new(x, y))
+    };
+
+    match action_str.as_str() {
+        "tap" => {
+            let (Some(x), Some(y)) = (parsed["x"].as_f64(), parsed["y"].as_f64()) else {
+                return reject(diagnosis, reason, "tap 缺少有效 x/y 坐标".into());
+            };
+            match validate_point(x as f32, y as f32) {
+                Ok(pt) => AiRecoveryDecision {
+                    diagnosis,
+                    reason,
+                    action: AiRecoveryAction::Tap(pt),
+                    blocked_by_guardrail: None,
+                },
+                Err(msg) => reject(diagnosis, reason, msg),
+            }
+        }
+        "swipe" => {
+            let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
+                parsed["x"].as_f64(),
+                parsed["y"].as_f64(),
+                parsed["x2"].as_f64(),
+                parsed["y2"].as_f64(),
+            ) else {
+                return reject(diagnosis, reason, "swipe 缺少有效起止坐标 x/y/x2/y2".into());
+            };
+            let p1 = match validate_point(x1 as f32, y1 as f32) {
+                Ok(p) => p,
+                Err(msg) => return reject(diagnosis, reason, msg),
+            };
+            let p2 = match validate_point(x2 as f32, y2 as f32) {
+                Ok(p) => p,
+                Err(msg) => return reject(diagnosis, reason, msg),
+            };
+            let dist = ((p2.x - p1.x).powi(2) + (p2.y - p1.y).powi(2)).sqrt();
+            if !(30.0..=750.0).contains(&dist) {
+                return reject(
+                    diagnosis,
+                    reason,
+                    format!("滑动距离 {dist:.0}px 超出安全区间 [30..750]px"),
+                );
+            }
+            AiRecoveryDecision {
+                diagnosis,
+                reason,
+                action: AiRecoveryAction::Swipe(p1, p2),
+                blocked_by_guardrail: None,
+            }
+        }
+        "wait" => AiRecoveryDecision {
+            diagnosis,
+            reason,
+            action: AiRecoveryAction::Wait(800),
+            blocked_by_guardrail: None,
+        },
+        _ => AiRecoveryDecision {
+            diagnosis,
+            reason: if reason.is_empty() {
+                "AI 建议安全中止".into()
+            } else {
+                reason
+            },
+            action: AiRecoveryAction::Abort("AI 建议安全中止，不执行任何越界操作".into()),
+            blocked_by_guardrail: None,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,5 +868,71 @@ mod tests {
         assert_eq!(pts[0].label, "从者");
         assert!((pts[0].x - 641.0).abs() < 0.1);
         assert_eq!(encode_base64(b"fgo"), "Zmdv");
+    }
+
+    #[test]
+    fn recovery_guardrails_block_out_of_bounds_forbidden_zones_and_destructive_intent() {
+        // 1. Valid safe tap inside FilterDialog
+        let ok_reply = r#"{"diagnosis":"种类行已可见","risk_level":"safe","action":"tap","x":641,"y":674,"reason":"点击从者筛选按钮"}"#;
+        let dec = validate_and_clamp_recovery_advice(
+            ok_reply,
+            AiRecoveryScope::FilterDialog,
+            FgoUiScreenState::FilterDialog,
+        );
+        assert!(dec.blocked_by_guardrail.is_none());
+        assert_eq!(
+            dec.action,
+            AiRecoveryAction::Tap(LogicalPoint::new(641.0, 674.0))
+        );
+
+        // 2. Out-of-bounds outside FilterDialog modal
+        let oob_filter = r#"{"diagnosis":"点外部","risk_level":"safe","action":"tap","x":60,"y":60,"reason":"点左上角"}"#;
+        let dec2 = validate_and_clamp_recovery_advice(
+            oob_filter,
+            AiRecoveryScope::FilterDialog,
+            FgoUiScreenState::FilterDialog,
+        );
+        assert!(dec2.blocked_by_guardrail.is_some());
+
+        // 3. Forbidden left-sidebar Lock button inside Inventory
+        let lock_zone = r#"{"diagnosis":"点左侧按钮","risk_level":"safe","action":"tap","x":45,"y":480,"reason":"尝试点击按钮"}"#;
+        let dec3 = validate_and_clamp_recovery_advice(
+            lock_zone,
+            AiRecoveryScope::Navigation,
+            FgoUiScreenState::Inventory { active_tab: 0 },
+        );
+        assert!(dec3.blocked_by_guardrail.is_some());
+
+        // 4. Forbidden Second Archive bottom-right commit button
+        let sa_commit = r#"{"diagnosis":"点确认","risk_level":"safe","action":"tap","x":1730,"y":955,"reason":"点击右下角按钮"}"#;
+        let dec4 = validate_and_clamp_recovery_advice(
+            sa_commit,
+            AiRecoveryScope::Navigation,
+            FgoUiScreenState::SecondArchive {
+                active_tab: 0,
+                showing_archive_contents: false,
+                archive_current: Some(0),
+                archive_capacity: Some(300),
+            },
+        );
+        assert!(dec4.blocked_by_guardrail.is_some());
+
+        // 5. Destructive keyword intent rejected even if risk_level claims "safe"
+        let destructive = r#"{"diagnosis":"准备贩卖多余礼装","risk_level":"safe","action":"tap","x":960,"y":540,"reason":"清理背包"}"#;
+        let dec5 = validate_and_clamp_recovery_advice(
+            destructive,
+            AiRecoveryScope::Navigation,
+            FgoUiScreenState::Unknown,
+        );
+        assert!(dec5.blocked_by_guardrail.is_some());
+
+        // 6. Unsafe risk_level rejected
+        let unsafe_risk = r#"{"diagnosis":"未知确认框","risk_level":"unsafe","action":"tap","x":960,"y":540,"reason":"不确定"}"#;
+        let dec6 = validate_and_clamp_recovery_advice(
+            unsafe_risk,
+            AiRecoveryScope::ScanGuard,
+            FgoUiScreenState::Unknown,
+        );
+        assert!(dec6.blocked_by_guardrail.is_some());
     }
 }

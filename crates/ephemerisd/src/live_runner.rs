@@ -2,6 +2,10 @@
 //! debug overlay rendering, multi-page inertia-free inventory scanner, ledger gallery builder,
 //! and JSON/CSV exporters.
 
+use crate::ai_assistant::{
+    configured_ai_recovery_budget, consult_error_recovery_advisor, AiRecoveryAction,
+    AiRecoveryScope,
+};
 use crate::runtime_log::{log_debug, log_info, log_warn};
 use anyhow::{Context, Result};
 use core_hal::{
@@ -1061,12 +1065,104 @@ pub async fn scroll_list_to_top(
     Ok((false, actions, thumb_y))
 }
 
+/// Executes at most one guardrail-validated corrective action proposed by the AI Error-Recovery
+/// Advisor when a deterministic step fails. Returns `Ok(true)` if a safe corrective action ran.
+#[allow(clippy::too_many_arguments)]
+async fn execute_bounded_ai_recovery(
+    driver: &dyn DeviceDriver,
+    data_root: &Path,
+    ai_budget: &mut u32,
+    norm_frame: &RgbaFrame,
+    scope: AiRecoveryScope,
+    screen_state: FgoUiScreenState,
+    goal: &str,
+    failure_context: &str,
+    wait_for_settle: bool,
+) -> Result<bool> {
+    if !wait_for_settle || *ai_budget == 0 {
+        return Ok(false);
+    }
+    *ai_budget -= 1;
+    let remaining = *ai_budget;
+    let Some(decision) = consult_error_recovery_advisor(
+        data_root,
+        norm_frame,
+        scope,
+        screen_state,
+        goal,
+        failure_context,
+    )
+    .await
+    else {
+        return Ok(false);
+    };
+
+    if decision.blocked_by_guardrail.is_some() {
+        return Ok(false);
+    }
+
+    match decision.action {
+        AiRecoveryAction::Tap(pt) => {
+            log_info(
+                "ai",
+                format!(
+                    "执行 AI 纠偏点击 ({:.0}, {:.0}) [剩余额度 {remaining}]: {}",
+                    pt.x, pt.y, decision.reason
+                ),
+            );
+            driver.tap(pt, Duration::from_millis(65)).await?;
+            tokio::time::sleep(Duration::from_millis(650)).await;
+            Ok(true)
+        }
+        AiRecoveryAction::Swipe(p1, p2) => {
+            log_info(
+                "ai",
+                format!(
+                    "执行 AI 纠偏滑动 ({:.0}, {:.0}) -> ({:.0}, {:.0}) [剩余额度 {remaining}]: {}",
+                    p1.x, p1.y, p2.x, p2.y, decision.reason
+                ),
+            );
+            driver
+                .swipe(
+                    p1,
+                    p2,
+                    SwipeOptions {
+                        duration_ms: 420,
+                        end_hold_ms: 140,
+                        steps: 18,
+                    },
+                )
+                .await?;
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            Ok(true)
+        }
+        AiRecoveryAction::Wait(ms) => {
+            log_info(
+                "ai",
+                format!(
+                    "执行 AI 纠偏等待 {ms}ms [剩余额度 {remaining}]: {}",
+                    decision.reason
+                ),
+            );
+            tokio::time::sleep(Duration::from_millis(ms.min(2000))).await;
+            Ok(true)
+        }
+        AiRecoveryAction::Abort(msg) => {
+            log_warn("ai", format!("AI 纠偏建议安全中止: {msg}"));
+            Ok(false)
+        }
+    }
+}
+
 /// Automatically navigates between `编制` / `灵基一览` (`inventory`) / `灵基保管室` (`second_archive`),
 /// switches `灵基保管室 → 所持栏位` view mode when scanning Second Archive, and taps the target
 /// `从者` / `概念礼装` / `指令纹章` tab if not already active.
 /// Returns `Ok(true)` if the target container is confirmed empty (e.g. `灵基保管室空间 0/300`).
+#[allow(clippy::too_many_arguments)]
 async fn ensure_target_container_and_tab<F>(
     driver: &dyn DeviceDriver,
+    data_root: &Path,
+    ai_budget: &mut u32,
     container_id: &str,
     asset_category: &str,
     wait_for_settle: bool,
@@ -1083,12 +1179,12 @@ where
     } else {
         Duration::from_millis(5)
     };
-    let capture_state = || async {
+    let capture_norm_and_state = || async {
         let frame = driver.capture_rgba_frame().await?;
         let cal = ViewportCalibrator::calibrate_frame(&frame)?;
         let norm = ViewportCalibrator::normalize_frame_to_1080p(&frame, &cal.transform)?;
         let state = detect_fgo_screen_state(&norm.data, norm.width, norm.height);
-        Ok::<FgoUiScreenState, anyhow::Error>(state)
+        Ok::<(RgbaFrame, FgoUiScreenState), anyhow::Error>((norm, state))
     };
 
     let want_sa = container_id == "second_archive";
@@ -1098,11 +1194,11 @@ where
         _ => 0usize,
     };
 
-    for step in 0..5u32 {
+    for step in 0..6u32 {
         if is_cancelled() {
             anyhow::bail!("navigation cancelled by stop/panic-stop");
         }
-        let state = capture_state().await?;
+        let (norm, state) = capture_norm_and_state().await?;
         log_info(
             "nav",
             format!(
@@ -1238,6 +1334,32 @@ where
                 }
             }
             FgoUiScreenState::Unknown => {
+                if wait_for_settle && *ai_budget > 0 {
+                    let goal = format!(
+                        "导航至 FGO {} 的 {} 页签（若存在遮挡弹窗请先安全关闭）",
+                        if want_sa {
+                            "灵基保管室"
+                        } else {
+                            "灵基一览"
+                        },
+                        asset_category
+                    );
+                    if execute_bounded_ai_recovery(
+                        driver,
+                        data_root,
+                        ai_budget,
+                        &norm,
+                        AiRecoveryScope::Navigation,
+                        state,
+                        &goal,
+                        "本地规则未识别到编制/灵基一览/灵基保管室画面 (Unknown)",
+                        wait_for_settle,
+                    )
+                    .await?
+                    {
+                        continue;
+                    }
+                }
                 log_warn(
                     "nav",
                     "未识别到标准 FGO 编制/仓库界面 (Unknown)，保持安全不盲点并继续",
@@ -1253,6 +1375,8 @@ where
 /// Automatically applies FGO CN's in-game `筛选 → 种类：仅从者` filter (`从者=白选中, 经验值=蓝, 芙芙=蓝`).
 async fn apply_servant_only_in_game_filter<F>(
     driver: &dyn DeviceDriver,
+    data_root: &Path,
+    ai_budget: &mut u32,
     wait_for_settle: bool,
     cancel_rx: Option<&watch::Receiver<bool>>,
     on_progress: &mut F,
@@ -1408,9 +1532,9 @@ where
         );
     }
 
-    let (svt_sel, svt_rgb) = sample_filter_button_state(&scrolled, PT_FILTER_KIND_SERVANT);
-    let (exp_sel, exp_rgb) = sample_filter_button_state(&scrolled, PT_FILTER_KIND_EXP);
-    let (fou_sel, fou_rgb) = sample_filter_button_state(&scrolled, PT_FILTER_KIND_FOU);
+    let (mut svt_sel, mut svt_rgb) = sample_filter_button_state(&scrolled, PT_FILTER_KIND_SERVANT);
+    let (mut exp_sel, mut exp_rgb) = sample_filter_button_state(&scrolled, PT_FILTER_KIND_EXP);
+    let (mut fou_sel, mut fou_rgb) = sample_filter_button_state(&scrolled, PT_FILTER_KIND_FOU);
     log_info(
         "filter",
         format!(
@@ -1418,6 +1542,44 @@ where
             after_thumb
         ),
     );
+
+    // If deterministic scrollbar + swipe still didn't expose `种类`, consult the bounded AI Advisor
+    // inside `FilterDialog` bounds once to recover scroll position before falling back to `取消`.
+    if (svt_sel.is_none() || exp_sel.is_none() || fou_sel.is_none())
+        && wait_for_settle
+        && *ai_budget > 0
+        && execute_bounded_ai_recovery(
+            driver,
+            data_root,
+            ai_budget,
+            &scrolled,
+            AiRecoveryScope::FilterDialog,
+            FgoUiScreenState::FilterDialog,
+            "在筛选设定弹窗中滑动使「种类（从者 / 经验值 / 芙芙）」三个按钮居中可见",
+            &format!(
+                "规则滑动后 thumb={after_thumb:?}，种类采样未命中白/蓝按钮 (svt={svt_rgb:?}, exp={exp_rgb:?}, fou={fou_rgb:?})"
+            ),
+            wait_for_settle,
+        )
+        .await?
+    {
+        scrolled = capture_norm().await?;
+        let r1 = sample_filter_button_state(&scrolled, PT_FILTER_KIND_SERVANT);
+        let r2 = sample_filter_button_state(&scrolled, PT_FILTER_KIND_EXP);
+        let r3 = sample_filter_button_state(&scrolled, PT_FILTER_KIND_FOU);
+        svt_sel = r1.0;
+        svt_rgb = r1.1;
+        exp_sel = r2.0;
+        exp_rgb = r2.1;
+        fou_sel = r3.0;
+        fou_rgb = r3.1;
+        log_info(
+            "filter",
+            format!(
+                "AI 纠偏后种类行重采: 从者={svt_sel:?} rgb={svt_rgb:?} · 经验值={exp_sel:?} rgb={exp_rgb:?} · 芙芙={fou_sel:?} rgb={fou_rgb:?}"
+            ),
+        );
+    }
 
     // Only toggle if all 3 buttons are clearly recognized as white/blue (fail-safe against UI shifts)
     if let (Some(svt_on), Some(exp_on), Some(fou_on)) = (svt_sel, exp_sel, fou_sel) {
@@ -1601,10 +1763,17 @@ where
             params.skip_materials
         ),
     );
+    let mut ai_budget = if wait_for_settle {
+        configured_ai_recovery_budget(ledger.data_root())
+    } else {
+        0
+    };
     let mut container_known_empty = false;
     if params.auto_navigate {
         container_known_empty = ensure_target_container_and_tab(
             driver,
+            ledger.data_root(),
+            &mut ai_budget,
             &params.container_id,
             &params.asset_category,
             wait_for_settle,
@@ -1621,6 +1790,8 @@ where
     if !container_known_empty && params.apply_in_game_filter && params.asset_category == "servant" {
         apply_servant_only_in_game_filter(
             driver,
+            ledger.data_root(),
+            &mut ai_budget,
             wait_for_settle,
             cancel_rx.as_ref(),
             &mut on_progress,
@@ -1665,6 +1836,24 @@ where
         if matches!(curr_screen, FgoUiScreenState::FilterDialog) {
             filter_dismiss_retries += 1;
             if filter_dismiss_retries > 2 {
+                if wait_for_settle
+                    && ai_budget > 0
+                    && execute_bounded_ai_recovery(
+                        driver,
+                        ledger.data_root(),
+                        &mut ai_budget,
+                        &analyzed.norm_frame,
+                        AiRecoveryScope::ScanGuard,
+                        curr_screen,
+                        "关闭意外遮挡的筛选设定弹窗以恢复仓库列表盘点",
+                        "连续 2 次点击取消 (1229, 951) 未能关闭筛选弹窗",
+                        wait_for_settle,
+                    )
+                    .await?
+                {
+                    filter_dismiss_retries = 1;
+                    continue;
+                }
                 log_warn(
                     "scan",
                     "筛选弹窗连续 2 次未能自动关闭，安全中止本次盘点（请先手动关闭弹窗）",
