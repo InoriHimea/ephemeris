@@ -28,7 +28,8 @@
   - **环境备忘**：本机未装 Visual Studio C++ Build Tools（无 MSVC `link.exe`），`target/` 无历史产物，`rc.19` 包由 CI 构建；已将 stable 由 1.95.0 更新到 1.100.1（`rc.19` 要求 rustc 1.97）。本人选择**不在本机安装构建组件**，改走 CI 验证。
   - **发布步骤**（用户确认「推送到 CI 构建」）：先推 `main` 并确认 `Run Windows Clippy & workspace tests` 变绿，再单独推注解 tag `v1.0.0-rc.20` 触发 Release。
   - **剩余未完成**：
-    - [ ] CI 验证：`main` 上 clippy + workspace tests 全绿；`v1.0.0-rc.20` Release 产出 ZIP。
+    - [x] CI 验证（main `acd4ac1`）：Linux `CI - Linux Core` 与 Windows `CI - Windows x64 Build & Release`（含 `Run Windows Clippy & workspace tests`）均 success；GitHub Actions run 49497198318 / 49497198352。
+    - [ ] `v1.0.0-rc.20` 注解 tag 已推（run 49498560889 进行中）；待 `Build Windows x64` job 绿色并在 GitHub Releases 确认 ZIP 已产出。
     - [ ] 验收-2 实机：从「游戏公告」/主界面/子页面点击盘点，确认自动关闭弹层并导航进仓库（需本人用 rc.20 包实测）。
     - [ ] 验收-3 实机：筛选仍未做坐标校准；rc.20 实测若仍失败，取 `~/.ephemeris/filter_debug/` 文件定位（探针位置错还是阈值错）。
     - [ ] 验收-1 识别：**已做离线归类（2026-12-15，rc.18 导出 `acc-main_1797314864790.json`，1469 条 / unknown 80 = 5.4%）**：
