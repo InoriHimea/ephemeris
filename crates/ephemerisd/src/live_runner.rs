@@ -3858,7 +3858,7 @@ mod tests {
         assert!(is_empty_fgo_grid_slot(&build(&texture)));
         // Card-like content: bright border + high-contrast artwork must never count as empty.
         let card = |x: u32, y: u32| -> [u8; 3] {
-            if (x / 8 + y / 8) % 2 == 0 {
+            if (x / 8 + y / 8).is_multiple_of(2) {
                 [230, 230, 235]
             } else {
                 [20, 25, 40]

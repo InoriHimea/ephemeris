@@ -337,6 +337,11 @@ pub fn sha256_hex(data: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn sha256_u64(data: &[u8]) -> u64 {
+    let digest = Sha256::digest(data);
+    u64::from_le_bytes(digest[..8].try_into().unwrap())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,7 +350,7 @@ mod tests {
     fn flatten_alpha_over_blends_transparent_pixels_and_keeps_opaque_ones() {
         let backdrop = [100u8, 120, 140];
         // opaque, fully transparent (black RGB like Atlas icons), half transparent
-        let mut px = vec![
+        let mut px = [
             10, 20, 30, 255, //
             0, 0, 0, 0, //
             200, 100, 0, 128,
@@ -359,9 +364,4 @@ mod tests {
         assert!((px[9] as i32 - 110).abs() <= 1, "g={}", px[9]);
         assert!((px[10] as i32 - 70).abs() <= 1, "b={}", px[10]);
     }
-}
-
-fn sha256_u64(data: &[u8]) -> u64 {
-    let digest = Sha256::digest(data);
-    u64::from_le_bytes(digest[..8].try_into().unwrap())
 }
