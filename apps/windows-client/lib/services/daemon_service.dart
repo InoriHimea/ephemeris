@@ -836,7 +836,7 @@ class DaemonService extends ChangeNotifier {
   Future<void> refreshGalleryAndAudit() async {
     if (!connected) return;
     try {
-      final gal = await _call('ledger.gallery', const {
+      final gal = await _call('ledger.gallery', {
         'account_profile_id': activeAccountId,
         'game_id': defaultGameId,
         'owned_only': false,
@@ -856,7 +856,7 @@ class DaemonService extends ChangeNotifier {
     } catch (_) {}
 
     try {
-      final logsRaw = await _call('ledger.list_audit_logs', const {
+      final logsRaw = await _call('ledger.list_audit_logs', {
         'account_profile_id': activeAccountId,
         'limit': 120,
       }) as List<dynamic>;
@@ -871,7 +871,7 @@ class DaemonService extends ChangeNotifier {
   Future<void> refreshPendingActions() async {
     if (!connected) return;
     try {
-      final raw = await _call('ledger.list_pending_actions', const {
+      final raw = await _call('ledger.list_pending_actions', {
         'account_profile_id': activeAccountId,
       }) as List<dynamic>;
       pendingActions = raw
@@ -1217,7 +1217,7 @@ class DaemonService extends ChangeNotifier {
   Future<String?> exportInventory() async {
     if (!connected) return null;
     try {
-      final res = await _call('inventory.export', const {
+      final res = await _call('inventory.export', {
         'account_profile_id': activeAccountId,
         'game_id': defaultGameId,
       }) as Map<String, dynamic>;
