@@ -10,6 +10,7 @@ import 'pages/high_tier_review_page.dart';
 import 'pages/process_manager_page.dart';
 import 'pages/runtime_logs_page.dart';
 import 'pages/schema_form_page.dart';
+import 'pages/script_editor_page.dart';
 import 'services/daemon_service.dart';
 
 void main() {
@@ -86,6 +87,7 @@ class _EphemerisShellState extends State<EphemerisShell> {
               DashboardPage(daemon: _daemon),
               AssetGalleryPage(daemon: _daemon),
               HighTierReviewPage(daemon: _daemon),
+              ScriptEditorPage(daemon: _daemon),
               SchemaFormPage(daemon: _daemon),
               AuditAndCronPage(daemon: _daemon),
               AiAssistantPage(daemon: _daemon),
@@ -119,7 +121,7 @@ class _EphemerisShellState extends State<EphemerisShell> {
                             : (_daemon.connecting ? '连接中...' : '未连接守护进程'),
                         style: const TextStyle(fontSize: 12),
                       ),
-                      onPressed: () => setState(() => _navIndex = 7),
+                      onPressed: () => setState(() => _navIndex = 8),
                     ),
                   ),
                   if (!_daemon.connected && !_daemon.connecting)
@@ -192,6 +194,10 @@ class _EphemerisShellState extends State<EphemerisShell> {
                                         label: const Text('高阶审阅'),
                                       ),
                                       const NavigationRailDestination(
+                                        icon: Icon(Icons.account_tree_outlined),
+                                        label: Text('任务脚本'),
+                                      ),
+                                      const NavigationRailDestination(
                                         icon: Icon(Icons.tune),
                                         label: Text('插件配置'),
                                       ),
@@ -233,7 +239,7 @@ class _EphemerisShellState extends State<EphemerisShell> {
                   ),
                   // Live status footer bar (click to jump straight to Live Runtime Logs)
                   InkWell(
-                    onTap: () => setState(() => _navIndex = 6),
+                    onTap: () => setState(() => _navIndex = 7),
                     child: Container(
                       width: double.infinity,
                       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),

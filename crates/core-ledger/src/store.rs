@@ -5,9 +5,10 @@
 use crate::error::LedgerError;
 use crate::models::{
     high_tier_action_type_from_db, high_tier_action_type_to_db, AccountProfile, ActionPolicy,
-    AuditEventType, AuditLogEntry, CronSchedule, FreshnessReport, OperationKind,
-    PendingActionStatus, PolicyScope, QuotaToken, QuotaTokenStatus, RetentionPolicy,
-    SnapshotStatus, StoredPendingAction, WarehouseSnapshot,
+    AssetDuplicateStat, AuditEventType, AuditLogEntry, CronSchedule, DuplicateStatsConfig,
+    DuplicateStatsReport, FreshnessReport, OperationKind, PendingActionStatus, PolicyScope,
+    QuotaToken, QuotaTokenStatus, RetentionPolicy, SnapshotStatus, StoredPendingAction,
+    WarehouseSnapshot,
 };
 use ephemeris_plugin_sdk::{
     AccountProfileId, ActionId, AssetRecord, CatalogEntry, PendingHighTierAction, QuotaTokenId,
@@ -547,6 +548,215 @@ impl LedgerStore {
             return Ok(0);
         }
         Ok(computed_raw_quota)
+    }
+
+    /// Computes read-only dual-warehouse (`inventory` + `second_archive`) per-`asset_id` duplicate,
+    /// lock-coverage, retention target, lock-candidate, sell-candidate, and anomaly counts
+    /// (`FEAT-FGO-15`), guaranteeing exact 1:1 reconciliation with the SQLite ledger.
+    pub fn compute_duplicate_stats(
+        &self,
+        account_profile_id: &AccountProfileId,
+        game_id: &str,
+        config: &DuplicateStatsConfig,
+    ) -> Result<DuplicateStatsReport, LedgerError> {
+        let inv_assets = self.query_latest_assets(account_profile_id, "inventory", None)?;
+        let sa_assets = self.query_latest_assets(account_profile_id, "second_archive", None)?;
+        let catalog_map: std::collections::HashMap<String, CatalogEntry> = self
+            .list_catalog_entries(game_id)?
+            .into_iter()
+            .map(|c| (c.asset_id.clone(), c))
+            .collect();
+        let policies = self.list_retention_policies(account_profile_id)?;
+        let mut extra_override: std::collections::HashMap<String, u32> =
+            std::collections::HashMap::new();
+        for p in policies {
+            if p.scope == PolicyScope::AssetOverride && p.keep_extra_copies > 0 {
+                extra_override.insert(p.target_key, p.keep_extra_copies);
+            }
+        }
+
+        let active_categories: std::collections::HashSet<&str> = if config.categories.is_empty() {
+            ["servant", "craft_essence"].into_iter().collect()
+        } else {
+            config.categories.iter().map(|s| s.as_str()).collect()
+        };
+
+        #[derive(Default)]
+        struct Acc {
+            inv: u32,
+            sa: u32,
+            locked: u32,
+            inv_unlocked: u32,
+            sa_unlocked: u32,
+            locked_mlb: u32,
+            category: String,
+            rarity: u8,
+            fallback_name: Option<String>,
+        }
+
+        let mut grouped: std::collections::HashMap<String, Acc> = std::collections::HashMap::new();
+        let mut unknown_skipped_count = 0u32;
+
+        let mut ingest = |records: &[AssetRecord], is_inventory: bool| {
+            for rec in records {
+                if rec.asset_id == ephemeris_plugin_sdk::UNKNOWN_ASSET_ID {
+                    unknown_skipped_count = unknown_skipped_count.saturating_add(1);
+                    continue;
+                }
+                let cat_norm = catalog_map
+                    .get(&rec.asset_id)
+                    .map(|c| c.asset_category.as_str())
+                    .unwrap_or(rec.asset_category.as_str());
+                if !active_categories.contains("all") && !active_categories.contains(cat_norm) {
+                    continue;
+                }
+                let acc = grouped.entry(rec.asset_id.clone()).or_default();
+                if acc.category.is_empty() {
+                    acc.category = cat_norm.to_owned();
+                }
+                acc.rarity = acc.rarity.max(rec.rarity);
+                if acc.fallback_name.is_none() {
+                    acc.fallback_name = rec
+                        .attrs_json
+                        .get("display_name")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned);
+                }
+                if is_inventory {
+                    acc.inv = acc.inv.saturating_add(1);
+                } else {
+                    acc.sa = acc.sa.saturating_add(1);
+                }
+                if rec.is_locked {
+                    acc.locked = acc.locked.saturating_add(1);
+                    if rec
+                        .attrs_json
+                        .get("is_mlb")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    {
+                        acc.locked_mlb = acc.locked_mlb.saturating_add(1);
+                    }
+                } else if is_inventory {
+                    acc.inv_unlocked = acc.inv_unlocked.saturating_add(1);
+                } else {
+                    acc.sa_unlocked = acc.sa_unlocked.saturating_add(1);
+                }
+            }
+        };
+
+        ingest(&inv_assets, true);
+        ingest(&sa_assets, false);
+
+        let mut items = Vec::with_capacity(grouped.len());
+        let mut total_cards_counted = 0u32;
+        let mut total_locked = 0u32;
+        let mut total_unlocked = 0u32;
+        let mut total_lock_candidates = 0u32;
+        let mut total_sell_candidates = 0u32;
+        let mut anomaly_below_target_count = 0usize;
+        let mut anomaly_all_unlocked_count = 0usize;
+
+        for (asset_id, acc) in grouped {
+            let cat_entry = catalog_map.get(&asset_id);
+            let display_name = cat_entry
+                .map(|c| c.display_name.clone())
+                .or(acc.fallback_name)
+                .unwrap_or_else(|| asset_id.clone());
+            let rarity = cat_entry.map(|c| c.rarity).unwrap_or(acc.rarity);
+            let hard_protected = cat_entry.map(|c| c.hard_protected).unwrap_or(false);
+            let protection_reason = cat_entry.and_then(|c| c.protection_reason.clone());
+
+            let base_target = match acc.category.as_str() {
+                "servant" => config.servant_keep_target.max(1),
+                "craft_essence" => config.ce_keep_target.max(1),
+                "command_code" => config.cc_keep_target.max(1),
+                _ => 1,
+            };
+            let retention_target =
+                base_target.saturating_add(extra_override.get(&asset_id).copied().unwrap_or(0));
+
+            let total_count = acc.inv.saturating_add(acc.sa);
+            let locked_count = acc.locked.min(total_count);
+            let unlocked_count = total_count.saturating_sub(locked_count);
+            let lock_candidates = retention_target
+                .saturating_sub(locked_count)
+                .min(unlocked_count);
+            // Hard-protected assets never generate sell candidates in read-only summary?
+            // Keep mathematical reconciliation explicit: unlocked copies above retention_target.
+            let sell_candidates = total_count.saturating_sub(locked_count.max(retention_target));
+            let anomaly_below_target_unprotected =
+                total_count > 0 && total_count < retention_target && locked_count == 0;
+            let anomaly_all_unlocked = total_count > 0 && locked_count == 0;
+            let reconciled = locked_count + unlocked_count == total_count
+                && lock_candidates + sell_candidates == unlocked_count;
+
+            total_cards_counted = total_cards_counted.saturating_add(total_count);
+            total_locked = total_locked.saturating_add(locked_count);
+            total_unlocked = total_unlocked.saturating_add(unlocked_count);
+            total_lock_candidates = total_lock_candidates.saturating_add(lock_candidates);
+            total_sell_candidates = total_sell_candidates.saturating_add(sell_candidates);
+            if anomaly_below_target_unprotected {
+                anomaly_below_target_count += 1;
+            }
+            if anomaly_all_unlocked {
+                anomaly_all_unlocked_count += 1;
+            }
+
+            items.push(AssetDuplicateStat {
+                asset_id,
+                display_name,
+                asset_category: acc.category,
+                rarity,
+                inventory_count: acc.inv,
+                second_archive_count: acc.sa,
+                total_count,
+                locked_count,
+                unlocked_count,
+                inventory_unlocked_count: acc.inv_unlocked,
+                second_archive_unlocked_count: acc.sa_unlocked,
+                locked_mlb_count: acc.locked_mlb,
+                retention_target,
+                lock_candidates,
+                sell_candidates,
+                anomaly_below_target_unprotected,
+                anomaly_all_unlocked,
+                hard_protected,
+                protection_reason,
+                reconciled,
+            });
+        }
+
+        // Priority sort: anomalies first, then lock candidates, then sell candidates, then rarity/count
+        items.sort_by(|a, b| {
+            b.anomaly_below_target_unprotected
+                .cmp(&a.anomaly_below_target_unprotected)
+                .then_with(|| b.anomaly_all_unlocked.cmp(&a.anomaly_all_unlocked))
+                .then_with(|| (b.lock_candidates > 0).cmp(&(a.lock_candidates > 0)))
+                .then_with(|| b.lock_candidates.cmp(&a.lock_candidates))
+                .then_with(|| b.sell_candidates.cmp(&a.sell_candidates))
+                .then_with(|| b.rarity.cmp(&a.rarity))
+                .then_with(|| b.total_count.cmp(&a.total_count))
+                .then_with(|| a.asset_id.cmp(&b.asset_id))
+        });
+
+        Ok(DuplicateStatsReport {
+            account_profile_id: account_profile_id.clone(),
+            game_id: game_id.to_owned(),
+            servant_keep_target: config.servant_keep_target.max(1),
+            ce_keep_target: config.ce_keep_target.max(1),
+            cc_keep_target: config.cc_keep_target.max(1),
+            total_unique_assets: items.len(),
+            total_cards_counted,
+            total_locked,
+            total_unlocked,
+            total_lock_candidates,
+            total_sell_candidates,
+            anomaly_below_target_count,
+            anomaly_all_unlocked_count,
+            unknown_skipped_count,
+            items,
+        })
     }
 
     // ========================================================================
@@ -1477,5 +1687,104 @@ mod tests {
         assert!(root.join("audit_snapshots/acc-1/5.png").exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn duplicate_stats_reconciles_dual_warehouse_and_flags_anomalies() {
+        let store = LedgerStore::open_in_memory(std::env::temp_dir()).unwrap();
+        let acc = AccountProfileId::new("acc-dup");
+        store
+            .upsert_account_profile(&make_profile("acc-dup"))
+            .unwrap();
+
+        let make_rec =
+            |uid: &str, container: &str, aid: &str, cat: &str, rarity: u8, locked: bool| {
+                AssetRecord {
+                    instance_uid: uid.into(),
+                    snapshot_id: String::new(),
+                    account_profile_id: acc.clone(),
+                    game_id: "game-fgo-cn".into(),
+                    container_id: container.into(),
+                    asset_id: aid.into(),
+                    asset_category: cat.into(),
+                    rarity,
+                    is_locked: locked,
+                    confidence: 0.999,
+                    grid_order_index: 0,
+                    attrs_json: json!({ "display_name": aid }),
+                    captured_at: 1000,
+                }
+            };
+
+        // Inventory:
+        // - svt:100100 (Artoria): 2 locked + 1 unlocked (total 3 across inv, plus 4 unlocked in SA = 7 total -> 3 lock_candidates, 2 sell_candidates)
+        // - svt:200100 (Emiya): 0 locked + 3 unlocked (total 3 < 5 & 0 locked -> ANOMALY! 3 lock_candidates, 0 sell_candidates)
+        // - __unknown__: skipped from duplicate stats, reported in unknown_skipped_count
+        let inv = vec![
+            make_rec("u1", "inventory", "svt:100100", "servant", 5, true),
+            make_rec("u2", "inventory", "svt:100100", "servant", 5, true),
+            make_rec("u3", "inventory", "svt:100100", "servant", 5, false),
+            make_rec("u4", "inventory", "svt:200100", "servant", 4, false),
+            make_rec("u5", "inventory", "svt:200100", "servant", 4, false),
+            make_rec("u6", "inventory", "svt:200100", "servant", 4, false),
+            make_rec(
+                "u7",
+                "inventory",
+                ephemeris_plugin_sdk::UNKNOWN_ASSET_ID,
+                "servant",
+                0,
+                true,
+            ),
+        ];
+        store
+            .record_completed_snapshot(&acc, "game-fgo-cn", "inventory", "servant", &inv, 2000)
+            .unwrap();
+
+        let sa = vec![
+            make_rec("s1", "second_archive", "svt:100100", "servant", 5, false),
+            make_rec("s2", "second_archive", "svt:100100", "servant", 5, false),
+            make_rec("s3", "second_archive", "svt:100100", "servant", 5, false),
+            make_rec("s4", "second_archive", "svt:100100", "servant", 5, false),
+        ];
+        store
+            .record_completed_snapshot(&acc, "game-fgo-cn", "second_archive", "servant", &sa, 2100)
+            .unwrap();
+
+        let report = store
+            .compute_duplicate_stats(&acc, "game-fgo-cn", &DuplicateStatsConfig::default())
+            .unwrap();
+
+        assert_eq!(report.total_unique_assets, 2);
+        assert_eq!(report.total_cards_counted, 10);
+        assert_eq!(report.total_locked, 2);
+        assert_eq!(report.total_unlocked, 8);
+        assert_eq!(report.total_lock_candidates, 6);
+        assert_eq!(report.total_sell_candidates, 2);
+        assert_eq!(report.anomaly_below_target_count, 1);
+        assert_eq!(report.unknown_skipped_count, 1);
+
+        // First item must be the anomaly (svt:200100)
+        let emiya = &report.items[0];
+        assert_eq!(emiya.asset_id, "svt:200100");
+        assert!(emiya.anomaly_below_target_unprotected);
+        assert!(emiya.reconciled);
+        assert_eq!(emiya.total_count, 3);
+        assert_eq!(emiya.locked_count, 0);
+        assert_eq!(emiya.lock_candidates, 3);
+        assert_eq!(emiya.sell_candidates, 0);
+
+        let artoria = &report.items[1];
+        assert_eq!(artoria.asset_id, "svt:100100");
+        assert!(!artoria.anomaly_below_target_unprotected);
+        assert!(artoria.reconciled);
+        assert_eq!(artoria.inventory_count, 3);
+        assert_eq!(artoria.second_archive_count, 4);
+        assert_eq!(artoria.total_count, 7);
+        assert_eq!(artoria.locked_count, 2);
+        assert_eq!(artoria.unlocked_count, 5);
+        assert_eq!(artoria.inventory_unlocked_count, 1);
+        assert_eq!(artoria.second_archive_unlocked_count, 4);
+        assert_eq!(artoria.lock_candidates, 3);
+        assert_eq!(artoria.sell_candidates, 2);
     }
 }

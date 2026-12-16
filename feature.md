@@ -136,4 +136,4 @@
   - 要求：客户端内带编辑器（语法校验、步骤预览/dry-run 最佳）；脚本可版本化、可导入导出。
   - 远期：后端 server 上线后，脚本可经 server 下发与分享（衔接 FEAT-V2-04）；下发脚本也必须受安全护栏约束，不能绕过二级确认。
   - 待定：脚本格式（声明式 YAML/JSON 步骤 vs. 嵌入式脚本语言）、与 `.epkg` 插件沙箱的关系、签名/信任模型。
-- [ ] 设计稿（脚本格式与编辑器方案）待 rc.22 修复验收后再展开。
+- [x] 设计稿（[automation-script-spec.md](docs/specs/automation-script-spec.md)）与 `FEAT-FGO-15` / `FEAT-FGO-16` / `FEAT-CORE-07` V1 工程实现（Rust + IPC + CLI + Flutter Desktop 编辑器）已完成并通过全量单测，待实机复验。

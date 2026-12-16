@@ -3,15 +3,20 @@
 use crate::ai_assistant::{
     advise_box_with_ai, analyze_live_screen_with_ai, load_ai_config, save_ai_config,
 };
+use crate::auto_lock::run_live_auto_lock;
 use crate::cron::CronSpec;
 use crate::live_runner::{
     auto_discover_default_ephpack, build_ledger_gallery, capture_device_to_png,
-    ensure_account_profile, export_inventory_from_ledger, inspect_frame_or_device,
-    scan_live_inventory, scroll_device_to_top, seed_offline_catalog_from_default_pack,
-    LoadedFeaturePack,
+    compute_and_export_duplicate_stats, ensure_account_profile, export_inventory_from_ledger,
+    inspect_frame_or_device, scan_live_inventory, scroll_device_to_top,
+    seed_offline_catalog_from_default_pack, LoadedFeaturePack,
 };
 use crate::notify::{send_windows_toast, NotificationMessage, NotifySeverity};
 use crate::runtime_log::{log_error, log_info, log_warn, RuntimeLogHub};
+use crate::script_runner::{
+    delete_script, list_scripts, load_script, run_task_script, save_script_json,
+    validate_script_json,
+};
 use crate::session::{SessionError, SessionManager};
 use core_hal::{
     adb_connect_wireless, adb_disconnect_wireless, adb_enable_tcpip, adb_kill_server,
@@ -23,12 +28,13 @@ use core_ipc::{
     error_codes, read_frame, write_frame, AdbActionResult, AdbConnectParams, AdbDisconnectParams,
     AdbPairParams, AdbTcpipParams, AiAnalyzeScreenParams, AiBoxAdvisorParams, AiConfigDto,
     AssetsSyncParams, AssetsSyncResult, AuditLogItemDto, DaemonPingResult, DaemonShutdownParams,
-    DeviceCaptureParams, DeviceScrollTopParams, InventoryExportParams, InventoryScanParams,
-    IpcEndpoint, IpcListener, IpcStream, LedgerAuditLogsParams, LedgerGalleryParams,
-    LedgerUpdateRetentionParams, LogsExportParams, LogsRecentParams, ManagedProcessInfo,
-    PanicStopAllParams, PanicStopAllResult, PanicStopEvent, PreviewSubscribeParams,
-    ProcessListResult, ProcessStopAllParams, ProcessStopAllResult, RpcNotification, RpcRequest,
-    RpcResponse, SessionIdParams, SessionStartParams, SessionState, SessionSummary,
+    DeviceCaptureParams, DeviceScrollTopParams, InventoryAutoLockParams, InventoryExportParams,
+    InventoryScanParams, IpcEndpoint, IpcListener, IpcStream, LedgerAuditLogsParams,
+    LedgerDuplicateStatsParams, LedgerGalleryParams, LedgerUpdateRetentionParams, LogsExportParams,
+    LogsRecentParams, ManagedProcessInfo, PanicStopAllParams, PanicStopAllResult, PanicStopEvent,
+    PreviewSubscribeParams, ProcessListResult, ProcessStopAllParams, ProcessStopAllResult,
+    RpcNotification, RpcRequest, RpcResponse, ScriptIdParams, ScriptRunParams, ScriptSaveParams,
+    ScriptValidateParams, SessionIdParams, SessionStartParams, SessionState, SessionSummary,
     VisionInspectParams, PROTOCOL_VERSION,
 };
 use core_ledger::{
@@ -1244,6 +1250,92 @@ async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse 
                 }
             }
         }
+        "ledger.duplicate_stats" => {
+            match serde_json::from_value::<LedgerDuplicateStatsParams>(req.params) {
+                Ok(p) => {
+                    let pack = auto_discover_default_ephpack()
+                        .as_deref()
+                        .and_then(|path| LoadedFeaturePack::load_cached(path).ok());
+                    match compute_and_export_duplicate_stats(&p, &state.ledger, pack.as_deref()) {
+                        Ok(res) => {
+                            RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                        }
+                        Err(err) => {
+                            RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                        }
+                    }
+                }
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None)
+                }
+            }
+        }
+        "inventory.auto_lock" => {
+            match serde_json::from_value::<InventoryAutoLockParams>(req.params) {
+                Ok(p) => match run_live_auto_lock(&p, &state.ledger, None, |_, _| {}).await {
+                    Ok(res) => {
+                        RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                    }
+                    Err(err) => {
+                        RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                    }
+                },
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None)
+                }
+            }
+        }
+        "script.list" => match list_scripts(state.ledger.data_root()) {
+            Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null)),
+            Err(err) => RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None),
+        },
+        "script.get" => match serde_json::from_value::<ScriptIdParams>(req.params) {
+            Ok(p) => match load_script(state.ledger.data_root(), &p.script_id) {
+                Ok(script) => {
+                    RpcResponse::ok(id, serde_json::to_value(script).unwrap_or(Value::Null))
+                }
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                }
+            },
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "script.validate" => match serde_json::from_value::<ScriptValidateParams>(req.params) {
+            Ok(p) => {
+                let res = validate_script_json(&p.script_json);
+                RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+            }
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "script.save" => match serde_json::from_value::<ScriptSaveParams>(req.params) {
+            Ok(p) => match save_script_json(state.ledger.data_root(), &p.script_json) {
+                Ok(summary) => {
+                    RpcResponse::ok(id, serde_json::to_value(summary).unwrap_or(Value::Null))
+                }
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None)
+                }
+            },
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "script.delete" => match serde_json::from_value::<ScriptIdParams>(req.params) {
+            Ok(p) => match delete_script(state.ledger.data_root(), &p.script_id) {
+                Ok(deleted) => RpcResponse::ok(id, json!({ "deleted": deleted })),
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None)
+                }
+            },
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "script.run" => match serde_json::from_value::<ScriptRunParams>(req.params) {
+            Ok(p) => match run_task_script(&p, &state.ledger, None, |_, _| {}).await {
+                Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null)),
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                }
+            },
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
         other => RpcResponse::err(
             id,
             error_codes::METHOD_NOT_FOUND,

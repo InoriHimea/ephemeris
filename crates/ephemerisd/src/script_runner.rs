@@ -1,0 +1,691 @@
+//! Persistent `~/.ephemeris/scripts/` storage, validation, and step-by-step execution engine
+//! for declarative automation task scripts (`FEAT-CORE-07`).
+
+use crate::ai_assistant::configured_ai_recovery_budget;
+use crate::auto_lock::run_live_auto_lock;
+use crate::live_runner::{
+    auto_discover_default_ephpack, compute_and_export_duplicate_stats,
+    ensure_target_container_and_tab, scan_live_inventory, LoadedFeaturePack, NavOutcome,
+};
+use crate::runtime_log::{log_error, log_info, log_warn};
+use anyhow::{Context, Result};
+use core_engine::{
+    builtin_fgo_cn_scripts, validate_script, ScriptStep, TaskScript, ValidationSeverity,
+};
+use core_hal::open_live_driver;
+use core_ipc::{
+    InventoryAutoLockParams, InventoryScanParams, LedgerDuplicateStatsParams, ScriptListResult,
+    ScriptRunParams, ScriptRunResult, ScriptStepOutcomeDto, ScriptSummaryDto, ScriptValidateResult,
+    ScriptValidationIssueDto,
+};
+use core_ledger::LedgerStore;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+use tokio::sync::watch;
+
+/// Returns `<data_root>/scripts` and seeds built-in FGO CN preset scripts once if missing.
+pub fn ensure_scripts_dir(data_root: &Path) -> Result<PathBuf> {
+    let dir = data_root.join("scripts");
+    std::fs::create_dir_all(&dir)?;
+    for builtin in builtin_fgo_cn_scripts() {
+        let p = dir.join(format!("{}.json", builtin.id));
+        if !p.exists() {
+            let pretty = serde_json::to_string_pretty(&builtin)?;
+            let _ = std::fs::write(&p, pretty);
+        }
+    }
+    Ok(dir)
+}
+
+fn safe_script_path(dir: &Path, script_id: &str) -> Result<PathBuf> {
+    let ok = !script_id.is_empty()
+        && script_id.len() <= 64
+        && script_id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+    if !ok {
+        anyhow::bail!("非法的脚本 ID `{script_id}`（仅允许小写字母、数字、`-`、`_`）");
+    }
+    Ok(dir.join(format!("{script_id}.json")))
+}
+
+/// Lists all persisted & built-in scripts inside `<data_root>/scripts/`.
+pub fn list_scripts(data_root: &Path) -> Result<ScriptListResult> {
+    let dir = ensure_scripts_dir(data_root)?;
+    let mut scripts = Vec::new();
+
+    for entry in std::fs::read_dir(&dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<TaskScript>(&raw) else {
+            continue;
+        };
+        let updated_at_ms = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        scripts.push(ScriptSummaryDto {
+            id: parsed.id,
+            name: parsed.name,
+            version: parsed.version,
+            game_id: parsed.game_id,
+            description: parsed.description,
+            step_count: parsed.steps.len(),
+            builtin: parsed.builtin,
+            updated_at_ms,
+            file_path: path.to_string_lossy().into_owned(),
+        });
+    }
+
+    scripts.sort_by(|a, b| b.builtin.cmp(&a.builtin).then_with(|| a.id.cmp(&b.id)));
+
+    Ok(ScriptListResult {
+        scripts_dir: dir.to_string_lossy().into_owned(),
+        scripts,
+    })
+}
+
+/// Loads one script JSON by ID from `<data_root>/scripts/<id>.json`.
+pub fn load_script(data_root: &Path, script_id: &str) -> Result<TaskScript> {
+    let dir = ensure_scripts_dir(data_root)?;
+    let path = safe_script_path(&dir, script_id)?;
+    let raw = std::fs::read_to_string(&path)
+        .with_context(|| format!("读取脚本失败: {}", path.display()))?;
+    let script: TaskScript = serde_json::from_str(&raw)
+        .with_context(|| format!("解析脚本 JSON 失败: {}", path.display()))?;
+    Ok(script)
+}
+
+/// Validates arbitrary raw JSON against `TaskScript` + `validate_script` safety guardrails.
+pub fn validate_script_json(raw_json: &Value) -> ScriptValidateResult {
+    match serde_json::from_value::<TaskScript>(raw_json.clone()) {
+        Ok(parsed) => {
+            let report = validate_script(&parsed);
+            ScriptValidateResult {
+                valid: report.valid,
+                schema_version: report.schema_version,
+                step_count: report.step_count,
+                requires_write_confirmation: report.requires_write_confirmation,
+                issues: report
+                    .issues
+                    .into_iter()
+                    .map(|i| ScriptValidationIssueDto {
+                        severity: i.severity.as_str().to_owned(),
+                        step_index: i.step_index,
+                        code: i.code,
+                        message: i.message,
+                    })
+                    .collect(),
+            }
+        }
+        Err(err) => ScriptValidateResult {
+            valid: false,
+            schema_version: String::new(),
+            step_count: 0,
+            requires_write_confirmation: false,
+            issues: vec![ScriptValidationIssueDto {
+                severity: ValidationSeverity::Error.as_str().to_owned(),
+                step_index: None,
+                code: "JSON_SCHEMA_PARSE_ERROR".into(),
+                message: format!("脚本 JSON 结构错误: {err}"),
+            }],
+        },
+    }
+}
+
+/// Validates and persists a script JSON to `<data_root>/scripts/<id>.json`.
+pub fn save_script_json(data_root: &Path, raw_json: &Value) -> Result<ScriptSummaryDto> {
+    let validation = validate_script_json(raw_json);
+    if !validation.valid {
+        let errs: Vec<String> = validation
+            .issues
+            .iter()
+            .filter(|i| i.severity == "error")
+            .map(|i| format!("[{}] {}", i.code, i.message))
+            .collect();
+        anyhow::bail!("脚本校验未通过：{}", errs.join("；"));
+    }
+    let script: TaskScript = serde_json::from_value(raw_json.clone())?;
+    let dir = ensure_scripts_dir(data_root)?;
+    let path = safe_script_path(&dir, &script.id)?;
+    let pretty = serde_json::to_string_pretty(&script)?;
+    std::fs::write(&path, pretty)?;
+    let updated_at_ms = core_ledger::now_epoch_ms();
+    log_info(
+        "script",
+        format!(
+            "已保存自动化任务脚本 `{}` ({} · {} 步) -> {}",
+            script.id,
+            script.name,
+            script.steps.len(),
+            path.display()
+        ),
+    );
+    Ok(ScriptSummaryDto {
+        id: script.id,
+        name: script.name,
+        version: script.version,
+        game_id: script.game_id,
+        description: script.description,
+        step_count: script.steps.len(),
+        builtin: script.builtin,
+        updated_at_ms,
+        file_path: path.to_string_lossy().into_owned(),
+    })
+}
+
+/// Deletes a user script from `<data_root>/scripts/<id>.json` (refuses to delete built-ins).
+pub fn delete_script(data_root: &Path, script_id: &str) -> Result<bool> {
+    let dir = ensure_scripts_dir(data_root)?;
+    let path = safe_script_path(&dir, script_id)?;
+    if !path.is_file() {
+        return Ok(false);
+    }
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Ok(parsed) = serde_json::from_str::<TaskScript>(&raw) {
+            if parsed.builtin {
+                anyhow::bail!("内置模板脚本 `{script_id}` 不可删除（可另存为新 ID 后自定义修改）");
+            }
+        }
+    }
+    std::fs::remove_file(&path)?;
+    log_info("script", format!("已删除用户任务脚本 `{script_id}`"));
+    Ok(true)
+}
+
+/// Runs a validated `TaskScript` in either `dry_run` preview mode (zero device mutation) or
+/// live execution mode over `live_runner` / `auto_lock` / `core-ledger`.
+pub async fn run_task_script<F>(
+    params: &ScriptRunParams,
+    ledger: &LedgerStore,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+    mut on_progress: F,
+) -> Result<ScriptRunResult>
+where
+    F: FnMut(String, u8),
+{
+    let t0 = Instant::now();
+    let script: TaskScript = match (&params.script_json, &params.script_id) {
+        (Some(val), _) => {
+            let v = validate_script_json(val);
+            if !v.valid {
+                let msg = v
+                    .issues
+                    .iter()
+                    .map(|i| format!("[{}] {}", i.code, i.message))
+                    .collect::<Vec<_>>()
+                    .join("；");
+                anyhow::bail!("脚本校验失败：{msg}");
+            }
+            serde_json::from_value(val.clone())?
+        }
+        (None, Some(sid)) => load_script(ledger.data_root(), sid)?,
+        (None, None) => anyhow::bail!("script.run 需要提供 script_id 或 script_json"),
+    };
+
+    let report = validate_script(&script);
+    if !report.valid {
+        anyhow::bail!("脚本 `{}` 存在校验错误，已阻止执行", script.id);
+    }
+
+    let is_cancelled = || cancel_rx.is_some_and(|rx| *rx.borrow());
+    let total_steps = script.steps.len().max(1);
+    let mut outcomes = Vec::with_capacity(script.steps.len());
+    let mut succeeded = true;
+
+    log_info(
+        "script",
+        format!(
+            "开始执行脚本 `{}` ({}) [mode={} · {} 步]",
+            script.id,
+            script.name,
+            if params.dry_run {
+                "Dry-Run预览"
+            } else {
+                "实机执行"
+            },
+            script.steps.len()
+        ),
+    );
+
+    let loaded_pack = auto_discover_default_ephpack()
+        .as_deref()
+        .and_then(|p| LoadedFeaturePack::load_cached(p).ok());
+
+    for (idx, step) in script.steps.iter().enumerate() {
+        let step_t0 = Instant::now();
+        let kind = step.kind_name().to_owned();
+        let label = if step.label().is_empty() {
+            format!("步骤 #{} ({kind})", idx + 1)
+        } else {
+            step.label().to_owned()
+        };
+
+        if is_cancelled() {
+            outcomes.push(ScriptStepOutcomeDto {
+                step_index: idx,
+                step_kind: kind,
+                label,
+                status: "CANCELLED".into(),
+                detail: "收到急停/取消信号，已中止后续步骤".into(),
+                elapsed_ms: 0,
+            });
+            succeeded = false;
+            break;
+        }
+
+        if !step.is_enabled() {
+            outcomes.push(ScriptStepOutcomeDto {
+                step_index: idx,
+                step_kind: kind,
+                label,
+                status: "SKIPPED".into(),
+                detail: "步骤已禁用".into(),
+                elapsed_ms: 0,
+            });
+            continue;
+        }
+
+        let pct = (((idx + 1) * 95) / total_steps).min(95) as u8;
+        on_progress(format!("script:{}:{}:{}", script.id, idx + 1, kind), pct);
+
+        if params.dry_run {
+            let detail = match step {
+                ScriptStep::Navigate {
+                    container_id,
+                    asset_category,
+                    ..
+                } => format!("[Dry-Run] 计划自动导航至 {container_id}/{asset_category}"),
+                ScriptStep::ScanInventory {
+                    container_id,
+                    asset_category,
+                    scroll,
+                    apply_in_game_filter,
+                    ..
+                } => format!(
+                    "[Dry-Run] 计划只读盘点 {container_id}/{asset_category} (scroll={scroll}, filter={apply_in_game_filter})"
+                ),
+                ScriptStep::ComputeDuplicateStats {
+                    servant_keep_target,
+                    ce_keep_target,
+                    cc_keep_target,
+                    categories,
+                    ..
+                } => {
+                    // Read-only ledger computation is 100% safe to preview live!
+                    let preview = compute_and_export_duplicate_stats(
+                        &LedgerDuplicateStatsParams {
+                            account_profile_id: params.account_profile_id.clone(),
+                            game_id: script.game_id.clone(),
+                            servant_keep_target: *servant_keep_target,
+                            ce_keep_target: *ce_keep_target,
+                            cc_keep_target: *cc_keep_target,
+                            categories: categories.clone(),
+                            output_json_path: None,
+                            output_csv_path: None,
+                        },
+                        ledger,
+                        loaded_pack.as_deref(),
+                    );
+                    match preview {
+                        Ok(r) => format!(
+                            "[Dry-Run] 账本预览：{} 种 / {} 张，可加锁候选 {}，可售出候选 {}，异常(持有<保留且未锁) {}",
+                            r.total_unique_assets,
+                            r.total_cards_counted,
+                            r.total_lock_candidates,
+                            r.total_sell_candidates,
+                            r.anomaly_below_target_count
+                        ),
+                        Err(err) => format!("[Dry-Run] 重复统计预览失败: {err}"),
+                    }
+                }
+                ScriptStep::AutoLock {
+                    container_id,
+                    asset_category,
+                    dry_run,
+                    max_locks_per_run,
+                    ..
+                } => format!(
+                    "[Dry-Run] 计划按需加锁 {container_id}/{asset_category} (step.dry_run={dry_run}, 上限={max_locks_per_run}；强制卡框+0.995/0.015+只加锁绝不解锁护栏)"
+                ),
+                ScriptStep::Wait { ms, .. } => format!("[Dry-Run] 计划等待 {ms}ms"),
+                ScriptStep::Note { message, .. } => format!("[Dry-Run] 备注：{message}"),
+            };
+            outcomes.push(ScriptStepOutcomeDto {
+                step_index: idx,
+                step_kind: kind,
+                label,
+                status: "PREVIEW_OK".into(),
+                detail,
+                elapsed_ms: step_t0.elapsed().as_millis() as u64,
+            });
+            continue;
+        }
+
+        // Live execution mode
+        let step_res: Result<String> = match step {
+            ScriptStep::Navigate {
+                container_id,
+                asset_category,
+                ..
+            } => {
+                let uri = params
+                    .device_uri
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .context("navigate 步骤需要提供 device_uri")?;
+                let opened = open_live_driver(uri).await?;
+                let mut ai_budget = configured_ai_recovery_budget(ledger.data_root());
+                let nav = ensure_target_container_and_tab(
+                    opened.driver.as_ref(),
+                    ledger.data_root(),
+                    &mut ai_budget,
+                    container_id,
+                    asset_category,
+                    true,
+                    cancel_rx,
+                    &mut |_, _| {},
+                )
+                .await?;
+                match nav {
+                    NavOutcome::Ready => Ok(format!("已导航就绪：{container_id}/{asset_category}")),
+                    NavOutcome::ReadyEmpty => {
+                        Ok(format!("目标容器为空：{container_id}/{asset_category}"))
+                    }
+                    NavOutcome::NotReached => {
+                        anyhow::bail!("无法导航至 {container_id}/{asset_category} (fail-closed)")
+                    }
+                }
+            }
+            ScriptStep::ScanInventory {
+                container_id,
+                asset_category,
+                scroll,
+                skip_materials,
+                auto_navigate,
+                apply_in_game_filter,
+                max_pages,
+                ..
+            } => {
+                let uri = params
+                    .device_uri
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .context("scan_inventory 步骤需要提供 device_uri")?;
+                let scan_params = InventoryScanParams {
+                    account_profile_id: params.account_profile_id.clone(),
+                    game_id: script.game_id.clone(),
+                    device_uri: uri.to_owned(),
+                    container_id: container_id.clone(),
+                    asset_category: asset_category.clone(),
+                    max_pages: *max_pages,
+                    single_page: !*scroll,
+                    skip_materials: *skip_materials,
+                    auto_navigate: *auto_navigate,
+                    apply_in_game_filter: *apply_in_game_filter,
+                    auto_detect_capacity: true,
+                    fallback_capacity_limit: 1000,
+                    overflow_allowance: 100,
+                    safety_margin_pages: 20,
+                    pack_path: None,
+                    output_json_path: None,
+                    output_csv_path: None,
+                    overlay_output_path: None,
+                };
+                let res = scan_live_inventory(
+                    &scan_params,
+                    ledger,
+                    cancel_rx.cloned(),
+                    |_, _| {},
+                    |_| {},
+                )
+                .await?;
+                Ok(format!(
+                    "盘点完成：pages={} items={} matched={} unknown={}",
+                    res.pages_scanned, res.total_items, res.matched_count, res.unknown_count
+                ))
+            }
+            ScriptStep::ComputeDuplicateStats {
+                servant_keep_target,
+                ce_keep_target,
+                cc_keep_target,
+                categories,
+                output_json_path,
+                output_csv_path,
+                ..
+            } => {
+                let res = compute_and_export_duplicate_stats(
+                    &LedgerDuplicateStatsParams {
+                        account_profile_id: params.account_profile_id.clone(),
+                        game_id: script.game_id.clone(),
+                        servant_keep_target: *servant_keep_target,
+                        ce_keep_target: *ce_keep_target,
+                        cc_keep_target: *cc_keep_target,
+                        categories: categories.clone(),
+                        output_json_path: output_json_path.clone(),
+                        output_csv_path: output_csv_path.clone(),
+                    },
+                    ledger,
+                    loaded_pack.as_deref(),
+                )?;
+                Ok(format!(
+                    "重复统计完成：{} 种 / {} 张 · 可加锁 {} · 可售出 {} · 异常(持有<保留且未锁) {}",
+                    res.total_unique_assets,
+                    res.total_cards_counted,
+                    res.total_lock_candidates,
+                    res.total_sell_candidates,
+                    res.anomaly_below_target_count
+                ))
+            }
+            ScriptStep::AutoLock {
+                container_id,
+                asset_category,
+                servant_keep_target,
+                ce_keep_target,
+                dry_run,
+                max_locks_per_run,
+                max_pages,
+                auto_navigate,
+                asset_ids_filter,
+                ..
+            } => {
+                let uri = params
+                    .device_uri
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .context("auto_lock 步骤需要提供 device_uri")?;
+                let lock_params = InventoryAutoLockParams {
+                    account_profile_id: params.account_profile_id.clone(),
+                    game_id: script.game_id.clone(),
+                    device_uri: uri.to_owned(),
+                    container_id: container_id.clone(),
+                    asset_category: asset_category.clone(),
+                    servant_keep_target: *servant_keep_target,
+                    ce_keep_target: *ce_keep_target,
+                    dry_run: *dry_run,
+                    max_locks_per_run: *max_locks_per_run,
+                    max_pages: *max_pages,
+                    auto_navigate: *auto_navigate,
+                    asset_ids_filter: asset_ids_filter.clone(),
+                    pack_path: None,
+                };
+                let res = run_live_auto_lock(&lock_params, ledger, cancel_rx, |_, _| {}).await?;
+                Ok(format!(
+                    "按需加锁({})完成：计划={} 执行={} 跳过(已锁={},低置信={},无卡框={})",
+                    if res.dry_run { "Dry-Run" } else { "实机" },
+                    res.planned_lock_count,
+                    res.executed_lock_count,
+                    res.skipped_locked_count,
+                    res.skipped_low_confidence_count,
+                    res.skipped_no_card_frame_count
+                ))
+            }
+            ScriptStep::Wait { ms, .. } => {
+                let clamped = (*ms).min(core_engine::MAX_WAIT_STEP_MS);
+                let mut left = clamped;
+                while left > 0 {
+                    if is_cancelled() {
+                        anyhow::bail!("等待期间收到急停信号");
+                    }
+                    let slice = left.min(200);
+                    tokio::time::sleep(Duration::from_millis(slice)).await;
+                    left -= slice;
+                }
+                Ok(format!("已等待 {clamped}ms"))
+            }
+            ScriptStep::Note { message, .. } => {
+                log_info("script", format!("[{}] {message}", script.id));
+                Ok(message.clone())
+            }
+        };
+
+        match step_res {
+            Ok(detail) => {
+                outcomes.push(ScriptStepOutcomeDto {
+                    step_index: idx,
+                    step_kind: kind,
+                    label,
+                    status: "COMPLETED".into(),
+                    detail,
+                    elapsed_ms: step_t0.elapsed().as_millis() as u64,
+                });
+            }
+            Err(err) => {
+                log_error(
+                    "script",
+                    format!(
+                        "脚本 `{}` 步骤 #{} ({}) 失败：{err}",
+                        script.id,
+                        idx + 1,
+                        label
+                    ),
+                );
+                outcomes.push(ScriptStepOutcomeDto {
+                    step_index: idx,
+                    step_kind: kind,
+                    label,
+                    status: "FAILED".into(),
+                    detail: err.to_string(),
+                    elapsed_ms: step_t0.elapsed().as_millis() as u64,
+                });
+                succeeded = false;
+                break;
+            }
+        }
+    }
+
+    on_progress(
+        format!(
+            "script:{}:{}",
+            script.id,
+            if succeeded { "completed" } else { "failed" }
+        ),
+        100,
+    );
+    if !succeeded {
+        log_warn(
+            "script",
+            format!("脚本 `{}` 未完全成功（已安全中止）", script.id),
+        );
+    }
+
+    Ok(ScriptRunResult {
+        script_id: script.id,
+        script_name: script.name,
+        dry_run: params.dry_run,
+        succeeded,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+        steps: outcomes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ephemeris_plugin_sdk::AccountProfileId;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn script_storage_crud_and_dry_run_preview_work_end_to_end() {
+        let tmp = std::env::temp_dir().join(format!("eph-script-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let listed = list_scripts(&tmp).unwrap();
+        assert!(
+            listed.scripts.len() >= 3,
+            "builtin scripts should be seeded"
+        );
+
+        // Save custom script
+        let custom = json!({
+            "schema_version": "ephemeris.script.v1",
+            "id": "my-custom-check",
+            "name": "自定义检查脚本",
+            "version": "1.0.0",
+            "game_id": "game-fgo-cn",
+            "description": "测试脚本保存与预览",
+            "steps": [
+                { "kind": "note", "label": "开始", "enabled": true, "message": "hello" },
+                { "kind": "compute_duplicate_stats", "label": "统计", "enabled": true, "servant_keep_target": 5, "ce_keep_target": 5, "cc_keep_target": 1 },
+                { "kind": "wait", "label": "短暂等待", "enabled": true, "ms": 10 }
+            ]
+        });
+        let saved = save_script_json(&tmp, &custom).unwrap();
+        assert_eq!(saved.id, "my-custom-check");
+
+        let ledger = LedgerStore::open_in_memory(&tmp).unwrap();
+        let run_res = run_task_script(
+            &ScriptRunParams {
+                script_id: Some("my-custom-check".into()),
+                script_json: None,
+                account_profile_id: AccountProfileId::new("acc-main"),
+                device_uri: None,
+                dry_run: true,
+            },
+            &ledger,
+            None,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert!(run_res.succeeded);
+        assert!(run_res.dry_run);
+        assert_eq!(run_res.steps.len(), 3);
+        assert!(run_res.steps.iter().all(|s| s.status == "PREVIEW_OK"));
+
+        // Live execution of note + duplicate_stats + wait (no device needed!)
+        let live_res = run_task_script(
+            &ScriptRunParams {
+                script_id: Some("my-custom-check".into()),
+                script_json: None,
+                account_profile_id: AccountProfileId::new("acc-main"),
+                device_uri: None,
+                dry_run: false,
+            },
+            &ledger,
+            None,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert!(live_res.succeeded);
+        assert!(live_res.steps.iter().all(|s| s.status == "COMPLETED"));
+
+        // Builtin cannot be deleted; custom can be deleted
+        assert!(delete_script(&tmp, "fgo-cn-full-audit").is_err());
+        assert!(delete_script(&tmp, "my-custom-check").unwrap());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

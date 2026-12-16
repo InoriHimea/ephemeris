@@ -32,6 +32,7 @@ ephemeris-plugin-sdk = { path = "crates/ephemeris-plugin-sdk" }
 core-hal = { path = "crates/core-hal" }
 core-vision = { path = "crates/core-vision" }
 core-ledger = { path = "crates/core-ledger" }
+core-engine = { path = "crates/core-engine" }
 core-plugin-host = { path = "crates/core-plugin-host" }
 core-ipc = { path = "crates/core-ipc" }
 

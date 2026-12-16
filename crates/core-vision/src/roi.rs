@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 
 /// Safety-biased lock detection threshold (`vision-fgo-cn.md` §3.2).
 pub const LOCK_DETECTION_BIAS_THRESHOLD: f32 = 0.65;
+/// Stricter write-mode maximum `lock_score` allowed before treating a card as unlocked (`FEAT-FGO-16`).
+/// Any card with `lock_score >= 0.35` is conservatively treated as potentially locked and NEVER tapped.
+pub const WRITE_MODE_MAX_UNLOCKED_LOCK_SCORE: f32 = 0.35;
 /// Minimum HSV gold ratio inside bottom-right star ROI to declare MLB `★`.
 pub const MLB_GOLD_STAR_THRESHOLD: f32 = 0.14;
 /// Minimum blue-badge pixel ratio in top-right ROI to declare card selected.
@@ -86,6 +89,199 @@ pub fn inspect_card_rois(rgba: &[u8]) -> Result<CardRoiState, VisionError> {
         level: None,
         np_level: None,
     })
+}
+
+/// Structural card-presence check result on a normalized `128x140` RGBA slot (`TODO.md` safety gate
+/// blocking `FEAT-FGO-16`).
+///
+/// Prevents flat/translucent empty warehouse background slots or empty filter-notice panels from
+/// bypassing L2-normalized cosine similarity thresholds (`FEAT-SAFE-02`) and matching a real card.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CardPresenceReport {
+    /// Mean interior `(x=14..114, y=18..112)` gradient magnitude `0.5 * (|gx| + |gy|)`.
+    pub interior_edge_mean: f32,
+    /// Fraction of interior pixels with sharp edge `|gx| + |gy| > 18.0`.
+    pub interior_strong_edge_ratio: f32,
+    /// 5th-to-95th percentile luminance span inside `x=6..122, y=6..134`.
+    pub luma_dynamic_range: f32,
+    /// Maximum RGB channel standard deviation inside the portrait interior.
+    pub max_channel_std: f32,
+    /// Whether the slot perimeter exhibits a distinct card border / bottom bar transition.
+    pub has_border_frame: bool,
+    /// `true` when the slot is clearly an empty/smooth background or diagonal shimmer without a card.
+    pub is_empty_background: bool,
+    /// Strict write-safe confirmation (`FEAT-FGO-16`): `true` only when structural card artwork and
+    /// frame contrast are unequivocally present (calibrated against both bright Inventory and dimmed
+    /// Second Archive live frames).
+    pub has_real_card_content: bool,
+}
+
+/// Evaluates whether a normalized `128x140` RGBA patch genuinely contains a game card rather than
+/// an empty warehouse slot, translucent background shimmer, or empty-notice panel.
+pub fn check_card_frame_presence(rgba: &[u8]) -> Result<CardPresenceReport, VisionError> {
+    let expected = (CARD_NORM_WIDTH * CARD_NORM_HEIGHT * 4) as usize;
+    if rgba.len() != expected {
+        return Err(VisionError::InvalidBufferLength {
+            expected,
+            actual: rgba.len(),
+        });
+    }
+
+    let luma_at = |x: u32, y: u32| -> f32 {
+        let p = ((y * CARD_NORM_WIDTH + x) * 4) as usize;
+        0.299 * rgba[p] as f32 + 0.587 * rgba[p + 1] as f32 + 0.114 * rgba[p + 2] as f32
+    };
+
+    // 1. Interior portrait texture & edge energy (`x=14..114, y=18..112`)
+    let mut edge_sum = 0.0f64;
+    let mut strong_edges = 0usize;
+    let mut edge_cnt = 0usize;
+    let mut sum_rgb = [0.0f64; 3];
+    let mut sq_rgb = [0.0f64; 3];
+
+    for y in 18..112u32 {
+        for x in 14..114u32 {
+            let p = ((y * CARD_NORM_WIDTH + x) * 4) as usize;
+            let (r, g, b) = (rgba[p] as f64, rgba[p + 1] as f64, rgba[p + 2] as f64);
+            sum_rgb[0] += r;
+            sum_rgb[1] += g;
+            sum_rgb[2] += b;
+            sq_rgb[0] += r * r;
+            sq_rgb[1] += g * g;
+            sq_rgb[2] += b * b;
+
+            let l = luma_at(x, y);
+            let gx = (luma_at(x + 1, y) - l).abs();
+            let gy = (luma_at(x, y + 1) - l).abs();
+            edge_sum += 0.5 * (gx + gy) as f64;
+            if gx + gy > 18.0 {
+                strong_edges += 1;
+            }
+            edge_cnt += 1;
+        }
+    }
+
+    let n = edge_cnt.max(1) as f64;
+    let interior_edge_mean = (edge_sum / n) as f32;
+    let interior_strong_edge_ratio = (strong_edges as f64 / n) as f32;
+    let max_channel_std = (0..3)
+        .map(|c| {
+            let mean = sum_rgb[c] / n;
+            (sq_rgb[c] / n - mean * mean).max(0.0).sqrt() as f32
+        })
+        .fold(0.0f32, f32::max);
+
+    // 2. Full-slot luminance dynamic range (`p95 - p05` over `x=6..122, y=6..134`, step 2)
+    let mut lumas = Vec::with_capacity(64 * 58);
+    for y in (6..134u32).step_by(2) {
+        for x in (6..122u32).step_by(2) {
+            lumas.push(luma_at(x, y));
+        }
+    }
+    lumas.sort_by(|a, b| a.total_cmp(b));
+    let luma_dynamic_range = if lumas.len() >= 20 {
+        let p05 = lumas[(lumas.len() * 5) / 100];
+        let p95 = lumas[(lumas.len() * 95) / 100];
+        (p95 - p05).max(0.0)
+    } else {
+        0.0
+    };
+
+    // 3. Perimeter card-frame / bottom-bar edge check (top/bottom/left/right 8px border bands)
+    let mut border_strong = 0usize;
+    let mut border_total = 0usize;
+    let mut border_min_l = f32::INFINITY;
+    let mut border_max_l = 0.0f32;
+    for x in (10..118u32).step_by(2) {
+        for &y in &[1u32, 3, 5, 132, 135, 138] {
+            let l = luma_at(x, y);
+            border_min_l = border_min_l.min(l);
+            border_max_l = border_max_l.max(l);
+            let dy = (luma_at(x, (y + 1).min(CARD_NORM_HEIGHT - 1)) - l).abs();
+            if dy > 10.0 {
+                border_strong += 1;
+            }
+            border_total += 1;
+        }
+    }
+    for y in (10..130u32).step_by(2) {
+        for &x in &[1u32, 3, 5, 121, 124, 126] {
+            let l = luma_at(x, y);
+            border_min_l = border_min_l.min(l);
+            border_max_l = border_max_l.max(l);
+            let dx = (luma_at((x + 1).min(CARD_NORM_WIDTH - 1), y) - l).abs();
+            if dx > 10.0 {
+                border_strong += 1;
+            }
+            border_total += 1;
+        }
+    }
+    let border_edge_ratio = border_strong as f32 / border_total.max(1) as f32;
+    let border_luma_span = (border_max_l - border_min_l).max(0.0);
+    let has_border_frame = border_edge_ratio >= 0.05 || border_luma_span >= 45.0;
+
+    // Calibrated against live FGO CN frames (2026-12-16):
+    // - Bright Inventory cards: edge_mean >= 13.8, strong_edge >= 0.43, p95-p05 >= 152, std >= 53
+    // - Dimmed Second Archive cards: edge_mean >= 7.1, strong_edge >= 0.28, p95-p05 >= 63, std >= 24
+    // - Empty blue shimmer / grey notice panel: edge_mean <= 0.5, strong_edge == 0.0
+    let is_empty_background = interior_edge_mean < 2.2 && interior_strong_edge_ratio < 0.05;
+    let has_real_card_content = !is_empty_background
+        && interior_edge_mean >= 3.8
+        && interior_strong_edge_ratio >= 0.12
+        && luma_dynamic_range >= 38.0
+        && max_channel_std >= 15.0
+        && has_border_frame;
+
+    Ok(CardPresenceReport {
+        interior_edge_mean,
+        interior_strong_edge_ratio,
+        luma_dynamic_range,
+        max_channel_std,
+        has_border_frame,
+        is_empty_background,
+        has_real_card_content,
+    })
+}
+
+/// Detects whether FGO CN's left-sidebar `统一锁定` (Unified Lock) mode button is currently active
+/// on a normalized `1920x1080` warehouse (`灵基一览` or `灵基保管室`) frame.
+///
+/// Pixel-calibrated on both `05_inventory.png` and `02_second_archive.png`:
+/// - Top button (`确认详情` / `选择对象`): `x=16..76, y=354..390` (warm orange when normal mode active)
+/// - Second button (`统一锁定`): `x=16..76, y=516..554` (cool blue normally; turns warm orange when
+///   unified lock mode is active).
+///
+/// Returns `Some(true)` if unified lock mode is active, `Some(false)` if normal detail/select mode
+/// is active, or `None` if neither button matches expected colors (fail-closed).
+pub fn detect_unified_lock_mode_active(rgba: &[u8], width: u32, height: u32) -> Option<bool> {
+    if width < 1900 || height < 1060 || rgba.len() != (width as usize) * (height as usize) * 4 {
+        return None;
+    }
+    let avg_warmth = |y0: u32, y1: u32| -> f32 {
+        let mut diff_sum = 0.0f32;
+        let mut cnt = 0.0f32;
+        for y in (y0..=y1).step_by(2) {
+            for x in (18..=74u32).step_by(4) {
+                let p = ((y * width + x) * 4) as usize;
+                diff_sum += rgba[p] as f32 - rgba[p + 2] as f32;
+                cnt += 1.0;
+            }
+        }
+        if cnt > 0.0 {
+            diff_sum / cnt
+        } else {
+            0.0
+        }
+    };
+    let top_warmth = avg_warmth(356, 390);
+    let lock_warmth = avg_warmth(518, 554);
+    if lock_warmth > 50.0 && top_warmth < -35.0 {
+        Some(true)
+    } else if top_warmth > 50.0 && lock_warmth < -35.0 {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// Parses bottom text strip OCR output (charset `0-9 Lv. 宝具 MAX`) into `(level, np_level)`.
@@ -1215,6 +1411,91 @@ mod tests {
         assert_eq!(
             detect_fgo_screen_state(&black, 1920, 1080),
             FgoUiScreenState::LoadingTransition
+        );
+    }
+
+    #[test]
+    fn card_frame_presence_blocks_empty_and_shimmer_slots_while_accepting_real_cards() {
+        // 1. Flat dark-grey notice background (rc.22 false-match reproduction)
+        let mut flat_notice = vec![0u8; (CARD_NORM_WIDTH * CARD_NORM_HEIGHT * 4) as usize];
+        for i in 0..(CARD_NORM_WIDTH * CARD_NORM_HEIGHT) as usize {
+            flat_notice[i * 4..i * 4 + 4].copy_from_slice(&[48, 56, 62, 255]);
+        }
+        let r_flat = check_card_frame_presence(&flat_notice).unwrap();
+        assert!(r_flat.is_empty_background);
+        assert!(!r_flat.has_real_card_content);
+
+        // 2. Translucent diagonal blue shimmer background (partially-filled last row empty slot)
+        let mut shimmer = vec![0u8; (CARD_NORM_WIDTH * CARD_NORM_HEIGHT * 4) as usize];
+        for y in 0..CARD_NORM_HEIGHT {
+            for x in 0..CARD_NORM_WIDTH {
+                let diag = (28.0 * (((x + y) as f32) / 45.0).sin()) as i32;
+                let p = ((y * CARD_NORM_WIDTH + x) * 4) as usize;
+                shimmer[p] = (32 + diag).clamp(0, 255) as u8;
+                shimmer[p + 1] = (64 + diag).clamp(0, 255) as u8;
+                shimmer[p + 2] = (96 + diag).clamp(0, 255) as u8;
+                shimmer[p + 3] = 255;
+            }
+        }
+        let r_shimmer = check_card_frame_presence(&shimmer).unwrap();
+        assert!(r_shimmer.is_empty_background);
+        assert!(!r_shimmer.has_real_card_content);
+
+        // 3. Textured card portrait with metallic gold frame (normal & dimmed)
+        let mut card = vec![0u8; (CARD_NORM_WIDTH * CARD_NORM_HEIGHT * 4) as usize];
+        for y in 0..CARD_NORM_HEIGHT {
+            for x in 0..CARD_NORM_WIDTH {
+                let p = ((y * CARD_NORM_WIDTH + x) * 4) as usize;
+                let is_border = !(6..122).contains(&x) || !(6..134).contains(&y);
+                if is_border {
+                    card[p..p + 4].copy_from_slice(&[225, 185, 70, 255]);
+                } else {
+                    let v = (((x * 19 + y * 13) % 190) + 30) as u8;
+                    let g = (((x * 7 + y * 29) % 180) + 25) as u8;
+                    let b = (((x * 11 + y * 5) % 170) + 40) as u8;
+                    card[p..p + 4].copy_from_slice(&[v, g, b, 255]);
+                }
+            }
+        }
+        let r_card = check_card_frame_presence(&card).unwrap();
+        assert!(!r_card.is_empty_background);
+        assert!(r_card.has_real_card_content);
+    }
+
+    #[test]
+    fn detects_left_sidebar_unified_lock_mode_state() {
+        let paint_full = |buf: &mut [u8], x0: u32, y0: u32, w: u32, h: u32, rgba: [u8; 4]| {
+            for y in y0..(y0 + h).min(1080) {
+                for x in x0..(x0 + w).min(1920) {
+                    let p = ((y * 1920 + x) * 4) as usize;
+                    buf[p..p + 4].copy_from_slice(&rgba);
+                }
+            }
+        };
+
+        // Normal detail mode: top warm orange, lock cool blue
+        let mut normal = vec![60u8; 1920 * 1080 * 4];
+        paint_full(&mut normal, 10, 350, 72, 48, [225, 130, 50, 255]);
+        paint_full(&mut normal, 10, 512, 72, 48, [35, 120, 185, 255]);
+        assert_eq!(
+            detect_unified_lock_mode_active(&normal, 1920, 1080),
+            Some(false)
+        );
+
+        // Unified lock mode active: top cool blue, lock warm orange
+        let mut lock_on = vec![60u8; 1920 * 1080 * 4];
+        paint_full(&mut lock_on, 10, 350, 72, 48, [35, 120, 185, 255]);
+        paint_full(&mut lock_on, 10, 512, 72, 48, [225, 130, 50, 255]);
+        assert_eq!(
+            detect_unified_lock_mode_active(&lock_on, 1920, 1080),
+            Some(true)
+        );
+
+        // Ambiguous frame -> None (fail-closed)
+        let ambiguous = vec![80u8; 1920 * 1080 * 4];
+        assert_eq!(
+            detect_unified_lock_mode_active(&ambiguous, 1920, 1080),
+            None
         );
     }
 }

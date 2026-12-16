@@ -3,6 +3,7 @@
 pub mod commit_guard;
 pub mod drag_guard;
 pub mod executor;
+pub mod script;
 
 pub use commit_guard::{verify_confirmation_dialog, CommitVerificationResult, DialogThumbnail};
 pub use drag_guard::{
@@ -11,4 +12,9 @@ pub use drag_guard::{
 };
 pub use executor::{
     GuardedSessionContext, VisionProvider, FGO_CONFIRM_BUTTON_CENTER, FGO_DECIDE_BUTTON_CENTER,
+};
+pub use script::{
+    builtin_fgo_cn_scripts, validate_script, ScriptStep, ScriptValidationIssue,
+    ScriptValidationReport, TaskScript, ValidationSeverity, MAX_LOCKS_PER_STEP, MAX_SCRIPT_STEPS,
+    MAX_WAIT_STEP_MS, SCRIPT_SCHEMA_VERSION,
 };

@@ -6,8 +6,9 @@ pub mod store;
 
 pub use error::LedgerError;
 pub use models::{
-    AccountProfile, ActionPolicy, AuditEventType, AuditLogEntry, CronSchedule, FreshnessReport,
-    OperationKind, PendingActionStatus, PolicyScope, QuotaToken, QuotaTokenStatus, RetentionPolicy,
+    AccountProfile, ActionPolicy, AssetDuplicateStat, AuditEventType, AuditLogEntry, CronSchedule,
+    DuplicateStatsConfig, DuplicateStatsReport, FreshnessReport, OperationKind,
+    PendingActionStatus, PolicyScope, QuotaToken, QuotaTokenStatus, RetentionPolicy,
     SnapshotStatus, StoredPendingAction, WarehouseSnapshot,
 };
 pub use store::{

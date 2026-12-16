@@ -5,10 +5,13 @@ use clap::{Parser, Subcommand};
 use core_ipc::{
     read_frame, write_frame, AdbActionResult, AdbConnectParams, AdbDisconnectParams, AdbPairParams,
     AdbTcpipParams, AssetsSyncParams, AssetsSyncResult, DaemonPingResult, DeviceCaptureParams,
-    DeviceCaptureResult, InventoryExportParams, InventoryExportResult, InventoryScanParams,
-    InventoryScanResult, IpcClient, IpcEndpoint, PanicStopAllParams, PanicStopAllResult,
+    DeviceCaptureResult, InventoryAutoLockParams, InventoryAutoLockResult, InventoryExportParams,
+    InventoryExportResult, InventoryScanParams, InventoryScanResult, IpcClient, IpcEndpoint,
+    LedgerDuplicateStatsParams, LedgerDuplicateStatsResult, PanicStopAllParams, PanicStopAllResult,
     PluginTaskSpec, ProcessListResult, ProcessStopAllParams, ProcessStopAllResult, RpcRequest,
-    SessionIdParams, SessionStartParams, SessionSummary, VisionInspectParams, VisionInspectResult,
+    ScriptListResult, ScriptRunParams, ScriptRunResult, ScriptSaveParams, ScriptSummaryDto,
+    ScriptValidateParams, ScriptValidateResult, SessionIdParams, SessionStartParams,
+    SessionSummary, VisionInspectParams, VisionInspectResult,
 };
 use ephemeris_plugin_sdk::{AccountProfileId, SessionId};
 use serde_json::{json, Value};
@@ -153,6 +156,70 @@ enum Commands {
     Process {
         #[command(subcommand)]
         action: ProcessAction,
+    },
+    /// Compute FEAT-FGO-15 dual-warehouse duplicate, lock-candidate, sell-candidate, and anomaly stats.
+    Duplicates {
+        #[arg(long, default_value = "acc-main")]
+        account: String,
+        #[arg(long, default_value = "game-fgo-cn")]
+        game: String,
+        #[arg(long, default_value_t = 5)]
+        servant_keep: u32,
+        #[arg(long, default_value_t = 5)]
+        ce_keep: u32,
+        #[arg(long, default_value_t = 1)]
+        cc_keep: u32,
+        #[arg(long)]
+        out_json: Option<String>,
+        #[arg(long)]
+        out_csv: Option<String>,
+    },
+    /// Execute FEAT-FGO-16 fail-closed on-demand auto-lock (lock-only, never unlock; dry-run by default).
+    AutoLock {
+        #[arg(long, default_value = "acc-main")]
+        account: String,
+        #[arg(long)]
+        device: String,
+        #[arg(long, default_value = "inventory")]
+        container: String,
+        #[arg(long, default_value = "servant")]
+        category: String,
+        #[arg(long, default_value_t = 5)]
+        servant_keep: u32,
+        #[arg(long, default_value_t = 5)]
+        ce_keep: u32,
+        /// Actually inject lock taps in verified `统一锁定` mode (defaults to safe dry-run preview).
+        #[arg(long, default_value_t = false)]
+        live: bool,
+        #[arg(long, default_value_t = 30)]
+        max_locks: u32,
+        #[arg(long, default_value_t = 60)]
+        max_pages: u32,
+    },
+    /// Manage, validate, and run FEAT-CORE-07 declarative automation task scripts.
+    Script {
+        #[command(subcommand)]
+        action: ScriptAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ScriptAction {
+    /// List built-in and saved task scripts in `~/.ephemeris/scripts/`.
+    List,
+    /// Validate a task script JSON file against schema and Ephemeris safety guardrails.
+    Validate { file: String },
+    /// Validate and save a task script JSON file into `~/.ephemeris/scripts/`.
+    Save { file: String },
+    /// Run a saved script by ID (defaults to safe dry-run preview unless `--live` is passed).
+    Run {
+        script_id: String,
+        #[arg(long, default_value = "acc-main")]
+        account: String,
+        #[arg(long)]
+        device: Option<String>,
+        #[arg(long, default_value_t = false)]
+        live: bool,
     },
 }
 
@@ -733,6 +800,221 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         },
+        Commands::Duplicates {
+            account,
+            game,
+            servant_keep,
+            ce_keep,
+            cc_keep,
+            out_json,
+            out_csv,
+        } => {
+            let res: LedgerDuplicateStatsResult = client
+                .call(
+                    "ledger.duplicate_stats",
+                    &LedgerDuplicateStatsParams {
+                        account_profile_id: AccountProfileId::new(account),
+                        game_id: game,
+                        servant_keep_target: servant_keep,
+                        ce_keep_target: ce_keep,
+                        cc_keep_target: cc_keep,
+                        categories: vec!["servant".into(), "craft_essence".into()],
+                        output_json_path: out_json,
+                        output_csv_path: out_csv,
+                    },
+                )
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "Duplicate stats: {} unique assets / {} total cards (locked={}, unlocked={}, lock_candidates={}, sell_candidates={}, anomaly_below_keep={}, unknown_skipped={})",
+                    res.total_unique_assets,
+                    res.total_cards_counted,
+                    res.total_locked,
+                    res.total_unlocked,
+                    res.total_lock_candidates,
+                    res.total_sell_candidates,
+                    res.anomaly_below_target_count,
+                    res.unknown_skipped_count
+                );
+                for it in res.items.iter().take(25) {
+                    let flag = if it.anomaly_below_target_unprotected {
+                        " [ANOMALY:<keep&0locked]"
+                    } else if it.lock_candidates > 0 {
+                        " [LOCK]"
+                    } else if it.sell_candidates > 0 {
+                        " [OVERFLOW]"
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "  - {} ({}★ {}) total={} (inv={} sa={}) locked={} unlocked={} keep={} lock_cand={} sell_cand={}{}",
+                        it.display_name,
+                        it.rarity,
+                        it.asset_id,
+                        it.total_count,
+                        it.inventory_count,
+                        it.second_archive_count,
+                        it.locked_count,
+                        it.unlocked_count,
+                        it.retention_target,
+                        it.lock_candidates,
+                        it.sell_candidates,
+                        flag
+                    );
+                }
+            }
+        }
+        Commands::AutoLock {
+            account,
+            device,
+            container,
+            category,
+            servant_keep,
+            ce_keep,
+            live,
+            max_locks,
+            max_pages,
+        } => {
+            let res: InventoryAutoLockResult = client
+                .call(
+                    "inventory.auto_lock",
+                    &InventoryAutoLockParams {
+                        account_profile_id: AccountProfileId::new(account),
+                        game_id: "game-fgo-cn".into(),
+                        device_uri: device,
+                        container_id: container,
+                        asset_category: category,
+                        servant_keep_target: servant_keep,
+                        ce_keep_target: ce_keep,
+                        dry_run: !live,
+                        max_locks_per_run: max_locks,
+                        max_pages,
+                        auto_navigate: true,
+                        asset_ids_filter: vec![],
+                        pack_path: None,
+                    },
+                )
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "Auto-lock [dry_run={}] pages={} planned={} executed={} skipped(locked={}, low_conf={}, no_card_frame={}) elapsed={}ms",
+                    res.dry_run,
+                    res.pages_scanned,
+                    res.planned_lock_count,
+                    res.executed_lock_count,
+                    res.skipped_locked_count,
+                    res.skipped_low_confidence_count,
+                    res.skipped_no_card_frame_count,
+                    res.elapsed_ms
+                );
+                if let Some(p) = res.before_screenshot_path {
+                    println!("Before screenshot: {p}");
+                }
+                if let Some(p) = res.after_screenshot_path {
+                    println!("After screenshot:  {p}");
+                }
+            }
+        }
+        Commands::Script { action } => match action {
+            ScriptAction::List => {
+                let res: ScriptListResult = client.call("script.list", &json!({})).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!("Scripts directory: {}", res.scripts_dir);
+                    for s in res.scripts {
+                        println!(
+                            "  - {} [v{}, {} steps{}] {}",
+                            s.id,
+                            s.version,
+                            s.step_count,
+                            if s.builtin { ", builtin" } else { "" },
+                            s.name
+                        );
+                    }
+                }
+            }
+            ScriptAction::Validate { file } => {
+                let raw = std::fs::read_to_string(&file)?;
+                let val: Value = serde_json::from_str(&raw)?;
+                let res: ScriptValidateResult = client
+                    .call(
+                        "script.validate",
+                        &ScriptValidateParams { script_json: val },
+                    )
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!(
+                        "valid={} schema={} steps={} requires_write_confirmation={}",
+                        res.valid,
+                        res.schema_version,
+                        res.step_count,
+                        res.requires_write_confirmation
+                    );
+                    for i in res.issues {
+                        println!("  [{}] {}: {}", i.severity, i.code, i.message);
+                    }
+                }
+            }
+            ScriptAction::Save { file } => {
+                let raw = std::fs::read_to_string(&file)?;
+                let val: Value = serde_json::from_str(&raw)?;
+                let res: ScriptSummaryDto = client
+                    .call("script.save", &ScriptSaveParams { script_json: val })
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!(
+                        "Saved script `{}` ({}) -> {}",
+                        res.id, res.name, res.file_path
+                    );
+                }
+            }
+            ScriptAction::Run {
+                script_id,
+                account,
+                device,
+                live,
+            } => {
+                let res: ScriptRunResult = client
+                    .call(
+                        "script.run",
+                        &ScriptRunParams {
+                            script_id: Some(script_id),
+                            script_json: None,
+                            account_profile_id: AccountProfileId::new(account),
+                            device_uri: device,
+                            dry_run: !live,
+                        },
+                    )
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!(
+                        "Script `{}` ({}) dry_run={} succeeded={} elapsed={}ms",
+                        res.script_id, res.script_name, res.dry_run, res.succeeded, res.elapsed_ms
+                    );
+                    for st in res.steps {
+                        println!(
+                            "  #{}. [{}] {} ({}) - {}",
+                            st.step_index + 1,
+                            st.status,
+                            st.label,
+                            st.step_kind,
+                            st.detail
+                        );
+                    }
+                }
+            }
+        },
         Commands::PackInfo { .. } => unreachable!("handled before daemon connect"),
     }
 
@@ -1167,6 +1449,36 @@ mod tests {
         ])
         .is_ok());
         assert!(Cli::try_parse_from(["ephemeris-cli", "process", "adb-kill"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "ephemeris-cli",
+            "duplicates",
+            "--account",
+            "acc-main",
+            "--servant-keep",
+            "5",
+            "--out-csv",
+            "dup.csv",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "ephemeris-cli",
+            "auto-lock",
+            "--device",
+            "mumu12://0",
+            "--max-locks",
+            "20",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from(["ephemeris-cli", "script", "list"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "ephemeris-cli",
+            "script",
+            "run",
+            "fgo-cn-full-audit",
+            "--account",
+            "acc-main",
+        ])
+        .is_ok());
         let qr = render_qr_for_dark_terminal(&build_adb_qr_payload("ADB_WIFI_test", "abc1234567"))
             .unwrap();
         // Top row is quiet zone -> must be white foreground blocks ('█') on dark terminals

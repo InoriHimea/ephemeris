@@ -50,7 +50,11 @@
       - rc.23 改动：`core-vision::is_empty_list_notice`（暗灰面板 + 一行白字；114 张历史帧仅此 1 张命中）+ 扫描首帧命中即按 0 件记录、不切格；含合成帧单测。
       - rc.23 发布：main `1203c38` Linux Core 49582961725 / Windows 49582961661 success；tag `v1.0.0-rc.23` Release run 49584354939 success；GitHub Releases 已发布（非 draft，2026-12-15T16:10:57Z）`ephemeris-v1.0.0-rc.23-windows-x64.zip`（51,139,068 bytes）+ `.sha256`。
       - [ ] 本人实机复验 rc.23：保管室从者阶段应记 0 件且不写垃圾行；从「游戏公告」页启动验证任意页面导航。
-      - [ ] 安全遗留（阻塞 FEAT-FGO-16 加锁）：空背景格子越过 `FEAT-SAFE-02` 的 0.995/0.015 门槛被认成具体从者。写操作前必须补「格内确有卡面」判定（卡框/星级/等级 ROI 存在性），不能只靠特征相似度。
+      - [x] 安全遗留（阻塞 FEAT-FGO-16 加锁，已于 2026-12-16 补齐）：在 `core-vision::roi` 新增 `check_card_frame_presence`（校验内部纹理梯度/强边比例/动态范围/外框边界），并在 `live_runner` 特征检索前拦截空背景/渐变光晕/空提示面板（实测 `02_second_archive.png` 暗卡 10/10、`05_inventory.png` 12/12 零误杀，平背景与光晕空槽 100% 拦截）；同时新增 `detect_unified_lock_mode_active` 与 `WRITE_MODE_MAX_UNLOCKED_LOCK_SCORE = 0.35`。
+      - [x] **阶段二新特性落地（2026-12-16，待实机复验）**：
+        - [x] `FEAT-FGO-15` 重复数量统计（只读）：`core-ledger::compute_duplicate_stats` + `ledger.duplicate_stats` RPC + UTF-8 BOM CSV/JSON 导出 + `ephemeris-cli duplicates` + Flutter「资产图鉴 → 重复统计 & 加锁」对账看板（含持有/锁定/未锁/需保留/可加锁/可售出/异常 `持有<保留且0锁定` 与 1:1 对账校验）。
+        - [x] `FEAT-FGO-16` 按需加锁（只加锁绝不解锁）：`ephemerisd::auto_lock`（5 层 Fail-Closed 护栏：卡框存在 + `lock_score < 0.35` 只锁不解 + `0.995/0.015` 严格写门禁 + 配额扣减 + 默认 Dry-Run 与执行前后截图/SQLite 审计留证）+ `inventory.auto_lock` RPC + `ephemeris-cli auto-lock` + Flutter Dry-Run/二次确认触发；含 `MockReplay` 完整单测。
+        - [x] `FEAT-CORE-07` 自动化任务脚本与客户端编辑器：设计规格 [automation-script-spec.md](docs/specs/automation-script-spec.md) + `core-engine::script`（`ephemeris.script.v1` 声明式步骤、静态安全护栏校验、3 套内置 FGO 国服脚本）+ `ephemerisd::script_runner`（`~/.ephemeris/scripts/` CRUD + Dry-Run 预览 + 实机执行）+ `script.*` RPC + `ephemeris-cli script` + Flutter「任务脚本」可视化步骤/JSON 双向编辑器。
       - [x] 垃圾快照已删除（本人 2026-12-16 同意）：`01a27a61-4508-706d-b13a-1652160bdea7`（保管室从者，36 条 assets）已从 `warehouse_snapshots`/`assets` 删除；删除前用 SQLite backup API 备份到 `~/.ephemeris/backup-before-delete-20261216-001616.db`。
     - **rc.23 实机结果（2026-12-16 00:30–00:44，本人从「灵基保管室」页启动、全 5 阶段，日志 `ephemerisd-20261216.log` + 账本）**：
       - [x] 空筛选结果按 0 件记录：保管室从者阶段筛选勾选通过（`thumb=379 kind_y=551`，打开即命中、0 轮滚动）后命中「没有符合设定条件的对象。」，`pages=0 items=0 unknown=0`，账本无垃圾行（快照 `01a27a95-b2cd-…`）。

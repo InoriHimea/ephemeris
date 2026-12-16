@@ -4,6 +4,14 @@
 
 ---
 
+## [Unreleased] - 2026-12-16
+
+### Added
+- **卡框存在性物理护栏（`core-vision` / `ephemerisd`）**：新增 `check_card_frame_presence`（基于内部梯度能量、强边密度、动态范围与外框对比度）与 `detect_unified_lock_mode_active`，在特征检索前拦截空背景/渐变光晕/空列表提示面板，从根源阻断空槽位绕过余弦相似度误认具体卡牌。
+- **`FEAT-FGO-15` 双仓重复数量统计与对账导出（`core-ledger` / `core-ipc` / `ephemerisd` / `ephemeris-cli` / `windows-client`）**：按 `asset_id` 汇总现行所持 + 灵基保管室的持有数、锁定数、未锁数、需保留数（可配水位）、可加锁候选、可售出候选及「持有 `< 保留水位` 且 0 锁定」异常标记，提供 `ledger.duplicate_stats` RPC、UTF-8 BOM CSV/JSON 导出、`ephemeris-cli duplicates` 与桌面端「重复统计 & 加锁」视图。
+- **`FEAT-FGO-16` 按需安全加锁引擎（`ephemerisd::auto_lock` / `ephemeris-cli auto-lock` / `windows-client`）**：在验证左侧栏进入「统一锁定」模式后执行只加锁绝不解锁操作；强制 5 层 Fail-Closed 护栏（卡框存在性 + `lock_score < 0.35` 只锁不解 + `0.995 / 0.015` 写门禁 + 单卡配额扣减 + 默认 Dry-Run 与前后截图/SQLite 审计留证）。
+- **`FEAT-CORE-07` 声明式自动化任务脚本引擎与内置编辑器（`docs/specs/automation-script-spec.md` / `core-engine::script` / `ephemerisd::script_runner` / `ephemeris-cli script` / `windows-client`）**：引入 `ephemeris.script.v1` 声明式步骤规范、静态安全护栏校验、`~/.ephemeris/scripts/` 持久化与 3 套内置 FGO 国服模板，并在 Flutter 桌面端新增「任务脚本」可视化步骤 + JSON 双向编辑器（含护栏校验、导入导出、Dry-Run 预览与二次确认执行）。
+
 ## [v1.0.0-rc.23] - 2026-12-15
 
 修复 rc.22 实测中筛选后列表为空时写入垃圾记录：保管室没有从者，游戏显示「没有符合设定条件的对象。」，扫描把空背景切成 7x3 网格并写入 36 条记录。

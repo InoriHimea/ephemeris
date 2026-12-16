@@ -779,6 +779,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "clap",
+ "core-engine",
  "core-hal",
  "core-ipc",
  "core-ledger",

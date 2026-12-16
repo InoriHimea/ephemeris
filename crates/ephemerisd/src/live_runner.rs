@@ -14,14 +14,17 @@ use core_hal::{
 };
 use core_ipc::{
     DeviceCaptureParams, DeviceCaptureResult, DeviceScrollTopParams, DeviceScrollTopResult,
-    InspectedCellSummary, InventoryExportParams, InventoryExportResult, InventoryScanParams,
-    InventoryScanResult, InventoryScannedItem, LedgerGalleryItem, LedgerGalleryParams,
-    LedgerGalleryResult, VisionInspectParams, VisionInspectResult,
+    DuplicateStatItemDto, InspectedCellSummary, InventoryExportParams, InventoryExportResult,
+    InventoryScanParams, InventoryScanResult, InventoryScannedItem, LedgerDuplicateStatsParams,
+    LedgerDuplicateStatsResult, LedgerGalleryItem, LedgerGalleryParams, LedgerGalleryResult,
+    VisionInspectParams, VisionInspectResult,
 };
-use core_ledger::{now_epoch_ms, AccountProfile, ActionPolicy, LedgerStore, PolicyScope};
+use core_ledger::{
+    now_epoch_ms, AccountProfile, ActionPolicy, DuplicateStatsConfig, LedgerStore, PolicyScope,
+};
 use core_vision::{
-    compute_center_dhash64, compute_dynamic_scan_max_pages, crop_and_resize_rgba,
-    decode_features_bin, detect_active_tab_capacity, detect_fgo_screen_state,
+    check_card_frame_presence, compute_center_dhash64, compute_dynamic_scan_max_pages,
+    crop_and_resize_rgba, decode_features_bin, detect_active_tab_capacity, detect_fgo_screen_state,
     estimate_scrollbar_thumb_y_at_x, estimate_scrollbar_thumb_y_in_range,
     extract_center_embedding_128, find_filter_kind_row_y, inspect_card_rois, is_empty_list_notice,
     viewport_diff_ratio, CellRowSignature, FeatureIndex, FgoUiScreenState, GridSegmenter,
@@ -863,6 +866,15 @@ fn analyze_rgba_frame(
     );
 
     for cell in &segmented.cells {
+        let presence = check_card_frame_presence(&cell.normalized_128x140)?;
+        // Structural pre-match guard (TODO.md safety gate): skip empty translucent/shimmer/notice
+        // background slots BEFORE cosine matching so flat background patches can NEVER spoof high
+        // L2-normalized similarity (e.g. rc.22 empty filter notice matching `源赖光` at 0.996).
+        if in_verified_warehouse
+            && (presence.is_empty_background || is_empty_fgo_grid_slot(&cell.normalized_128x140))
+        {
+            continue;
+        }
         let roi = inspect_card_rois(&cell.normalized_128x140)?;
         let edge_lock_detected = detect_left_edge_padlock(&norm, cell.bounds);
         let (
@@ -890,17 +902,16 @@ fn analyze_rgba_frame(
             let mut decision =
                 pack.feature_index
                     .search_with_prefixes(phash, &emb, allowed_prefixes);
-            // Skip completely empty trailing background slots on the final partially-filled row
-            if in_verified_warehouse
-                && decision.is_unknown
-                && decision.top1_similarity < 0.78
-                && is_empty_fgo_grid_slot(&cell.normalized_128x140)
-            {
-                continue;
+            // If structural card content is weak inside a verified warehouse (e.g. partial text
+            // notice / empty UI overlap), fail-closed to `__unknown__` rather than trusting cosine.
+            if in_verified_warehouse && !presence.has_real_card_content {
+                decision.asset_id = UNKNOWN_ASSET_ID.to_owned();
+                decision.is_unknown = true;
+                decision.force_locked = true;
             }
             // Strict Fail-Closed micro-shift retry: if the initial crop missed by 2–6px jitter,
             // probe neighboring sub-windows with identical category-scoped Fail-Closed gates.
-            if decision.is_unknown {
+            if decision.is_unknown && (!in_verified_warehouse || presence.has_real_card_content) {
                 for (dx, dy) in [
                     (0.0f32, -4.0f32),
                     (0.0, 4.0),
@@ -1371,7 +1382,7 @@ async fn execute_bounded_ai_recovery(
 
 /// Outcome of `ensure_target_container_and_tab`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NavOutcome {
+pub(crate) enum NavOutcome {
     /// Target warehouse tab is on screen and ready to scan.
     Ready,
     /// Target container is confirmed empty (e.g. `灵基保管室空间 0/300`).
@@ -1384,7 +1395,7 @@ enum NavOutcome {
 /// switches `灵基保管室 → 所持栏位` view mode when scanning Second Archive, and taps the target
 /// `从者` / `概念礼装` / `指令纹章` tab if not already active.
 #[allow(clippy::too_many_arguments)]
-async fn ensure_target_container_and_tab<F>(
+pub(crate) async fn ensure_target_container_and_tab<F>(
     driver: &dyn DeviceDriver,
     data_root: &Path,
     ai_budget: &mut u32,
@@ -3387,7 +3398,160 @@ fn write_scanned_items_csv(
     Ok(())
 }
 
-fn escape_csv(raw: &str) -> String {
+/// Computes `FEAT-FGO-15` dual-warehouse duplicate statistics, enriches each entry with offline
+/// icon paths / face URLs, and optionally exports Excel-friendly UTF-8 BOM CSV and/or JSON.
+pub fn compute_and_export_duplicate_stats(
+    params: &LedgerDuplicateStatsParams,
+    ledger: &LedgerStore,
+    fallback_pack: Option<&LoadedFeaturePack>,
+) -> Result<LedgerDuplicateStatsResult> {
+    let icon_cache_dir = fallback_pack
+        .and_then(|pack| pack.ensure_thumb_cache(&ledger.data_root().join("icon_cache")))
+        .or_else(|| {
+            let d = ledger.data_root().join("icon_cache");
+            d.is_dir().then_some(d)
+        });
+
+    let cfg = DuplicateStatsConfig {
+        servant_keep_target: params.servant_keep_target.max(1),
+        ce_keep_target: params.ce_keep_target.max(1),
+        cc_keep_target: params.cc_keep_target.max(1),
+        categories: params.categories.clone(),
+    };
+
+    let report =
+        ledger.compute_duplicate_stats(&params.account_profile_id, &params.game_id, &cfg)?;
+    let catalog_map: HashMap<String, CatalogEntry> = ledger
+        .list_catalog_entries(&params.game_id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| (c.asset_id.clone(), c))
+        .collect();
+
+    let items: Vec<DuplicateStatItemDto> = report
+        .items
+        .into_iter()
+        .map(|it| {
+            let icon_path = resolve_cached_icon_path(icon_cache_dir.as_deref(), &it.asset_id);
+            let face_url = catalog_map
+                .get(&it.asset_id)
+                .and_then(|c| catalog_face_url(&c.meta_json));
+            DuplicateStatItemDto {
+                asset_id: it.asset_id,
+                display_name: it.display_name,
+                asset_category: it.asset_category,
+                rarity: it.rarity,
+                inventory_count: it.inventory_count,
+                second_archive_count: it.second_archive_count,
+                total_count: it.total_count,
+                locked_count: it.locked_count,
+                unlocked_count: it.unlocked_count,
+                inventory_unlocked_count: it.inventory_unlocked_count,
+                second_archive_unlocked_count: it.second_archive_unlocked_count,
+                locked_mlb_count: it.locked_mlb_count,
+                retention_target: it.retention_target,
+                lock_candidates: it.lock_candidates,
+                sell_candidates: it.sell_candidates,
+                anomaly_below_target_unprotected: it.anomaly_below_target_unprotected,
+                anomaly_all_unlocked: it.anomaly_all_unlocked,
+                hard_protected: it.hard_protected,
+                protection_reason: it.protection_reason,
+                reconciled: it.reconciled,
+                icon_path,
+                face_url,
+            }
+        })
+        .collect();
+
+    let out_json_saved = if let Some(out_json) = &params.output_json_path {
+        let p = PathBuf::from(out_json);
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let payload = json!({
+            "account_profile_id": report.account_profile_id.as_str(),
+            "game_id": report.game_id,
+            "servant_keep_target": report.servant_keep_target,
+            "ce_keep_target": report.ce_keep_target,
+            "cc_keep_target": report.cc_keep_target,
+            "total_unique_assets": report.total_unique_assets,
+            "total_cards_counted": report.total_cards_counted,
+            "total_locked": report.total_locked,
+            "total_unlocked": report.total_unlocked,
+            "total_lock_candidates": report.total_lock_candidates,
+            "total_sell_candidates": report.total_sell_candidates,
+            "anomaly_below_target_count": report.anomaly_below_target_count,
+            "anomaly_all_unlocked_count": report.anomaly_all_unlocked_count,
+            "unknown_skipped_count": report.unknown_skipped_count,
+            "items": items,
+        });
+        std::fs::write(&p, serde_json::to_string_pretty(&payload)?)?;
+        Some(p.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+
+    let out_csv_saved = if let Some(out_csv) = &params.output_csv_path {
+        let p = PathBuf::from(out_csv);
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let mut csv = String::from(
+            "\u{FEFF}asset_id,display_name,category,rarity,inventory_count,second_archive_count,total_count,locked_count,unlocked_count,retention_target,lock_candidates,sell_candidates,anomaly_below_target_unprotected,anomaly_all_unlocked,hard_protected,reconciled\r\n",
+        );
+        for it in &items {
+            csv.push_str(&format!(
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\r\n",
+                escape_csv(&it.asset_id),
+                escape_csv(&it.display_name),
+                escape_csv(&it.asset_category),
+                it.rarity,
+                it.inventory_count,
+                it.second_archive_count,
+                it.total_count,
+                it.locked_count,
+                it.unlocked_count,
+                it.retention_target,
+                it.lock_candidates,
+                it.sell_candidates,
+                it.anomaly_below_target_unprotected,
+                it.anomaly_all_unlocked,
+                it.hard_protected,
+                it.reconciled,
+            ));
+        }
+        std::fs::write(&p, csv)?;
+        Some(p.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+
+    Ok(LedgerDuplicateStatsResult {
+        account_profile_id: report.account_profile_id,
+        game_id: report.game_id,
+        servant_keep_target: report.servant_keep_target,
+        ce_keep_target: report.ce_keep_target,
+        cc_keep_target: report.cc_keep_target,
+        total_unique_assets: report.total_unique_assets,
+        total_cards_counted: report.total_cards_counted,
+        total_locked: report.total_locked,
+        total_unlocked: report.total_unlocked,
+        total_lock_candidates: report.total_lock_candidates,
+        total_sell_candidates: report.total_sell_candidates,
+        anomaly_below_target_count: report.anomaly_below_target_count,
+        anomaly_all_unlocked_count: report.anomaly_all_unlocked_count,
+        unknown_skipped_count: report.unknown_skipped_count,
+        output_json_path: out_json_saved,
+        output_csv_path: out_csv_saved,
+        items,
+    })
+}
+
+pub(crate) fn escape_csv(raw: &str) -> String {
     if raw.contains(',') || raw.contains('"') || raw.contains('\n') || raw.contains('\r') {
         format!("\"{}\"", raw.replace('"', "\"\""))
     } else {
@@ -3397,7 +3561,7 @@ fn escape_csv(raw: &str) -> String {
 
 /// Detects the crisp white padlock (`🔒`) sitting along the mid-left edge of a real FGO CN card
 /// (`x ∈ [card.x - 9%..card.x + 7%]`, `y ∈ [card.y + 35%..card.y + 56%]`).
-fn detect_left_edge_padlock(frame: &RgbaFrame, card: LogicalRect) -> bool {
+pub(crate) fn detect_left_edge_padlock(frame: &RgbaFrame, card: LogicalRect) -> bool {
     let x0 = (card.x - card.width * 0.09).max(0.0).round() as u32;
     let x1 = ((card.x + card.width * 0.07).round() as u32).min(frame.width);
     let y0 = (card.y + card.height * 0.35).max(0.0).round() as u32;

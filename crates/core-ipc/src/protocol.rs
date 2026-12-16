@@ -880,3 +880,258 @@ pub struct LogsExportResult {
     pub output_path: String,
     pub entry_count: usize,
 }
+
+// ============================================================================
+// FEAT-FGO-15: Read-only Dual-Warehouse Duplicate Statistics & Export
+// ============================================================================
+
+fn default_keep_five() -> u32 {
+    5
+}
+fn default_keep_one() -> u32 {
+    1
+}
+fn default_max_locks_per_run() -> u32 {
+    30
+}
+fn default_auto_lock_max_pages() -> u32 {
+    60
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerDuplicateStatsParams {
+    pub account_profile_id: AccountProfileId,
+    #[serde(default = "default_fgo_game_id")]
+    pub game_id: String,
+    #[serde(default = "default_keep_five")]
+    pub servant_keep_target: u32,
+    #[serde(default = "default_keep_five")]
+    pub ce_keep_target: u32,
+    #[serde(default = "default_keep_one")]
+    pub cc_keep_target: u32,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    #[serde(default)]
+    pub output_json_path: Option<String>,
+    #[serde(default)]
+    pub output_csv_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuplicateStatItemDto {
+    pub asset_id: String,
+    pub display_name: String,
+    pub asset_category: String,
+    pub rarity: u8,
+    pub inventory_count: u32,
+    pub second_archive_count: u32,
+    pub total_count: u32,
+    pub locked_count: u32,
+    pub unlocked_count: u32,
+    pub inventory_unlocked_count: u32,
+    pub second_archive_unlocked_count: u32,
+    pub locked_mlb_count: u32,
+    pub retention_target: u32,
+    pub lock_candidates: u32,
+    pub sell_candidates: u32,
+    pub anomaly_below_target_unprotected: bool,
+    pub anomaly_all_unlocked: bool,
+    pub hard_protected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection_reason: Option<String>,
+    pub reconciled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerDuplicateStatsResult {
+    pub account_profile_id: AccountProfileId,
+    pub game_id: String,
+    pub servant_keep_target: u32,
+    pub ce_keep_target: u32,
+    pub cc_keep_target: u32,
+    pub total_unique_assets: usize,
+    pub total_cards_counted: u32,
+    pub total_locked: u32,
+    pub total_unlocked: u32,
+    pub total_lock_candidates: u32,
+    pub total_sell_candidates: u32,
+    pub anomaly_below_target_count: usize,
+    pub anomaly_all_unlocked_count: usize,
+    pub unknown_skipped_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_json_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_csv_path: Option<String>,
+    pub items: Vec<DuplicateStatItemDto>,
+}
+
+// ============================================================================
+// FEAT-FGO-16: Fail-Closed Auto-Lock (Lock-Only, Never Unlock, Dry-Run Default)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InventoryAutoLockParams {
+    pub account_profile_id: AccountProfileId,
+    #[serde(default = "default_fgo_game_id")]
+    pub game_id: String,
+    pub device_uri: String,
+    #[serde(default = "default_container_inventory")]
+    pub container_id: String,
+    #[serde(default = "default_category_servant")]
+    pub asset_category: String,
+    #[serde(default = "default_keep_five")]
+    pub servant_keep_target: u32,
+    #[serde(default = "default_keep_five")]
+    pub ce_keep_target: u32,
+    /// Defaults to `true` (safe dry-run preview without injecting any lock tap).
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+    /// Hard upper bound on lock taps per run (clamped to `1..=100`).
+    #[serde(default = "default_max_locks_per_run")]
+    pub max_locks_per_run: u32,
+    #[serde(default = "default_auto_lock_max_pages")]
+    pub max_pages: u32,
+    #[serde(default = "default_true")]
+    pub auto_navigate: bool,
+    /// Optional explicit allowlist of `asset_id`s to lock; empty = all `lock_candidates > 0`.
+    #[serde(default)]
+    pub asset_ids_filter: Vec<String>,
+    #[serde(default)]
+    pub pack_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AutoLockSlotActionDto {
+    pub page: u32,
+    pub row: usize,
+    pub col: usize,
+    pub asset_id: String,
+    pub display_name: String,
+    pub confidence: f32,
+    pub margin: f32,
+    pub lock_score: f32,
+    pub bounds_x: f32,
+    pub bounds_y: f32,
+    pub bounds_width: f32,
+    pub bounds_height: f32,
+    pub executed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InventoryAutoLockResult {
+    pub account_profile_id: AccountProfileId,
+    pub device_uri: String,
+    pub container_id: String,
+    pub asset_category: String,
+    pub dry_run: bool,
+    pub pages_scanned: u32,
+    pub planned_lock_count: usize,
+    pub executed_lock_count: usize,
+    pub skipped_locked_count: usize,
+    pub skipped_low_confidence_count: usize,
+    pub skipped_no_card_frame_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_screenshot_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_screenshot_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_log_id: Option<i64>,
+    pub elapsed_ms: u64,
+    pub actions: Vec<AutoLockSlotActionDto>,
+}
+
+// ============================================================================
+// FEAT-CORE-07: Declarative Automation Task Scripts & Editor RPCs
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptSummaryDto {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub game_id: String,
+    pub description: String,
+    pub step_count: usize,
+    pub builtin: bool,
+    pub updated_at_ms: i64,
+    pub file_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptListResult {
+    pub scripts_dir: String,
+    pub scripts: Vec<ScriptSummaryDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptIdParams {
+    pub script_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScriptSaveParams {
+    pub script_json: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScriptValidateParams {
+    pub script_json: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptValidationIssueDto {
+    pub severity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_index: Option<usize>,
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptValidateResult {
+    pub valid: bool,
+    pub schema_version: String,
+    pub step_count: usize,
+    pub requires_write_confirmation: bool,
+    pub issues: Vec<ScriptValidationIssueDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScriptRunParams {
+    #[serde(default)]
+    pub script_id: Option<String>,
+    #[serde(default)]
+    pub script_json: Option<serde_json::Value>,
+    pub account_profile_id: AccountProfileId,
+    #[serde(default)]
+    pub device_uri: Option<String>,
+    /// When `true`, validates and previews every step without mutating game state or ledger writes.
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptStepOutcomeDto {
+    pub step_index: usize,
+    pub step_kind: String,
+    pub label: String,
+    pub status: String,
+    pub detail: String,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptRunResult {
+    pub script_id: String,
+    pub script_name: String,
+    pub dry_run: bool,
+    pub succeeded: bool,
+    pub elapsed_ms: u64,
+    pub steps: Vec<ScriptStepOutcomeDto>,
+}

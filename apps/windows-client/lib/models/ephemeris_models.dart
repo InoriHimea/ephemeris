@@ -567,3 +567,397 @@ class RuntimeLogEntryModel {
 
   String formattedLine() => '${formattedTime()} [$level] [$category] $message';
 }
+
+// ============================================================================
+// FEAT-FGO-15: Duplicate Statistics Models
+// ============================================================================
+
+class DuplicateStatItemModel {
+  final String assetId;
+  final String displayName;
+  final String category;
+  final int rarity;
+  final int inventoryCount;
+  final int secondArchiveCount;
+  final int totalCount;
+  final int lockedCount;
+  final int unlockedCount;
+  final int inventoryUnlockedCount;
+  final int secondArchiveUnlockedCount;
+  final int lockedMlbCount;
+  final int retentionTarget;
+  final int lockCandidates;
+  final int sellCandidates;
+  final bool anomalyBelowTargetUnprotected;
+  final bool anomalyAllUnlocked;
+  final bool hardProtected;
+  final String? protectionReason;
+  final bool reconciled;
+  final String? iconPath;
+  final String? faceUrl;
+
+  const DuplicateStatItemModel({
+    required this.assetId,
+    required this.displayName,
+    required this.category,
+    required this.rarity,
+    required this.inventoryCount,
+    required this.secondArchiveCount,
+    required this.totalCount,
+    required this.lockedCount,
+    required this.unlockedCount,
+    required this.inventoryUnlockedCount,
+    required this.secondArchiveUnlockedCount,
+    required this.lockedMlbCount,
+    required this.retentionTarget,
+    required this.lockCandidates,
+    required this.sellCandidates,
+    required this.anomalyBelowTargetUnprotected,
+    required this.anomalyAllUnlocked,
+    required this.hardProtected,
+    this.protectionReason,
+    required this.reconciled,
+    this.iconPath,
+    this.faceUrl,
+  });
+
+  factory DuplicateStatItemModel.fromJson(Map<String, dynamic> j) {
+    return DuplicateStatItemModel(
+      assetId: (j['asset_id'] as String?) ?? '',
+      displayName: (j['display_name'] as String?) ?? '',
+      category: (j['asset_category'] as String?) ?? 'servant',
+      rarity: (j['rarity'] as num?)?.toInt() ?? 0,
+      inventoryCount: (j['inventory_count'] as num?)?.toInt() ?? 0,
+      secondArchiveCount: (j['second_archive_count'] as num?)?.toInt() ?? 0,
+      totalCount: (j['total_count'] as num?)?.toInt() ?? 0,
+      lockedCount: (j['locked_count'] as num?)?.toInt() ?? 0,
+      unlockedCount: (j['unlocked_count'] as num?)?.toInt() ?? 0,
+      inventoryUnlockedCount: (j['inventory_unlocked_count'] as num?)?.toInt() ?? 0,
+      secondArchiveUnlockedCount: (j['second_archive_unlocked_count'] as num?)?.toInt() ?? 0,
+      lockedMlbCount: (j['locked_mlb_count'] as num?)?.toInt() ?? 0,
+      retentionTarget: (j['retention_target'] as num?)?.toInt() ?? 5,
+      lockCandidates: (j['lock_candidates'] as num?)?.toInt() ?? 0,
+      sellCandidates: (j['sell_candidates'] as num?)?.toInt() ?? 0,
+      anomalyBelowTargetUnprotected: (j['anomaly_below_target_unprotected'] as bool?) ?? false,
+      anomalyAllUnlocked: (j['anomaly_all_unlocked'] as bool?) ?? false,
+      hardProtected: (j['hard_protected'] as bool?) ?? false,
+      protectionReason: j['protection_reason'] as String?,
+      reconciled: (j['reconciled'] as bool?) ?? true,
+      iconPath: j['icon_path'] as String?,
+      faceUrl: j['face_url'] as String?,
+    );
+  }
+}
+
+class DuplicateStatsReportModel {
+  final int servantKeepTarget;
+  final int ceKeepTarget;
+  final int ccKeepTarget;
+  final int totalUniqueAssets;
+  final int totalCardsCounted;
+  final int totalLocked;
+  final int totalUnlocked;
+  final int totalLockCandidates;
+  final int totalSellCandidates;
+  final int anomalyBelowTargetCount;
+  final int anomalyAllUnlockedCount;
+  final int unknownSkippedCount;
+  final String? outputJsonPath;
+  final String? outputCsvPath;
+  final List<DuplicateStatItemModel> items;
+
+  const DuplicateStatsReportModel({
+    required this.servantKeepTarget,
+    required this.ceKeepTarget,
+    required this.ccKeepTarget,
+    required this.totalUniqueAssets,
+    required this.totalCardsCounted,
+    required this.totalLocked,
+    required this.totalUnlocked,
+    required this.totalLockCandidates,
+    required this.totalSellCandidates,
+    required this.anomalyBelowTargetCount,
+    required this.anomalyAllUnlockedCount,
+    required this.unknownSkippedCount,
+    this.outputJsonPath,
+    this.outputCsvPath,
+    required this.items,
+  });
+
+  factory DuplicateStatsReportModel.fromJson(Map<String, dynamic> j) {
+    final rawItems = (j['items'] as List<dynamic>? ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map(DuplicateStatItemModel.fromJson)
+        .toList();
+    return DuplicateStatsReportModel(
+      servantKeepTarget: (j['servant_keep_target'] as num?)?.toInt() ?? 5,
+      ceKeepTarget: (j['ce_keep_target'] as num?)?.toInt() ?? 5,
+      ccKeepTarget: (j['cc_keep_target'] as num?)?.toInt() ?? 1,
+      totalUniqueAssets: (j['total_unique_assets'] as num?)?.toInt() ?? rawItems.length,
+      totalCardsCounted: (j['total_cards_counted'] as num?)?.toInt() ?? 0,
+      totalLocked: (j['total_locked'] as num?)?.toInt() ?? 0,
+      totalUnlocked: (j['total_unlocked'] as num?)?.toInt() ?? 0,
+      totalLockCandidates: (j['total_lock_candidates'] as num?)?.toInt() ?? 0,
+      totalSellCandidates: (j['total_sell_candidates'] as num?)?.toInt() ?? 0,
+      anomalyBelowTargetCount: (j['anomaly_below_target_count'] as num?)?.toInt() ?? 0,
+      anomalyAllUnlockedCount: (j['anomaly_all_unlocked_count'] as num?)?.toInt() ?? 0,
+      unknownSkippedCount: (j['unknown_skipped_count'] as num?)?.toInt() ?? 0,
+      outputJsonPath: j['output_json_path'] as String?,
+      outputCsvPath: j['output_csv_path'] as String?,
+      items: rawItems,
+    );
+  }
+}
+
+// ============================================================================
+// FEAT-FGO-16: Auto-Lock Result Models
+// ============================================================================
+
+class AutoLockSlotActionModel {
+  final int page;
+  final int row;
+  final int col;
+  final String assetId;
+  final String displayName;
+  final double confidence;
+  final double margin;
+  final double lockScore;
+  final bool executed;
+
+  const AutoLockSlotActionModel({
+    required this.page,
+    required this.row,
+    required this.col,
+    required this.assetId,
+    required this.displayName,
+    required this.confidence,
+    required this.margin,
+    required this.lockScore,
+    required this.executed,
+  });
+
+  factory AutoLockSlotActionModel.fromJson(Map<String, dynamic> j) {
+    return AutoLockSlotActionModel(
+      page: (j['page'] as num?)?.toInt() ?? 1,
+      row: (j['row'] as num?)?.toInt() ?? 0,
+      col: (j['col'] as num?)?.toInt() ?? 0,
+      assetId: (j['asset_id'] as String?) ?? '',
+      displayName: (j['display_name'] as String?) ?? '',
+      confidence: (j['confidence'] as num?)?.toDouble() ?? 0.0,
+      margin: (j['margin'] as num?)?.toDouble() ?? 0.0,
+      lockScore: (j['lock_score'] as num?)?.toDouble() ?? 0.0,
+      executed: (j['executed'] as bool?) ?? false,
+    );
+  }
+}
+
+class AutoLockResultModel {
+  final String containerId;
+  final String assetCategory;
+  final bool dryRun;
+  final int pagesScanned;
+  final int plannedLockCount;
+  final int executedLockCount;
+  final int skippedLockedCount;
+  final int skippedLowConfidenceCount;
+  final int skippedNoCardFrameCount;
+  final String? beforeScreenshotPath;
+  final String? afterScreenshotPath;
+  final int elapsedMs;
+  final List<AutoLockSlotActionModel> actions;
+
+  const AutoLockResultModel({
+    required this.containerId,
+    required this.assetCategory,
+    required this.dryRun,
+    required this.pagesScanned,
+    required this.plannedLockCount,
+    required this.executedLockCount,
+    required this.skippedLockedCount,
+    required this.skippedLowConfidenceCount,
+    required this.skippedNoCardFrameCount,
+    this.beforeScreenshotPath,
+    this.afterScreenshotPath,
+    required this.elapsedMs,
+    required this.actions,
+  });
+
+  factory AutoLockResultModel.fromJson(Map<String, dynamic> j) {
+    final acts = (j['actions'] as List<dynamic>? ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map(AutoLockSlotActionModel.fromJson)
+        .toList();
+    return AutoLockResultModel(
+      containerId: (j['container_id'] as String?) ?? 'inventory',
+      assetCategory: (j['asset_category'] as String?) ?? 'servant',
+      dryRun: (j['dry_run'] as bool?) ?? true,
+      pagesScanned: (j['pages_scanned'] as num?)?.toInt() ?? 0,
+      plannedLockCount: (j['planned_lock_count'] as num?)?.toInt() ?? 0,
+      executedLockCount: (j['executed_lock_count'] as num?)?.toInt() ?? 0,
+      skippedLockedCount: (j['skipped_locked_count'] as num?)?.toInt() ?? 0,
+      skippedLowConfidenceCount: (j['skipped_low_confidence_count'] as num?)?.toInt() ?? 0,
+      skippedNoCardFrameCount: (j['skipped_no_card_frame_count'] as num?)?.toInt() ?? 0,
+      beforeScreenshotPath: j['before_screenshot_path'] as String?,
+      afterScreenshotPath: j['after_screenshot_path'] as String?,
+      elapsedMs: (j['elapsed_ms'] as num?)?.toInt() ?? 0,
+      actions: acts,
+    );
+  }
+}
+
+// ============================================================================
+// FEAT-CORE-07: Automation Task Script Models
+// ============================================================================
+
+class ScriptSummaryModel {
+  final String id;
+  final String name;
+  final String version;
+  final String gameId;
+  final String description;
+  final int stepCount;
+  final bool builtin;
+  final int updatedAtMs;
+  final String filePath;
+
+  const ScriptSummaryModel({
+    required this.id,
+    required this.name,
+    required this.version,
+    required this.gameId,
+    required this.description,
+    required this.stepCount,
+    required this.builtin,
+    required this.updatedAtMs,
+    required this.filePath,
+  });
+
+  factory ScriptSummaryModel.fromJson(Map<String, dynamic> j) {
+    return ScriptSummaryModel(
+      id: (j['id'] as String?) ?? '',
+      name: (j['name'] as String?) ?? '',
+      version: (j['version'] as String?) ?? '1.0.0',
+      gameId: (j['game_id'] as String?) ?? 'game-fgo-cn',
+      description: (j['description'] as String?) ?? '',
+      stepCount: (j['step_count'] as num?)?.toInt() ?? 0,
+      builtin: (j['builtin'] as bool?) ?? false,
+      updatedAtMs: (j['updated_at_ms'] as num?)?.toInt() ?? 0,
+      filePath: (j['file_path'] as String?) ?? '',
+    );
+  }
+}
+
+class ScriptValidationIssueModel {
+  final String severity;
+  final int? stepIndex;
+  final String code;
+  final String message;
+
+  const ScriptValidationIssueModel({
+    required this.severity,
+    this.stepIndex,
+    required this.code,
+    required this.message,
+  });
+
+  factory ScriptValidationIssueModel.fromJson(Map<String, dynamic> j) {
+    return ScriptValidationIssueModel(
+      severity: (j['severity'] as String?) ?? 'error',
+      stepIndex: (j['step_index'] as num?)?.toInt(),
+      code: (j['code'] as String?) ?? '',
+      message: (j['message'] as String?) ?? '',
+    );
+  }
+}
+
+class ScriptValidateResultModel {
+  final bool valid;
+  final String schemaVersion;
+  final int stepCount;
+  final bool requiresWriteConfirmation;
+  final List<ScriptValidationIssueModel> issues;
+
+  const ScriptValidateResultModel({
+    required this.valid,
+    required this.schemaVersion,
+    required this.stepCount,
+    required this.requiresWriteConfirmation,
+    required this.issues,
+  });
+
+  factory ScriptValidateResultModel.fromJson(Map<String, dynamic> j) {
+    final iss = (j['issues'] as List<dynamic>? ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map(ScriptValidationIssueModel.fromJson)
+        .toList();
+    return ScriptValidateResultModel(
+      valid: (j['valid'] as bool?) ?? false,
+      schemaVersion: (j['schema_version'] as String?) ?? '',
+      stepCount: (j['step_count'] as num?)?.toInt() ?? 0,
+      requiresWriteConfirmation: (j['requires_write_confirmation'] as bool?) ?? false,
+      issues: iss,
+    );
+  }
+}
+
+class ScriptStepOutcomeModel {
+  final int stepIndex;
+  final String stepKind;
+  final String label;
+  final String status;
+  final String detail;
+  final int elapsedMs;
+
+  const ScriptStepOutcomeModel({
+    required this.stepIndex,
+    required this.stepKind,
+    required this.label,
+    required this.status,
+    required this.detail,
+    required this.elapsedMs,
+  });
+
+  factory ScriptStepOutcomeModel.fromJson(Map<String, dynamic> j) {
+    return ScriptStepOutcomeModel(
+      stepIndex: (j['step_index'] as num?)?.toInt() ?? 0,
+      stepKind: (j['step_kind'] as String?) ?? '',
+      label: (j['label'] as String?) ?? '',
+      status: (j['status'] as String?) ?? '',
+      detail: (j['detail'] as String?) ?? '',
+      elapsedMs: (j['elapsed_ms'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class ScriptRunResultModel {
+  final String scriptId;
+  final String scriptName;
+  final bool dryRun;
+  final bool succeeded;
+  final int elapsedMs;
+  final List<ScriptStepOutcomeModel> steps;
+
+  const ScriptRunResultModel({
+    required this.scriptId,
+    required this.scriptName,
+    required this.dryRun,
+    required this.succeeded,
+    required this.elapsedMs,
+    required this.steps,
+  });
+
+  factory ScriptRunResultModel.fromJson(Map<String, dynamic> j) {
+    final st = (j['steps'] as List<dynamic>? ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map(ScriptStepOutcomeModel.fromJson)
+        .toList();
+    return ScriptRunResultModel(
+      scriptId: (j['script_id'] as String?) ?? '',
+      scriptName: (j['script_name'] as String?) ?? '',
+      dryRun: (j['dry_run'] as bool?) ?? true,
+      succeeded: (j['succeeded'] as bool?) ?? false,
+      elapsedMs: (j['elapsed_ms'] as num?)?.toInt() ?? 0,
+      steps: st,
+    );
+  }
+}

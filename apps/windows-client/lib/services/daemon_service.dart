@@ -53,6 +53,16 @@ class DaemonService extends ChangeNotifier {
   String? currentLogFile;
   int unreadErrorLogCount = 0;
 
+  // FEAT-FGO-15 / FEAT-FGO-16 / FEAT-CORE-07 state
+  DuplicateStatsReportModel? duplicateStats;
+  AutoLockResultModel? lastAutoLockResult;
+  bool autoLockBusy = false;
+  String? scriptsDir;
+  List<ScriptSummaryModel> taskScripts = [];
+  ScriptValidateResultModel? lastScriptValidation;
+  ScriptRunResultModel? lastScriptRunResult;
+  bool scriptBusy = false;
+
   bool autoRefreshPreview = true;
   int previewRefreshIntervalSec = 3;
   bool autoDetectCapacity = true;
@@ -351,6 +361,8 @@ class DaemonService extends ChangeNotifier {
       refreshCronSchedules(),
       refreshAiConfig(),
       refreshRuntimeLogs(),
+      refreshDuplicateStats(),
+      refreshScripts(),
     ]);
   }
 
@@ -1468,6 +1480,260 @@ class DaemonService extends ChangeNotifier {
       }
     } catch (e) {
       lastError = '打开日志目录失败：$e';
+      notifyListeners();
+    }
+  }
+
+  // ============================================================================
+  // FEAT-FGO-15: Dual-Warehouse Duplicate Stats & Export
+  // ============================================================================
+
+  Future<DuplicateStatsReportModel?> refreshDuplicateStats({
+    int servantKeep = 5,
+    int ceKeep = 5,
+    int ccKeep = 1,
+    List<String> categories = const ['servant', 'craft_essence'],
+  }) async {
+    if (!connected) return null;
+    try {
+      final raw = await _call('ledger.duplicate_stats', {
+        'account_profile_id': defaultAccountId,
+        'game_id': defaultGameId,
+        'servant_keep_target': servantKeep,
+        'ce_keep_target': ceKeep,
+        'cc_keep_target': ccKeep,
+        'categories': categories,
+      }) as Map<String, dynamic>;
+      duplicateStats = DuplicateStatsReportModel.fromJson(raw);
+      notifyListeners();
+      return duplicateStats;
+    } catch (e) {
+      lastError = '获取重复统计失败：$e';
+      notifyListeners();
+      return null;
+    }
+  }
+
+  Future<String?> exportDuplicateStats({
+    int servantKeep = 5,
+    int ceKeep = 5,
+    int ccKeep = 1,
+    List<String> categories = const ['servant', 'craft_essence'],
+  }) async {
+    if (!connected) return null;
+    try {
+      final ts = DateTime.now().millisecondsSinceEpoch;
+      final baseDir = logDir != null
+          ? File(logDir!).parent.path
+          : Directory.current.path;
+      final sep = Platform.pathSeparator;
+      final csvPath = '$baseDir${sep}exports${sep}duplicates_$ts.csv';
+      final jsonPath = '$baseDir${sep}exports${sep}duplicates_$ts.json';
+      final raw = await _call('ledger.duplicate_stats', {
+        'account_profile_id': defaultAccountId,
+        'game_id': defaultGameId,
+        'servant_keep_target': servantKeep,
+        'ce_keep_target': ceKeep,
+        'cc_keep_target': ccKeep,
+        'categories': categories,
+        'output_csv_path': csvPath,
+        'output_json_path': jsonPath,
+      }) as Map<String, dynamic>;
+      duplicateStats = DuplicateStatsReportModel.fromJson(raw);
+      statusMessage = '已导出重复统计 CSV/JSON -> $csvPath';
+      notifyListeners();
+      return csvPath;
+    } catch (e) {
+      lastError = '导出重复统计失败：$e';
+      notifyListeners();
+      return null;
+    }
+  }
+
+  // ============================================================================
+  // FEAT-FGO-16: Fail-Closed On-Demand Auto-Lock
+  // ============================================================================
+
+  Future<AutoLockResultModel?> runAutoLock({
+    required String deviceUri,
+    String containerId = 'inventory',
+    String category = 'servant',
+    bool dryRun = true,
+    int servantKeep = 5,
+    int ceKeep = 5,
+    int maxLocks = 30,
+    List<String> assetIdsFilter = const [],
+  }) async {
+    if (!connected || autoLockBusy) return null;
+    autoLockBusy = true;
+    lastError = null;
+    statusMessage = dryRun
+        ? '正在执行按需加锁 Dry-Run 演练（零写入触控）...'
+        : '正在执行按需加锁实机写入（只加锁绝不解锁 · 0.995/0.015 护栏）...';
+    notifyListeners();
+    try {
+      final raw = await _call(
+        'inventory.auto_lock',
+        {
+          'account_profile_id': defaultAccountId,
+          'game_id': defaultGameId,
+          'device_uri': deviceUri,
+          'container_id': containerId,
+          'asset_category': category,
+          'servant_keep_target': servantKeep,
+          'ce_keep_target': ceKeep,
+          'dry_run': dryRun,
+          'max_locks_per_run': maxLocks,
+          'auto_navigate': true,
+          'asset_ids_filter': assetIdsFilter,
+        },
+        timeout: const Duration(minutes: 5),
+      ) as Map<String, dynamic>;
+      lastAutoLockResult = AutoLockResultModel.fromJson(raw);
+      final r = lastAutoLockResult!;
+      statusMessage =
+          '按需加锁(${r.dryRun ? "Dry-Run" : "实机"})完成：计划 ${r.plannedLockCount} · 执行 ${r.executedLockCount} · 跳过(已锁 ${r.skippedLockedCount}, 低置信 ${r.skippedLowConfidenceCount}, 无卡框 ${r.skippedNoCardFrameCount})';
+      await refreshGalleryAndAudit();
+      await refreshDuplicateStats(servantKeep: servantKeep, ceKeep: ceKeep);
+      return r;
+    } catch (e) {
+      lastError = '按需加锁失败：$e';
+      statusMessage = '按需加锁失败';
+      return null;
+    } finally {
+      autoLockBusy = false;
+      notifyListeners();
+    }
+  }
+
+  // ============================================================================
+  // FEAT-CORE-07: Automation Task Scripts (`script.*`)
+  // ============================================================================
+
+  Future<void> refreshScripts() async {
+    if (!connected) return;
+    try {
+      final raw = await _call('script.list', const {}) as Map<String, dynamic>;
+      scriptsDir = raw['scripts_dir'] as String?;
+      final list = (raw['scripts'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(ScriptSummaryModel.fromJson)
+          .toList();
+      taskScripts = list;
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  Future<Map<String, dynamic>?> loadScriptJson(String scriptId) async {
+    if (!connected) return null;
+    try {
+      final raw = await _call('script.get', {'script_id': scriptId});
+      if (raw is Map<String, dynamic>) {
+        return raw;
+      }
+      return null;
+    } catch (e) {
+      lastError = '读取脚本 `$scriptId` 失败：$e';
+      notifyListeners();
+      return null;
+    }
+  }
+
+  Future<ScriptValidateResultModel?> validateScriptJson(
+    Map<String, dynamic> scriptJson,
+  ) async {
+    if (!connected) return null;
+    try {
+      final raw = await _call('script.validate', {'script_json': scriptJson})
+          as Map<String, dynamic>;
+      lastScriptValidation = ScriptValidateResultModel.fromJson(raw);
+      notifyListeners();
+      return lastScriptValidation;
+    } catch (e) {
+      lastError = '脚本校验调用失败：$e';
+      notifyListeners();
+      return null;
+    }
+  }
+
+  Future<ScriptSummaryModel?> saveScriptJson(
+    Map<String, dynamic> scriptJson,
+  ) async {
+    if (!connected) return null;
+    scriptBusy = true;
+    lastError = null;
+    notifyListeners();
+    try {
+      final raw = await _call('script.save', {'script_json': scriptJson})
+          as Map<String, dynamic>;
+      final saved = ScriptSummaryModel.fromJson(raw);
+      statusMessage = '已保存脚本 `${saved.id}` (${saved.stepCount} 步)';
+      await refreshScripts();
+      return saved;
+    } catch (e) {
+      lastError = '保存脚本失败：$e';
+      return null;
+    } finally {
+      scriptBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<bool> deleteScript(String scriptId) async {
+    if (!connected) return false;
+    scriptBusy = true;
+    lastError = null;
+    notifyListeners();
+    try {
+      await _call('script.delete', {'script_id': scriptId});
+      statusMessage = '已删除脚本 `$scriptId`';
+      await refreshScripts();
+      return true;
+    } catch (e) {
+      lastError = '删除脚本失败：$e';
+      return false;
+    } finally {
+      scriptBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<ScriptRunResultModel?> runScript({
+    String? scriptId,
+    Map<String, dynamic>? scriptJson,
+    required bool dryRun,
+    String? deviceUri,
+  }) async {
+    if (!connected || scriptBusy) return null;
+    scriptBusy = true;
+    lastError = null;
+    statusMessage = dryRun ? '正在 Dry-Run 预览任务脚本...' : '正在执行自动化任务脚本...';
+    notifyListeners();
+    try {
+      final raw = await _call(
+        'script.run',
+        {
+          if (scriptId != null) 'script_id': scriptId,
+          if (scriptJson != null) 'script_json': scriptJson,
+          'account_profile_id': defaultAccountId,
+          if (deviceUri != null && deviceUri.isNotEmpty) 'device_uri': deviceUri,
+          'dry_run': dryRun,
+        },
+        timeout: const Duration(minutes: 15),
+      ) as Map<String, dynamic>;
+      lastScriptRunResult = ScriptRunResultModel.fromJson(raw);
+      final r = lastScriptRunResult!;
+      statusMessage =
+          '脚本 `${r.scriptName}` (${r.dryRun ? "Dry-Run预览" : "执行"}) ${r.succeeded ? "成功" : "中止"} · ${r.steps.length} 步 (${r.elapsedMs}ms)';
+      await refreshGalleryAndAudit();
+      await refreshDuplicateStats();
+      return r;
+    } catch (e) {
+      lastError = '运行脚本失败：$e';
+      statusMessage = '运行脚本失败';
+      return null;
+    } finally {
+      scriptBusy = false;
       notifyListeners();
     }
   }

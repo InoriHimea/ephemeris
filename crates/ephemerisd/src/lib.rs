@@ -2,10 +2,12 @@
 
 pub mod ai_assistant;
 pub mod assets_updater;
+pub mod auto_lock;
 pub mod cron;
 pub mod live_runner;
 pub mod notify;
 pub mod runtime_log;
+pub mod script_runner;
 pub mod server;
 pub mod session;
 
