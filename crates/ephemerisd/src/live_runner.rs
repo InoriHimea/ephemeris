@@ -879,7 +879,7 @@ fn analyze_rgba_frame(
             continue;
         }
         let roi = inspect_card_rois(&cell.normalized_128x140)?;
-        let edge_lock_detected = detect_left_edge_padlock(&norm, cell.bounds);
+        let padlock_detected = detect_card_padlock(&norm, cell.bounds);
         let (
             asset_id,
             display_name,
@@ -995,7 +995,11 @@ fn analyze_rgba_frame(
         };
         let icon_path = resolve_cached_icon_path(icon_cache_dir, &asset_id);
 
-        let is_locked = roi.is_locked || edge_lock_detected || force_locked;
+        // Lock state comes only from the real padlock icon (outside-left strip) or the fail-closed
+        // `force_locked` of unrecognised cards. `roi.is_locked` (bright top-left artwork) and the
+        // in-frame left-edge probe are intentionally NOT used here: they flagged unlocked cards with
+        // pale artwork / silver frames. The write-mode guard in `auto_lock` keeps using them.
+        let is_locked = padlock_detected || force_locked;
         // MLB star indicator only applies to Craft Essences (not Servants' grail/star strip).
         let is_mlb = roi.is_mlb
             && matches!(
@@ -3638,6 +3642,45 @@ pub(crate) fn detect_left_edge_padlock(frame: &RgbaFrame, card: LogicalRect) -> 
     total > 0 && (bright_white as f32 / total as f32) >= 0.055
 }
 
+/// Minimum fraction of bright pixels in the outside-left strip to declare a visible padlock.
+///
+/// Live measurement over 192 cards (6 scan pages, inventory + second archive): cards without a
+/// padlock scored `0.000` (the strip only holds the dark-blue UI backdrop) and cards with one
+/// scored `0.38–0.46`, so `0.20` sits in the middle of an empty gap.
+const CARD_PADLOCK_MIN_BRIGHT_RATIO: f32 = 0.20;
+
+/// Detects the padlock (`🔒`) FGO CN draws on a locked card.
+///
+/// The icon straddles the card's left frame edge (`x ∈ [card.x - 20px .. card.x + 22px]`,
+/// `y ∈ [card.y + 40% .. card.y + 61%]`). Only the part *outside* the frame is sampled
+/// (`x ∈ [card.x - 7.5%w .. card.x - 1.2%w]`, `y ∈ [card.y + 38% .. card.y + 64%]`), where an
+/// unlocked card has nothing but the dark UI backdrop. Sampling inside the frame, as
+/// [`detect_left_edge_padlock`] does, also catches the silver left border of ≤3★ cards and bright
+/// artwork, which made every low-rarity craft essence / command code read as locked.
+pub(crate) fn detect_card_padlock(frame: &RgbaFrame, card: LogicalRect) -> bool {
+    let x0 = (card.x - card.width * 0.075).max(0.0).round() as u32;
+    let x1 = ((card.x - card.width * 0.012).max(0.0).round() as u32).min(frame.width);
+    let y0 = (card.y + card.height * 0.38).max(0.0).round() as u32;
+    let y1 = ((card.y + card.height * 0.64).round() as u32).min(frame.height);
+    if x1 <= x0 || y1 <= y0 {
+        return false;
+    }
+    let mut bright = 0u32;
+    let mut total = 0u32;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if let Some(px) = frame.pixel(x, y) {
+                let luma = 0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32;
+                if luma > 165.0 {
+                    bright += 1;
+                }
+                total += 1;
+            }
+        }
+    }
+    total > 0 && (bright as f32 / total as f32) >= CARD_PADLOCK_MIN_BRIGHT_RATIO
+}
+
 /// Draws an axis-aligned rectangle outline onto an RGBA frame for visual debugging.
 pub fn draw_rect(frame: &mut RgbaFrame, rect: LogicalRect, color: [u8; 4], thickness: u32) {
     let x0 = (rect.x.max(0.0).round() as u32).min(frame.width.saturating_sub(1));
@@ -3865,6 +3908,44 @@ mod tests {
             }
         };
         assert!(!is_empty_fgo_grid_slot(&build(&card)));
+    }
+
+    #[test]
+    fn card_padlock_detection_ignores_silver_frames_and_bright_artwork() {
+        let backdrop = [40u8, 70, 90, 255];
+        let card = LogicalRect::new(400.0, 500.0, 247.0, 265.0);
+        let paint = |frame: &mut RgbaFrame, x0: u32, y0: u32, x1: u32, y1: u32, c: [u8; 4]| {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    frame.set_pixel(x, y, c);
+                }
+            }
+        };
+
+        // Unlocked card: dark backdrop outside, dark artwork inside, no icon.
+        let mut unlocked = RgbaFrame::solid(1920, 1080, backdrop, 0);
+        paint(&mut unlocked, 400, 500, 647, 765, [60, 40, 50, 255]);
+        assert!(!detect_card_padlock(&unlocked, card));
+
+        // Unlocked ≤3★ card: silver frame (4px white bar on the card's left edge) + pale artwork
+        // in the top-left corner. Both used to read as "locked".
+        let mut silver = unlocked.clone();
+        paint(&mut silver, 401, 500, 405, 765, [235, 235, 238, 255]);
+        paint(&mut silver, 405, 505, 440, 540, [240, 240, 240, 255]);
+        assert!(
+            detect_left_edge_padlock(&silver, card),
+            "old probe is fooled"
+        );
+        assert!(!detect_card_padlock(&silver, card));
+
+        // Locked card: padlock straddling the left edge (x 380..422, y 605..655).
+        let mut locked = silver.clone();
+        paint(&mut locked, 380, 605, 422, 655, [235, 205, 120, 255]);
+        assert!(detect_card_padlock(&locked, card));
+
+        // Card at the very left of the frame must not index out of bounds.
+        let edge_card = LogicalRect::new(2.0, 500.0, 247.0, 265.0);
+        assert!(!detect_card_padlock(&unlocked, edge_card));
     }
 
     #[test]

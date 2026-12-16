@@ -1,6 +1,6 @@
 # Ephemeris（星历）研发任务规划（TODO & Execution Backlog）
 
-- **对应基线**：`spec-v1.1.0` · 当前工程版本：`v1.0.0-rc.25` · 功能追溯源：[feature.md](feature.md) · **已完成归档（45 项）**：[TODO-m.md](TODO-m.md)
+- **对应基线**：`spec-v1.1.0` · 当前工程版本：`v1.0.0-rc.26` · 功能追溯源：[feature.md](feature.md) · **已完成归档（45 项）**：[TODO-m.md](TODO-m.md)
 - **当前状态**：Phase 0 及 M1–M4 的全部跨平台 Rust 核心引擎、安全护栏、Wasmtime `.epkg` 沙箱、FGO 国服 4 大官方插件、Flutter Desktop Windows 控制台、CI 流水线及文档均已完成并通过 `MockReplay` 全量单测/对抗测试/并发 Dry-Run 压测（已移入 [TODO-m.md](TODO-m.md)）。
 - **以下为仅依赖物理 Windows 宿主机 / 真实游戏账号环境的实机验收门禁，以及 V2 远期扩展待办**：
 
@@ -91,6 +91,17 @@
       - 修复（rc.25，`crates/core-vision/src/roi.rs`）：① hub 判定去掉「下方亮度」探针，改为要求胶囊内有深色标签文字（`x 1700..1861, y 945..1006` 内 luma<110 像素 ≥400；实机主界面/编制菜单 1958，公告白页 0）；② 新增独立的 dock 检测（`y 770..930` 白色菱格列投影 ≥5 个 150–300px 宽的白块且含 `x≈457` 的「编队」块 → `MenuDockOpen{formation_x, formation_y:894}`），实机点 (457,894) 落在「编队」进入编制菜单已实测。单测 `classifies_fgo_ui_screen_states` 的 Hub/MenuDock 段按实机几何重写（含空白胶囊、<5 块的反正例）。离线回归：177 帧（nav_dbg + live_preview + audit_snapshots + filter_debug + _cc_pages）中 hub 判定翻转的恰好是 27 张实机主界面帧（0 误报），dock 命中仅 1 张实机 dock 帧。待 rc.25 发版后实机复验。
       - [x] 版本 `1.0.0-rc.25`（`Cargo.toml` + `Cargo.lock`）、`CHANGELOG.md` rc.25 条目、单测更新；已推送 main `4f19f64`（含远端 `d2daeb8` 之后）。CI（代码提交 `4f19f64`）：Linux Core 49736920388 success / Windows 49736920516 success（文档提交 `ddbd5a4` 的 Linux Core 49737319524 success）。未打 tag（沿用 2026-12-16 本人「先提交推送、不打 tag」决定；需发版时另行告知）。
       - [ ] rc.25 发版后实机复验：从主界面（或公告页）点击开始盘点，应走 主界面→菜单→编队→灵基一览 并完成盘点；顺便复验从公告页 → 关公告/进编制 → 灵基一览。
+      - 备注（2026-12-16 核实）：远端已有注解 tag `v1.0.0-rc.25`（tagger Ephemeris Architect，指向 `7da31b9`，2026-12-16T07:13Z）及 GitHub Release（07:19Z），不是本会话创建；本人已用该包实测完毕（全 5 阶段盘点完成，从公告页启动 11 步到位，`items` 357/846/247/0/280，`__unknown__` 仅 1）。
+    - **[进行中] rc.25 实测反馈「锁定好像对未锁定的卡牌也标记了锁」（本人 2026-12-16）**：
+      - 目标：盘点记录的 `is_locked` 与游戏内真实挂锁图标一致；不放宽 `FEAT-SAFE-02`；写入侧加锁护栏保持保守。
+      - [x] 取证（rc.25 账本 + `live_preview` 帧 + 目视）：礼装 ≤3★ 218/218、纹章 3★ 114/114、保管室礼装 4★ 252/252 全锁；末页 `scan_1797407072516_165` 12 格里只有 4 格有挂锁，旧逻辑判 12/12。
+      - [x] 根因：`live_runner` 盘点用 `roi.is_locked || detect_left_edge_padlock || force_locked`；`detect_left_edge_padlock` 采样卡框内 `x∈[x-9%..x+7%]` 纯白像素 ≥5.5%，会命中 ≤3★ 卡银白色左边框（36/36 误锁都由它触发）；`roi.is_locked`（左上角 26×26 亮像素）又被浅色卡面误触发（其中 8 个）。从者全锁属实，不受影响。
+      - [x] 修复（rc.26，`live_runner.rs`）：新增 `detect_card_padlock`，只看卡框外侧条带（有锁 0.38–0.46 / 无锁 0.000，阈值 0.20）；盘点 `is_locked = padlock_detected || force_locked`；单测 `card_padlock_detection_ignores_silver_frames_and_bright_artwork`。离线 194 格：旧判锁 149 → 新 113，36 个差异目视全为未锁，反向 0。
+      - [x] 版本 `1.0.0-rc.26`（`Cargo.toml` + `Cargo.lock`）、`CHANGELOG.md` rc.26 条目、`cargo fmt` / `cargo metadata --locked --offline` 通过（本机无法编译，交 CI）。
+      - [ ] CI（Linux Core / Windows clippy+test）确认；发版（tag）待本人指示。
+      - [ ] rc.26 实机复验：重新盘点后，3★ 礼装 / 3★ 纹章应出现大量未锁；随机抽样对照游戏内挂锁；从者仍全锁。
+      - [ ] 遗留：`auto_lock` 写入护栏仍用旧探针（保守，银框低星卡不会成为加锁目标）；待实机验证新探针后再评估是否替换。
+      - [ ] 遗留：rc.25 及更早账本快照的锁定数据含误判，需重扫；`ce:9404470` 锁定态两轮不一致可能同源（待重扫复核）。
   - **rc.21 发布**：main `e60b17a` 两套 CI（Linux Core 49525085883 / Windows 49525086036）success；tag `v1.0.0-rc.21` Release run 49526663157 success；GitHub Releases 已发布 `ephemeris-v1.0.0-rc.21-windows-x64.zip`（51,137,714 bytes）+ `.sha256`。过程中 CI 抓到并已修复一处 clippy（`chunks_exact_to_as_chunks`，测试代码）。
   - **待本人实机验 rc.21**：[ ] 从公告/子页面发起盘点能自动关多张公告并进入仓库；[ ] 筛选打开后「种类」行直接命中并勾选「仅从者」；[ ] 整库重扫统计 `__unknown__` 比率（对比 rc.18 的 5.4%）。若仍失败，取 `~/.ephemeris/filter_debug/` 与日志 `[filter]`/`[nav]` 行。
   - **环境备忘**：本机未装 Visual Studio C++ Build Tools（无 MSVC `link.exe`），`target/` 无历史产物，`rc.19` 包由 CI 构建；已将 stable 由 1.95.0 更新到 1.100.1（`rc.19` 要求 rustc 1.97）。本人选择**不在本机安装构建组件**，改走 CI 验证。

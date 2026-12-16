@@ -17,6 +17,22 @@
 - **`FEAT-FGO-04..14` 低/高阶维护计划实装（`ephemerisd::fgo_planner` / `ephemeris-cli plan` / `windows-client`）**：将 `fgo-card-enhancer` 与 `fgo-card-seller` 接入实机 SQLite 账本与 `fgo.plan_maintenance` RPC，强制 `FEAT-SAFE-03` 24h 双仓新鲜度门禁与 5★ 礼装白名单合并，自动去重入队二级待办并在「高阶审阅」页支持一键核算与签发 `QuotaToken`。
 - **`FEAT-UI-04` / `FEAT-PLUG-01` 插件策略持久化与 `FEAT-FGO-02` 盘点中段看门狗**：新增 `plugin.{get_config,save_config}` 持久化、桌面端 `.epkg` 插件安装与特征包同步入口；在 `scan_inventory_with_driver` 中新增连续 2 帧确认的盘点中途弹窗中断 fail-closed 守卫。
 
+## [v1.0.0-rc.26] - 2026-12-16
+
+修复 rc.25 实机反馈的「未锁定卡牌也被标记为锁定」：盘点的锁定判定改为只看卡框左缘外侧的真实挂锁图标。
+
+### Fixed
+- **锁定误判（`ephemerisd/src/live_runner.rs`）**：旧逻辑 `roi.is_locked || 卡框内左缘探针 || force_locked`。卡框内探针统计 `x∈[card.x-9%..card.x+7%]` 的纯白像素（≥5.5%），会把 ≤3★ 卡银白色的左边框当成挂锁；左上角 ROI 又会被浅色卡面误触发。结果是所有 ≤3★ 礼装 / 指令纹章整类被记为已锁（rc.25 账本：3★ 礼装 218/218、3★ 纹章 114/114 全锁，实际大量未锁）。
+  - 新增 `detect_card_padlock`：只采样卡框**外侧**条带 `x∈[card.x-7.5%w..card.x-1.2%w]、y∈[card.y+38%..card.y+64%]`（挂锁横跨卡框左缘，外侧只有深蓝 UI 底），亮像素（luma>165）占比 ≥0.20 判为已锁。
+  - 盘点路径的 `is_locked` 改为 `padlock_detected || force_locked`（未识别格仍保守记为锁）。
+  - 离线回归（rc.25 实机 20 张盘点帧 / 194 格）：旧逻辑判锁 149、新逻辑 113；36 个差异格全部人工目视确认为未锁（35 个礼装 + 1 个空提示面板误格），其中 36/36 由卡框内探针造成、8 个同时被左上角 ROI 触发；反向（旧未锁/新锁）0 个；无挂锁格占比 0.000，有挂锁格 0.38–0.46，阈值 0.20 落在空档中央。
+  - 新增单测 `card_padlock_detection_ignores_silver_frames_and_bright_artwork`。
+
+### Notes
+- **写入侧护栏未改**：`auto_lock`（加锁）仍沿用「`roi.is_locked`/`lock_score`/卡框内探针任一命中即跳过」的保守判定（只加锁绝不解锁，`FEAT-SAFE-01`）；这意味着银框低星卡暂时不会成为自动加锁目标，待实机验证后再放宽。
+- 账本里已有的 rc.25 及更早快照的锁定数据含误判，请用 rc.26 重新盘点。
+- 未改动 `FEAT-SAFE-02`（0.995 / 0.015）及任何匹配阈值。
+
 ## [v1.0.0-rc.25] - 2026-12-16
 
 修复 rc.24 实机复验中「从主界面发起盘点在公告页面循环 3 次后停止」：主界面被误判为 `SubPageWithBackButton`，导航反复点「通知」→ 关公告 → 再点「通知」。
