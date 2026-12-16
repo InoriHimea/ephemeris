@@ -98,7 +98,8 @@
       - [x] 根因：`live_runner` 盘点用 `roi.is_locked || detect_left_edge_padlock || force_locked`；`detect_left_edge_padlock` 采样卡框内 `x∈[x-9%..x+7%]` 纯白像素 ≥5.5%，会命中 ≤3★ 卡银白色左边框（36/36 误锁都由它触发）；`roi.is_locked`（左上角 26×26 亮像素）又被浅色卡面误触发（其中 8 个）。从者全锁属实，不受影响。
       - [x] 修复（rc.26，`live_runner.rs`）：新增 `detect_card_padlock`，只看卡框外侧条带（有锁 0.38–0.46 / 无锁 0.000，阈值 0.20）；盘点 `is_locked = padlock_detected || force_locked`；单测 `card_padlock_detection_ignores_silver_frames_and_bright_artwork`。离线 194 格：旧判锁 149 → 新 113，36 个差异目视全为未锁，反向 0。
       - [x] 版本 `1.0.0-rc.26`（`Cargo.toml` + `Cargo.lock`）、`CHANGELOG.md` rc.26 条目、`cargo fmt` / `cargo metadata --locked --offline` 通过（本机无法编译，交 CI）。
-      - [ ] CI（Linux Core / Windows clippy+test）确认；发版（tag）待本人指示。
+      - [x] CI（main `2ff9d00`）：Linux Core 49751219816 / Windows 49751219824（含 clippy + workspace tests）均 success。
+      - 发版分工（本人 2026-12-16）：tag/发版继续由 Ephemeris Architect 处理，本会话不打 tag。
       - [ ] rc.26 实机复验：重新盘点后，3★ 礼装 / 3★ 纹章应出现大量未锁；随机抽样对照游戏内挂锁；从者仍全锁。
       - [ ] 遗留：`auto_lock` 写入护栏仍用旧探针（保守，银框低星卡不会成为加锁目标）；待实机验证新探针后再评估是否替换。
       - [ ] 遗留：rc.25 及更早账本快照的锁定数据含误判，需重扫；`ce:9404470` 锁定态两轮不一致可能同源（待重扫复核）。
