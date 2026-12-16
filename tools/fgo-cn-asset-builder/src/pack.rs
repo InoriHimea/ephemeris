@@ -60,16 +60,17 @@ pub const COMMAND_CODE_BACKDROP_RGB: [u8; 3] = [83, 113, 138];
 /// Composites straight-alpha RGBA pixels over `backdrop` in place and makes them fully opaque.
 /// Fully opaque pixels are left untouched, so opaque art is a no-op.
 pub fn flatten_alpha_over(rgba: &mut [u8], backdrop: [u8; 3]) {
-    for px in rgba.chunks_exact_mut(4) {
-        let a = px[3] as u32;
-        if a == 255 {
-            continue;
+    let mut base = 0usize;
+    while base + 4 <= rgba.len() {
+        let a = rgba[base + 3] as u32;
+        if a != 255 {
+            for (channel, bg) in rgba[base..base + 3].iter_mut().zip(backdrop) {
+                let blended = (*channel as u32 * a + bg as u32 * (255 - a) + 127) / 255;
+                *channel = blended as u8;
+            }
+            rgba[base + 3] = 255;
         }
-        for (channel, bg) in px[..3].iter_mut().zip(backdrop) {
-            let blended = (*channel as u32 * a + bg as u32 * (255 - a) + 127) / 255;
-            *channel = blended as u8;
-        }
-        px[3] = 255;
+        base += 4;
     }
 }
 
