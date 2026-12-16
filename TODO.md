@@ -1,6 +1,6 @@
 # Ephemeris（星历）研发任务规划（TODO & Execution Backlog）
 
-- **对应基线**：`spec-v1.1.0` · 当前工程版本：`v1.0.0-rc.24` · 功能追溯源：[feature.md](feature.md) · **已完成归档（45 项）**：[TODO-m.md](TODO-m.md)
+- **对应基线**：`spec-v1.1.0` · 当前工程版本：`v1.0.0-rc.25` · 功能追溯源：[feature.md](feature.md) · **已完成归档（45 项）**：[TODO-m.md](TODO-m.md)
 - **当前状态**：Phase 0 及 M1–M4 的全部跨平台 Rust 核心引擎、安全护栏、Wasmtime `.epkg` 沙箱、FGO 国服 4 大官方插件、Flutter Desktop Windows 控制台、CI 流水线及文档均已完成并通过 `MockReplay` 全量单测/对抗测试/并发 Dry-Run 压测（已移入 [TODO-m.md](TODO-m.md)）。
 - **以下为仅依赖物理 Windows 宿主机 / 真实游戏账号环境的实机验收门禁，以及 V2 远期扩展待办**：
 
@@ -84,6 +84,13 @@
       - [ ] 任意页面启动：本次仍从仓库类页面（保管室）出发，从「游戏公告」页启动的连发公告关闭仍未实测。
       - [ ] 3 轮一致性：已 2 轮（rc.21、rc.23）逐格一致；还差 1 轮。
     - [ ] 任意页面启动仍未实测：rc.21/rc.22/rc.23 三次实测都未从「游戏公告」页开始。
+    - **[进行中] rc.24 实机复验「任意页面启动」失败（本人 2026-12-16 13:18 反馈「在公告页面循环了3次后停止了」）**：
+      - 现象（`logs/ephemerisd-20261216.log` 13:18:35–13:18:46，rc.24 dev 包 `ephemeris-dev-9fd97a5-windows-x64`）：步进 #1 ModalWithTopRightClose 关 X → #2 SubPageWithBackButton 点左上返回 → #3 FormationMenu 点「灵基一览」→ #4 Modal → #5 SubPage → #6 Modal → #7 SubPage → #8 Modal → #9 SubPage（back 4/4）→ #10 Modal（X 5/8）→ #11 SubPage 返回预算耗尽 `连续返回 4 次后仍未到达编制/主界面，停止导航（不扫描）`；fail-closed 生效未写账本。Modal ↔ SubPage 乒乓球 3 轮。
+      - 根因已定位（本机 adb 只读逐步复现 + `ephemeris-cli inspect`；帧存 `~/.ephemeris/_nav_dbg/`）：实机主界面左上「通知」胶囊与「关闭/返回」几何相同（白底+深色菱形箭头），`has_top_left_back` 命中；而 `has_bottom_right_menu` 里「右下胶囊下方 `(1780,1028)` 亮度 < 175」的探针在实机主界面恒为 177.2（主界面背景/横幅在变；编制菜单 153.4、仓库 107），于是主界面被稳定判为 `SubPageWithBackButton`、永远到不了 `HubWithMenuButton`。导航遂点 (140,58)=「通知」→ 打开游戏公告（ModalWithTopRightClose）→ 点右上 X 关闭 → 回主界面 → 再次被判 SubPage → 再点「通知」… 即 Modal ↔ SubPage 循环，4 次返回预算耗尽后 fail-closed 停止。
+      - 连带潜伏缺陷：`MenuDockOpen` 的检测嵌在 `if has_bottom_right_menu` 内，菜单展开时右下胶囊变成「关闭」并上移、原三探针不亮 → dock 永远检不出（实机 dock 帧也被判成 SubPage）；即使主界面修好，点「菜单」弹出底栏后下一步仍会去点「通知」再循环。
+      - 修复（rc.25，`crates/core-vision/src/roi.rs`）：① hub 判定去掉「下方亮度」探针，改为要求胶囊内有深色标签文字（`x 1700..1861, y 945..1006` 内 luma<110 像素 ≥400；实机主界面/编制菜单 1958，公告白页 0）；② 新增独立的 dock 检测（`y 770..930` 白色菱格列投影 ≥5 个 150–300px 宽的白块且含 `x≈457` 的「编队」块 → `MenuDockOpen{formation_x, formation_y:894}`），实机点 (457,894) 落在「编队」进入编制菜单已实测。单测 `classifies_fgo_ui_screen_states` 的 Hub/MenuDock 段按实机几何重写（含空白胶囊、<5 块的反正例）。离线回归：177 帧（nav_dbg + live_preview + audit_snapshots + filter_debug + _cc_pages）中 hub 判定翻转的恰好是 27 张实机主界面帧（0 误报），dock 命中仅 1 张实机 dock 帧。待 rc.25 发版后实机复验。
+      - [x] 版本 `1.0.0-rc.25`（`Cargo.toml` + `Cargo.lock`）、`CHANGELOG.md` rc.25 条目、单测更新；CI 结果待推送后确认。
+      - [ ] rc.25 发版后实机复验：从主界面（或公告页）点击开始盘点，应走 主界面→菜单→编队→灵基一览 并完成盘点；顺便复验从公告页 → 关公告/进编制 → 灵基一览。
   - **rc.21 发布**：main `e60b17a` 两套 CI（Linux Core 49525085883 / Windows 49525086036）success；tag `v1.0.0-rc.21` Release run 49526663157 success；GitHub Releases 已发布 `ephemeris-v1.0.0-rc.21-windows-x64.zip`（51,137,714 bytes）+ `.sha256`。过程中 CI 抓到并已修复一处 clippy（`chunks_exact_to_as_chunks`，测试代码）。
   - **待本人实机验 rc.21**：[ ] 从公告/子页面发起盘点能自动关多张公告并进入仓库；[ ] 筛选打开后「种类」行直接命中并勾选「仅从者」；[ ] 整库重扫统计 `__unknown__` 比率（对比 rc.18 的 5.4%）。若仍失败，取 `~/.ephemeris/filter_debug/` 与日志 `[filter]`/`[nav]` 行。
   - **环境备忘**：本机未装 Visual Studio C++ Build Tools（无 MSVC `link.exe`），`target/` 无历史产物，`rc.19` 包由 CI 构建；已将 stable 由 1.95.0 更新到 1.100.1（`rc.19` 要求 rustc 1.97）。本人选择**不在本机安装构建组件**，改走 CI 验证。

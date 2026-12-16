@@ -17,6 +17,19 @@
 - **`FEAT-FGO-04..14` 低/高阶维护计划实装（`ephemerisd::fgo_planner` / `ephemeris-cli plan` / `windows-client`）**：将 `fgo-card-enhancer` 与 `fgo-card-seller` 接入实机 SQLite 账本与 `fgo.plan_maintenance` RPC，强制 `FEAT-SAFE-03` 24h 双仓新鲜度门禁与 5★ 礼装白名单合并，自动去重入队二级待办并在「高阶审阅」页支持一键核算与签发 `QuotaToken`。
 - **`FEAT-UI-04` / `FEAT-PLUG-01` 插件策略持久化与 `FEAT-FGO-02` 盘点中段看门狗**：新增 `plugin.{get_config,save_config}` 持久化、桌面端 `.epkg` 插件安装与特征包同步入口；在 `scan_inventory_with_driver` 中新增连续 2 帧确认的盘点中途弹窗中断 fail-closed 守卫。
 
+## [v1.0.0-rc.25] - 2026-12-16
+
+修复 rc.24 实机复验中「从主界面发起盘点在公告页面循环 3 次后停止」：主界面被误判为 `SubPageWithBackButton`，导航反复点「通知」→ 关公告 → 再点「通知」。
+
+### Fixed
+- **主界面识别（`core-vision/src/roi.rs`）**：`has_bottom_right_menu` 原先还要求右下「菜单」胶囊下方 `(1780,1028)` 亮度 < 175；实机主界面该处是明亮背景/横幅（实测 177.2），导致主界面永远进不了 `HubWithMenuButton`，转而命中与「关闭/返回」几何相同的左上「通知」胶囊，被当成子界面。现在只保留三个胶囊亮色探针，并新增「胶囊内有深色标签文字」判定（区域 `x 1700..1861, y 945..1006` 内 luma<110 像素 ≥ 400；实机主界面/编制菜单 1958，公告白页 0）。
+- **底部菜单展开检测（`core-vision/src/roi.rs`）**：`MenuDockOpen` 原先嵌在 `has_bottom_right_menu` 分支内，但菜单展开后右下胶囊变成「关闭」并上移，三个探针全部失效，dock 永远无法识别（实机 dock 帧被判成子界面）。现改为独立检测 `y 770..930` 的白色菱格列投影（≥5 个 150–300px 白块且含 `x≈457` 的「编队」块），返回 `formation_x` 与 `formation_y=894`（实机点 (457,894) 可进入编制菜单）。
+- **单测**：`classifies_fgo_ui_screen_states` 的 `HubWithMenuButton` / `MenuDockOpen` 段按实机几何重写（含空白胶囊、<5 块的反正例）。
+
+### 备注
+- 离线回归：177 张历史/实时帧（`_nav_dbg`、`live_preview`、`audit_snapshots`、`filter_debug`、`_cc_pages`）中，hub 判定翻转的恰好是 27 张实机主界面帧，dock 仅命中 1 张实机 dock 帧，无误报。
+- 未改动 `FEAT-SAFE-02` 及任何匹配门槛。
+
 ## [v1.0.0-rc.24] - 2026-12-16
 
 修复 rc.23 实测中指令纹章 13 个未识别（16/1718 中占 13 个）。离线用 `ephemeris-cli inspect` 对 60 张 adb 截图逐格复现，成因分两类。

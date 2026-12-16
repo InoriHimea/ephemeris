@@ -505,7 +505,70 @@ pub fn detect_fgo_screen_state(rgba: &[u8], width: u32, height: u32) -> FgoUiScr
         return FgoUiScreenState::Inventory { active_tab };
     }
 
-    // 4. Bottom-right white `菜单` / `关闭` pill (`x=1660..1895, y=935..1015`, calibrated on 01_formation.png)
+    // 3b. Expanded bottom menu dock (`终端 / 编队 / 强化 / 召唤 / 商店 / 好友 / 个人空间`). While the dock is
+    //     open the bottom-right pill turns into `关闭` and moves up to `y≈708`, so the dock must be
+    //     recognised on its own: >= 5 white diamond tiles (each ~200 px wide at `x ≈ 457 + 252 * k`,
+    //     `y ≈ 790..930`), one of them being the `编队` tile (`x ≈ 457`). Calibrated on a live frame
+    //     (tile centres 457/709/967/1210/1462/1756); no other captured screen produced a hit.
+    let dock_tiles = {
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        let mut run_start: Option<u32> = None;
+        for x in 0..width {
+            let mut white = 0u32;
+            for y in 770..930u32 {
+                let p = ((y * width + x) * 4) as usize;
+                if rgba[p] > 205 && rgba[p + 1] > 205 && rgba[p + 2] > 195 {
+                    white += 1;
+                }
+            }
+            if white >= 15 {
+                if run_start.is_none() {
+                    run_start = Some(x);
+                }
+            } else if let Some(s0) = run_start.take() {
+                if let Some(last) = runs.last_mut() {
+                    if s0 - last.1 <= 13 {
+                        last.1 = x - 1;
+                        continue;
+                    }
+                }
+                runs.push((s0, x - 1));
+            }
+        }
+        if let Some(s0) = run_start {
+            let mut merged = false;
+            if let Some(last) = runs.last_mut() {
+                if s0 - last.1 <= 13 {
+                    last.1 = width - 1;
+                    merged = true;
+                }
+            }
+            if !merged {
+                runs.push((s0, width - 1));
+            }
+        }
+        runs.iter()
+            .filter(|&&(a, b)| (150..=300).contains(&(b - a + 1)))
+            .map(|&(a, b)| (a + b) / 2)
+            .collect::<Vec<u32>>()
+    };
+    let dock_formation_x = if dock_tiles.len() >= 5 {
+        dock_tiles.iter().copied().find(|&c| c.abs_diff(457) <= 70)
+    } else {
+        None
+    };
+    if let Some(formation_x) = dock_formation_x {
+        return FgoUiScreenState::MenuDockOpen {
+            formation_x,
+            formation_y: 894,
+        };
+    }
+
+    // 4. Bottom-right white `菜单` pill (`x=1660..1895, y=935..1015`, calibrated on 01_formation.png
+    //    and the live home screen). The pill must carry dark label text: a plain bright region (e.g.
+    //    the white announcement page) has no dark pixels inside it. The former luminance probe under
+    //    the pill (`y=1028 < 175`) rejected the home screen (177.2) because that spot shows the
+    //    changing home background, which made `HubWithMenuButton` unreachable on the home page.
     let is_bright_neutral = |(r, g, b): (f32, f32, f32)| -> bool {
         r > 195.0 && g > 195.0 && b > 190.0 && (r - b).abs() < 35.0 && (r - g).abs() < 25.0
     };
@@ -513,53 +576,21 @@ pub fn detect_fgo_screen_state(rgba: &[u8], width: u32, height: u32) -> FgoUiScr
         && is_bright_neutral(sample_avg_rgb(1780, 955, 6))
         && is_bright_neutral(sample_avg_rgb(1860, 995, 6))
         && {
-            let (br, bg, bb) = sample_avg_rgb(1780, 1028, 5);
-            (0.299 * br + 0.587 * bg + 0.114 * bb) < 175.0
+            let mut dark = 0u32;
+            for y in 945..1006u32 {
+                for x in 1700..1861u32 {
+                    let p = ((y * width + x) * 4) as usize;
+                    let luma = 0.299 * rgba[p] as f32
+                        + 0.587 * rgba[p + 1] as f32
+                        + 0.114 * rgba[p + 2] as f32;
+                    if luma < 110.0 {
+                        dark += 1;
+                    }
+                }
+            }
+            dark >= 400
         };
     if has_bottom_right_menu {
-        // Check if the expanded 6-button bottom Menu Dock (`编队 / 强化 / 召唤 / 商店 / 好友 / 个人空间`)
-        // is open across `x ∈ 30..1620, y ∈ 955..1035`: look for >= 4 separated metallic-blue dock buttons.
-        let mut dock_clusters: Vec<(u32, u32)> = Vec::new();
-        let mut in_btn = false;
-        let mut c0 = 0u32;
-        for x in (30..=1620u32).step_by(4) {
-            let mut blue_hits = 0u32;
-            for &y in &[965u32, 985, 1005, 1025] {
-                let p = ((y * width + x) * 4) as usize;
-                let (r, g, b) = (rgba[p] as i32, rgba[p + 1] as i32, rgba[p + 2] as i32);
-                if b > 110 && (b - r) > 35 && b >= g {
-                    blue_hits += 1;
-                }
-            }
-            let is_dock_blue = blue_hits >= 2;
-            if is_dock_blue && !in_btn {
-                in_btn = true;
-                c0 = x;
-            } else if !is_dock_blue && in_btn {
-                in_btn = false;
-                let w = x.saturating_sub(c0);
-                if (95..=285).contains(&w) {
-                    dock_clusters.push((c0, x.saturating_sub(4)));
-                }
-            }
-        }
-        if in_btn {
-            let w = 1620u32.saturating_sub(c0);
-            if (95..=285).contains(&w) {
-                dock_clusters.push((c0, 1620));
-            }
-        }
-        if dock_clusters.len() >= 4
-            && dock_clusters.first().is_some_and(|&(x0, _)| x0 < 360)
-            && dock_clusters.last().is_some_and(|&(_, x1)| x1 > 1050)
-        {
-            let (fx0, fx1) = dock_clusters[0];
-            let formation_x = ((fx0 + fx1) / 2).clamp(100, 360);
-            return FgoUiScreenState::MenuDockOpen {
-                formation_x,
-                formation_y: 1000,
-            };
-        }
         return FgoUiScreenState::HubWithMenuButton;
     }
 
@@ -1353,27 +1384,46 @@ mod tests {
             FgoUiScreenState::FilterDialog
         );
 
-        // 5. HubWithMenuButton (bottom-right white `菜单` pill)
+        // 5. HubWithMenuButton (bottom-right white `菜单` pill with dark label text). The region
+        //    below the pill stays bright on the live home screen, so only the pill + its dark label
+        //    count; a bright page without dark label text (e.g. the announcement) is not a hub.
         let mut hub = vec![80u8; 1920 * 1080 * 4];
         paint_full(&mut hub, 1665, 940, 225, 70, [230, 232, 234, 255]);
-        paint_full(&mut hub, 1665, 1018, 225, 20, [95, 120, 145, 255]);
+        // Bright region below the pill (live home value luma≈177) must not disqualify the hub.
+        paint_full(&mut hub, 1665, 1018, 225, 20, [180, 176, 186, 255]);
+        paint_full(&mut hub, 1735, 962, 90, 30, [40, 45, 60, 255]);
         assert_eq!(
             detect_fgo_screen_state(&hub, 1920, 1080),
             FgoUiScreenState::HubWithMenuButton
         );
+        let mut blank_pill = hub.clone();
+        paint_full(&mut blank_pill, 1735, 962, 90, 30, [230, 232, 234, 255]);
+        assert_eq!(
+            detect_fgo_screen_state(&blank_pill, 1920, 1080),
+            FgoUiScreenState::Unknown
+        );
 
-        // 6. MenuDockOpen (bottom-right pill + 6 blue dock buttons)
-        let mut dock = hub.clone();
-        for i in 0..6u32 {
-            paint_full(&mut dock, 60 + i * 255, 955, 210, 80, [45, 110, 195, 255]);
+        // 6. MenuDockOpen: 6 white diamond tiles along the bottom (`x ≈ 457 + 252*k`, one of them
+        //    the `编队` tile at `x≈457`). While the dock is open the bottom-right pill is gone.
+        let mut dock = vec![80u8; 1920 * 1080 * 4];
+        for &cx in &[457u32, 709, 955, 1210, 1462, 1716] {
+            paint_full(&mut dock, cx - 100, 800, 200, 100, [235, 235, 230, 255]);
         }
         assert!(matches!(
             detect_fgo_screen_state(&dock, 1920, 1080),
             FgoUiScreenState::MenuDockOpen {
-                formation_x: 155..=175,
-                formation_y: 1000
+                formation_x: 407..=507,
+                formation_y: 894
             }
         ));
+        // Fewer than 5 tiles or no `编队` tile is not a dock.
+        let mut sparse = dock.clone();
+        paint_full(&mut sparse, 709 - 100, 800, 200, 100, [80, 80, 80, 255]);
+        paint_full(&mut sparse, 955 - 100, 800, 200, 100, [80, 80, 80, 255]);
+        assert_eq!(
+            detect_fgo_screen_state(&sparse, 1920, 1080),
+            FgoUiScreenState::Unknown
+        );
 
         // 7. SubPageWithBackButton (top-left `< 关闭` pill)
         let mut sub = vec![80u8; 1920 * 1080 * 4];
