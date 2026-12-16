@@ -77,7 +77,9 @@
       - B. 末页空格（5 格）：最后一行只有 1 张卡，其余格是纯背景；现有「空格跳过」判定 `is_empty_fgo_grid_slot` 要求三通道标准差最大值 < 20，实测空格为 20.5–34.9，未通过 → 空格被送去识别并记为 `__unknown__`。
     - [x] 修复 A（pack.rs）：`build_ephpack` 对 `cc:` 图标先用 `flatten_alpha_over(COMMAND_CODE_BACKDROP_RGB=[83,113,138])` 合成到卡底再取特征；含单测。离线验证（Python 复刻同一算法）：50 页 540 格，原 517 个命中零变化，原 23 个未知中 22 个在原门槛下命中（0.91–0.98），1 个（「纹章：死尸」靠「纹章：人类」，余量 0.118<0.13）保持未知。
     - [x] 修复 B（live_runner.rs）：`is_empty_fgo_grid_slot` 的 max_std 阈值 20→40（真实卡最低 43.8），其余条件不变；加单测 `empty_grid_slot_detection_tolerates_background_texture_but_not_cards`。
-    - [ ] rc.24 CI 验证 + 发版 + 实机复验（含下载 rc.24 包后用 `ephemeris-cli inspect` 对 `_cc_pages` 60 张复跑核对）。
+    - [x] rc.24 CI（main `cb0b887`）：Linux Core 49713108548 / Windows 49713108353 均 success（前两次因测试代码 clippy 失败：`chunks_exact_mut` 常量块、`items_after_test_module`、`is_multiple_of`、`useless_vec`，已修）。
+    - [ ] 待本人决定：远程 main 上 `3bb37a7`/`ee93720`/`c0128c7`（作者 Ephemeris Architect，约 9000 行：auto_lock 加锁写操作、脚本引擎、多账号、Cron）会随 rc.24 一起发出；未经本人确认前**不推 tag `v1.0.0-rc.24`**。
+    - [ ] 发版后：下载 rc.24 包，用 `ephemeris-cli inspect` 对 `~/.ephemeris/_cc_pages` 60 张复跑，要求 22 个原未知格命中、517 个原命中零变化；再请本人实机复验（从「游戏公告」页启动）。
       - [ ] 礼装 `ce:9404470` 锁定态两轮不一致（rc.21 未锁、rc.23 锁定）：索引 672，余量 0.29/0.22；原因未查。
       - [ ] 任意页面启动：本次仍从仓库类页面（保管室）出发，从「游戏公告」页启动的连发公告关闭仍未实测。
       - [ ] 3 轮一致性：已 2 轮（rc.21、rc.23）逐格一致；还差 1 轮。
