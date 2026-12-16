@@ -124,7 +124,32 @@ jobs:
       - name: Package downloadable ZIP archive & SHA-256 checksum
         shell: pwsh
         run: |
-          $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0,7))" }
+          $inWorkspacePkg = $false
+          $cargoVerRaw = $null
+          foreach ($line in (Get-Content -Path Cargo.toml)) {
+            if ($line -match '^\s*\[(.+)\]\s*$') {
+              $inWorkspacePkg = ($Matches[1].Trim() -eq 'workspace.package')
+              continue
+            }
+            if ($inWorkspacePkg -and $line -match '^\s*version\s*=\s*"([^"]+)"') {
+              $cargoVerRaw = $Matches[1].Trim()
+              break
+            }
+          }
+          if ([string]::IsNullOrWhiteSpace($cargoVerRaw)) {
+            throw "Failed to parse [workspace.package] version from Cargo.toml"
+          }
+          $cargoVer = "v$cargoVerRaw"
+          $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { $cargoVer }
+          $shortSha = $env:GITHUB_SHA.Substring(0,7)
+          @(
+            "version=$ver"
+            "cargo_version=$cargoVer"
+            "commit=$env:GITHUB_SHA"
+            "short_commit=$shortSha"
+            "ref=$env:GITHUB_REF"
+            "built_at_utc=$((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))"
+          ) | Out-File -Encoding utf8 dist/windows-x64/BUILD_INFO.txt
           $zipPath = "dist/ephemeris-$ver-windows-x64.zip"
           Compress-Archive -Path dist/windows-x64/* -DestinationPath $zipPath -Force
           $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
@@ -137,7 +162,7 @@ jobs:
       - name: Upload Windows x64 Downloadable Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ephemeris-windows-x64
+          name: ephemeris-${{ steps.pkg.outputs.version }}-windows-x64
           path: |
             ${{ steps.pkg.outputs.zip_path }}
             ${{ steps.pkg.outputs.sha_path }}
@@ -147,7 +172,8 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
         uses: softprops/action-gh-release@v2
         with:
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          tag_name: ${{ steps.pkg.outputs.version }}
+          prerelease: ${{ contains(steps.pkg.outputs.version, '-') }}
           files: |
             ${{ steps.pkg.outputs.zip_path }}
             ${{ steps.pkg.outputs.sha_path }}
