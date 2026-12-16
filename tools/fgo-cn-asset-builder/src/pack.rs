@@ -47,6 +47,32 @@ pub struct UnpackedEphpack {
 /// Thumbnail side length in pixels (native `128x128` HD JPEG @ quality 88, matching FGO raw faces).
 pub const THUMB_SIZE_PX: u32 = 128;
 
+/// Mean in-game card backdrop colour seen through the transparent area of a Command Code icon.
+///
+/// Atlas Academy Command Code PNGs are `128x128` RGBA with roughly 25–58 % fully transparent
+/// pixels whose RGB is ~black. In-game those pixels show the blue-grey card backdrop, so features
+/// extracted from the raw RGB (alpha ignored) sit far from what a live card produces: medallion
+/// style codes scored only 0.73–0.86 against their own live cards. Measured over 59 matched live
+/// cells (rc.23 adb capture): mean `(83, 113, 138)`, `(98, 130, 158)` in the top row down to
+/// `(73, 94, 119)` in the bottom row.
+pub const COMMAND_CODE_BACKDROP_RGB: [u8; 3] = [83, 113, 138];
+
+/// Composites straight-alpha RGBA pixels over `backdrop` in place and makes them fully opaque.
+/// Fully opaque pixels are left untouched, so opaque art is a no-op.
+pub fn flatten_alpha_over(rgba: &mut [u8], backdrop: [u8; 3]) {
+    for px in rgba.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a == 255 {
+            continue;
+        }
+        for (channel, bg) in px[..3].iter_mut().zip(backdrop) {
+            let blended = (*channel as u32 * a + bg as u32 * (255 - a) + 127) / 255;
+            *channel = blended as u8;
+        }
+        px[3] = 255;
+    }
+}
+
 /// Builds a `.ephpack` (`zstd` compressed tar) from normalized catalog entries, optional icon PNG
 /// directory (`<asset_id_sanitized>.png` or `<numeric_id>.png`), and optional templates map.
 pub fn build_ephpack(
@@ -84,7 +110,11 @@ pub fn build_ephpack(
                     thumbs.insert(fname, jpg);
                 }
             }
-            for (rgba, w, h) in icons {
+            let is_command_code = entry.asset_id.starts_with("cc:");
+            for (mut rgba, w, h) in icons {
+                if is_command_code {
+                    flatten_alpha_over(&mut rgba, COMMAND_CODE_BACKDROP_RGB);
+                }
                 let phash = compute_center_dhash64(&rgba, w, h)?;
                 let vec = extract_center_embedding_128(&rgba, w, h)?;
                 records.push(FeatureRecord {
@@ -304,6 +334,30 @@ fn append_tar_bytes<W: std::io::Write>(
 pub fn sha256_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
     digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flatten_alpha_over_blends_transparent_pixels_and_keeps_opaque_ones() {
+        let backdrop = [100u8, 120, 140];
+        // opaque, fully transparent (black RGB like Atlas icons), half transparent
+        let mut px = vec![
+            10, 20, 30, 255, //
+            0, 0, 0, 0, //
+            200, 100, 0, 128,
+        ];
+        flatten_alpha_over(&mut px, backdrop);
+        assert_eq!(&px[0..4], &[10, 20, 30, 255]);
+        assert_eq!(&px[4..8], &[100, 120, 140, 255]);
+        assert_eq!(px[11], 255);
+        // 200*128 + 100*127 over 255 => ~150; 100*128 + 120*127 => ~110; 0*128 + 140*127 => ~70
+        assert!((px[8] as i32 - 150).abs() <= 1, "r={}", px[8]);
+        assert!((px[9] as i32 - 110).abs() <= 1, "g={}", px[9]);
+        assert!((px[10] as i32 - 70).abs() <= 1, "b={}", px[10]);
+    }
 }
 
 fn sha256_u64(data: &[u8]) -> u64 {

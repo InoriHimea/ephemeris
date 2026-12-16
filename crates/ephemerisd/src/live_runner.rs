@@ -585,8 +585,11 @@ fn is_empty_fgo_grid_slot(rgba_128x140: &[u8]) -> bool {
     let std_b = (sum_sq[2] / n - mb * mb).max(0.0).sqrt();
     let max_std = std_r.max(std_g).max(std_b);
     let bright_ratio = bright_px as f64 / n;
-    // Empty FGO slot: smooth dark/slate blue background with no bright card border or artwork
-    max_std < 20.0 && bright_ratio < 0.02 && mb + 8.0 >= mr && mr < 120.0
+    // Empty FGO slot: dark/slate blue translucent background with no bright card border or artwork.
+    // The list background carries faint light-ray texture, so live empty slots measure
+    // `max_std` 20.5–34.9 (rc.23 command-code tail page); every real card seen so far
+    // (matched or unknown) measures >= 43.8 and has bright (>175 luma) pixels.
+    max_std < 40.0 && bright_ratio < 0.02 && mb + 8.0 >= mr && mr < 120.0
 }
 
 fn analyze_rgba_frame(
@@ -3829,6 +3832,39 @@ mod tests {
             .starts_with('\u{FEFF}'));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn empty_grid_slot_detection_tolerates_background_texture_but_not_cards() {
+        let build = |f: &dyn Fn(u32, u32) -> [u8; 3]| -> Vec<u8> {
+            let mut v = Vec::with_capacity((CARD_NORM_WIDTH * CARD_NORM_HEIGHT * 4) as usize);
+            for y in 0..CARD_NORM_HEIGHT {
+                for x in 0..CARD_NORM_WIDTH {
+                    let [r, g, b] = f(x, y);
+                    v.extend_from_slice(&[r, g, b, 255]);
+                }
+            }
+            v
+        };
+        // Textured slate-blue background (live empty slots measured max channel std 20.5–34.9).
+        let texture = |x: u32, y: u32| -> [u8; 3] {
+            let n = ((x * 37 + y * 91) % 101) as i32 - 50; // uniform in [-50, 50], std ~29
+            [
+                (45 + n).clamp(0, 255) as u8,
+                (75 + n).clamp(0, 255) as u8,
+                (95 + n).clamp(0, 255) as u8,
+            ]
+        };
+        assert!(is_empty_fgo_grid_slot(&build(&texture)));
+        // Card-like content: bright border + high-contrast artwork must never count as empty.
+        let card = |x: u32, y: u32| -> [u8; 3] {
+            if (x / 8 + y / 8) % 2 == 0 {
+                [230, 230, 235]
+            } else {
+                [20, 25, 40]
+            }
+        };
+        assert!(!is_empty_fgo_grid_slot(&build(&card)));
     }
 
     #[test]
