@@ -402,6 +402,10 @@ pub enum FgoUiScreenState {
     ModalWithTopRightClose,
     /// Dark scene-fade or loading transition frame (must wait for settle, never tap or scan).
     LoadingTransition,
+    /// `灵基变还` (servant / craft-essence return shop). It reuses the warehouse tabs and grid, but a
+    /// tap on a card there SELECTS it for return and `决定` sells it, so it must never be treated as a
+    /// warehouse: scanning and auto-lock stay fail-closed and only the top-left `关闭` is ever tapped.
+    ReturnShop,
     Unknown,
 }
 
@@ -453,6 +457,15 @@ pub fn detect_fgo_screen_state(rgba: &[u8], width: u32, height: u32) -> FgoUiScr
     });
     if formation_bars_white {
         return FgoUiScreenState::FormationMenu;
+    }
+
+    // 2b. Return shop (`灵基变还`): shares the warehouse tab bar, so it must be recognised BEFORE the
+    //     warehouse checks. Three independent probes on the right-hand reward panel / left sidebar,
+    //     calibrated on 3 live frames (0.53 / 0.77 / 0.52) with 0 hits over 443 other captured frames:
+    //     the dark-crimson `清除全部选择` button, the dark `获得量子 / 魔力棱镜` boxes below it, and the
+    //     warm orange `选择对象` sidebar button.
+    if is_return_shop_screen(rgba, width, height) {
+        return FgoUiScreenState::ReturnShop;
     }
 
     // 3. Warehouse screens (`灵基一览` vs `灵基保管室`): check top-left tab colors
@@ -661,6 +674,39 @@ pub fn detect_fgo_screen_state(rgba: &[u8], width: u32, height: u32) -> FgoUiScr
     }
 
     FgoUiScreenState::Unknown
+}
+
+/// `true` on the `灵基变还` screen (see [`FgoUiScreenState::ReturnShop`]) on a canonical `1920x1080`
+/// RGBA frame.
+fn is_return_shop_screen(rgba: &[u8], width: u32, height: u32) -> bool {
+    let ratio = |x0: u32, x1: u32, y0: u32, y1: u32, pred: &dyn Fn(f32, f32, f32) -> bool| -> f32 {
+        let mut hit = 0u32;
+        let mut total = 0u32;
+        for y in y0..y1.min(height) {
+            for x in x0..x1.min(width) {
+                let p = ((y * width + x) * 4) as usize;
+                if pred(rgba[p] as f32, rgba[p + 1] as f32, rgba[p + 2] as f32) {
+                    hit += 1;
+                }
+                total += 1;
+            }
+        }
+        hit as f32 / total.max(1) as f32
+    };
+    let crimson = ratio(1600, 1860, 305, 400, &|r, g, b| {
+        r > 45.0 && r < 160.0 && g < 60.0 && r - g > 35.0 && r - b > 15.0
+    });
+    if crimson < 0.30 {
+        return false;
+    }
+    let dark_panel = ratio(1580, 1880, 455, 620, &|r, g, b| {
+        0.299 * r + 0.587 * g + 0.114 * b < 60.0
+    });
+    if dark_panel < 0.55 {
+        return false;
+    }
+    let warm_sidebar = ratio(10, 80, 300, 420, &|r, _g, b| r - b > 60.0);
+    warm_sidebar >= 0.30
 }
 
 /// Dynamically locates the vertical center `y` of a full-height 3-button row (`x = 641, 960, 1278`
@@ -1454,6 +1500,38 @@ mod tests {
         assert_eq!(
             detect_fgo_screen_state(&bright, 1920, 1080),
             FgoUiScreenState::Unknown
+        );
+
+        // 7c. ReturnShop (`灵基变还`): warehouse-like tab bar PLUS crimson `清除全部选择` button, dark
+        //     reward boxes and warm `选择对象` sidebar. It must win over `Inventory` and must not
+        //     trigger on the plain warehouse.
+        let mut shop = vec![40u8; 1920 * 1080 * 4];
+        paint_full(&mut shop, 60, 145, 180, 30, [40, 120, 190, 255]);
+        paint_full(&mut shop, 340, 145, 180, 30, [230, 130, 40, 255]);
+        paint_full(&mut shop, 620, 145, 180, 30, [40, 120, 190, 255]);
+        assert_eq!(
+            detect_fgo_screen_state(&shop, 1920, 1080),
+            FgoUiScreenState::Inventory { active_tab: 1 }
+        );
+        paint_full(&mut shop, 1620, 310, 230, 85, [68, 6, 8, 255]);
+        paint_full(&mut shop, 1580, 455, 300, 165, [20, 28, 45, 255]);
+        paint_full(&mut shop, 10, 300, 70, 120, [220, 155, 120, 255]);
+        assert_eq!(
+            detect_fgo_screen_state(&shop, 1920, 1080),
+            FgoUiScreenState::ReturnShop
+        );
+        // Missing any one of the three probes falls back to the plain warehouse.
+        let mut no_button = shop.clone();
+        paint_full(&mut no_button, 1620, 310, 230, 85, [40, 40, 40, 255]);
+        assert_eq!(
+            detect_fgo_screen_state(&no_button, 1920, 1080),
+            FgoUiScreenState::Inventory { active_tab: 1 }
+        );
+        let mut no_sidebar = shop.clone();
+        paint_full(&mut no_sidebar, 10, 300, 70, 120, [40, 40, 40, 255]);
+        assert_eq!(
+            detect_fgo_screen_state(&no_sidebar, 1920, 1080),
+            FgoUiScreenState::Inventory { active_tab: 1 }
         );
 
         // 8. LoadingTransition (dark fade screen)

@@ -462,6 +462,7 @@ fn format_fgo_screen_state_label(state: FgoUiScreenState) -> String {
         FgoUiScreenState::SubPageWithBackButton => "子界面（含返回按钮）".to_owned(),
         FgoUiScreenState::ModalWithTopRightClose => "全屏弹层（右上角关闭）".to_owned(),
         FgoUiScreenState::LoadingTransition => "场景切换/加载过渡中".to_owned(),
+        FgoUiScreenState::ReturnShop => "灵基变还（售出页，只读保护）".to_owned(),
         FgoUiScreenState::Unknown => "通用/未知界面".to_owned(),
     }
 }
@@ -616,6 +617,7 @@ fn analyze_rgba_frame(
             | FgoUiScreenState::SubPageWithBackButton
             | FgoUiScreenState::ModalWithTopRightClose
             | FgoUiScreenState::LoadingTransition
+            | FgoUiScreenState::ReturnShop
     ) {
         let mut anchors: Vec<InspectedCellSummary> = Vec::new();
         let mut overlay = render_overlay.then(|| norm.clone());
@@ -1670,7 +1672,9 @@ where
                 driver.tap(PT_TOP_RIGHT_CLOSE, tap_hold).await?;
                 wait_until_state_changes(state).await?;
             }
-            FgoUiScreenState::SubPageWithBackButton => {
+            // `灵基变还` looks like a warehouse but a card tap there selects it for sale: only ever
+            // tap its top-left `关闭`, exactly like any other sub-page.
+            FgoUiScreenState::SubPageWithBackButton | FgoUiScreenState::ReturnShop => {
                 if back_taps < 4 {
                     back_taps += 1;
                     on_progress(format!("nav:返回上级界面 ({back_taps}/4)"), 1);
@@ -2432,6 +2436,14 @@ where
             continue;
         }
         loading_wait_retries = 0;
+        // Never scan (or swipe on) the return shop: its grid is a sell list, not a warehouse.
+        if matches!(curr_screen, FgoUiScreenState::ReturnShop) {
+            log_error(
+                "scan",
+                "当前画面是「灵基变还」售出页，拒绝盘点/滑动（未扫描、未写入账本）；请先关闭该页面",
+            );
+            anyhow::bail!("scan refused on the 灵基变还 return shop screen");
+        }
         if matches!(curr_screen, FgoUiScreenState::FilterDialog) {
             filter_dismiss_retries += 1;
             if filter_dismiss_retries > 2 {
@@ -2493,6 +2505,7 @@ where
                         | FgoUiScreenState::FormationMenu
                         | FgoUiScreenState::HubWithMenuButton
                         | FgoUiScreenState::MenuDockOpen { .. }
+                        | FgoUiScreenState::ReturnShop
                 )
             };
             if is_mid_interruption(mid_state) {

@@ -17,6 +17,20 @@
 - **`FEAT-FGO-04..14` 低/高阶维护计划实装（`ephemerisd::fgo_planner` / `ephemeris-cli plan` / `windows-client`）**：将 `fgo-card-enhancer` 与 `fgo-card-seller` 接入实机 SQLite 账本与 `fgo.plan_maintenance` RPC，强制 `FEAT-SAFE-03` 24h 双仓新鲜度门禁与 5★ 礼装白名单合并，自动去重入队二级待办并在「高阶审阅」页支持一键核算与签发 `QuotaToken`。
 - **`FEAT-UI-04` / `FEAT-PLUG-01` 插件策略持久化与 `FEAT-FGO-02` 盘点中段看门狗**：新增 `plugin.{get_config,save_config}` 持久化、桌面端 `.epkg` 插件安装与特征包同步入口；在 `scan_inventory_with_driver` 中新增连续 2 帧确认的盘点中途弹窗中断 fail-closed 守卫。
 
+## [v1.0.0-rc.27] - 2026-12-16
+
+安全加固：新增「灵基变还」售出页识别，盘点与自动加锁在该页一律 fail-closed。
+
+### Fixed
+- **`灵基变还` 被误判为仓库（`core-vision/src/roi.rs`）**：该页与灵基一览共用页签栏和卡片网格，旧版把它判成 `灵基一览 · 礼装`，并按 6 列切格（实为 5 列、右侧有奖励面板）。该页点卡片是「选择出售」、`决定` 即售出，若在此页执行盘点滑动或 `auto_lock` 的点卡，存在误选卡片的风险。
+  - 新增 `FgoUiScreenState::ReturnShop`，用右侧深红色 `清除全部选择` 按钮 + 下方深色奖励框 + 左侧暖色 `选择对象` 三个独立探针判定；3 张实机帧命中（0.53 / 0.77 / 0.52），其余 443 张已采集画面 0 误报。
+  - 盘点（含单页模式）检测到该页直接报错中止，不切格、不滑动、不写账本；盘点中途出现按「中途打断」fail-closed 中止；`auto_lock` 同样中止；自动导航在该页只会点左上角「关闭」。
+  - 新增单测覆盖正例、缺任一探针的反例以及与 `Inventory` 的优先级。
+
+### Notes
+- 这是「用灵基变还页做锁定态自动比对」的第一步（先保证安全）。逐卡比对本身尚未实现：设计与取证记录见 `TODO.md` 与 `feature.md`。
+- 未改动 `FEAT-SAFE-02` 阈值及任何匹配阈值。
+
 ## [v1.0.0-rc.26] - 2026-12-16
 
 修复 rc.25 实机反馈的「未锁定卡牌也被标记为锁定」：盘点的锁定判定改为只看卡框左缘外侧的真实挂锁图标。

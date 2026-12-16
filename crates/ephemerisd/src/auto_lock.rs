@@ -335,6 +335,7 @@ where
             FgoUiScreenState::ModalWithTopRightClose
                 | FgoUiScreenState::FilterDialog
                 | FgoUiScreenState::FormationMenu
+                | FgoUiScreenState::ReturnShop
         ) {
             log_warn(
                 "auto_lock",
