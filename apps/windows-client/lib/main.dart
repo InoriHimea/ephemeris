@@ -106,6 +106,43 @@ class _EphemerisShellState extends State<EphemerisShell> {
               appBar: AppBar(
                 title: const Text('Ephemeris（星历）'),
                 actions: [
+                  if (_daemon.connected)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          DropdownButton<String>(
+                            value: _daemon.accountProfiles.any((a) =>
+                                    a.accountProfileId ==
+                                    _daemon.activeAccountId)
+                                ? _daemon.activeAccountId
+                                : null,
+                            hint: Text(_daemon.activeAccountId),
+                            underline: const SizedBox.shrink(),
+                            items: _daemon.accountProfiles
+                                .map((a) => DropdownMenuItem<String>(
+                                      value: a.accountProfileId,
+                                      child: Text(
+                                        '账号: ${a.displayName} (${a.accountProfileId})',
+                                        style: const TextStyle(fontSize: 12),
+                                      ),
+                                    ))
+                                .toList(),
+                            onChanged: (v) {
+                              if (v != null) _daemon.selectAccount(v);
+                            },
+                          ),
+                          IconButton(
+                            tooltip: '管理多账号档案 (FEAT-CORE-03)',
+                            icon: const Icon(Icons.manage_accounts_outlined,
+                                size: 20),
+                            onPressed: () =>
+                                _showAccountManagerDialog(context),
+                          ),
+                        ],
+                      ),
+                    ),
                   Padding(
                     padding: const EdgeInsets.only(right: 8),
                     child: ActionChip(
@@ -464,5 +501,143 @@ class _EphemerisShellState extends State<EphemerisShell> {
     } finally {
       _exitDialogOpen = false;
     }
+  }
+
+  Future<void> _showAccountManagerDialog(BuildContext context) async {
+    final idCtrl = TextEditingController();
+    final nameCtrl = TextEditingController();
+    final deviceCtrl = TextEditingController(
+      text: _daemon.selectedDeviceUri ?? 'mumu12://0',
+    );
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AnimatedBuilder(
+        animation: _daemon,
+        builder: (ctx, _) => AlertDialog(
+          title: const Text('多账号与设备档案管理 (FEAT-CORE-03)'),
+          content: SizedBox(
+            width: 520,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  '每个账号档案拥有完全物理隔离的 SQLite 仓库快照、插件策略、保留水位与审计日志。',
+                  style: TextStyle(fontSize: 12, color: Colors.blueGrey),
+                ),
+                const SizedBox(height: 10),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 200),
+                  child: ListView.separated(
+                    shrinkWrap: true,
+                    itemCount: _daemon.accountProfiles.length,
+                    separatorBuilder: (_, __) => const Divider(height: 1),
+                    itemBuilder: (_, idx) {
+                      final acc = _daemon.accountProfiles[idx];
+                      final active =
+                          acc.accountProfileId == _daemon.activeAccountId;
+                      return ListTile(
+                        dense: true,
+                        leading: Icon(
+                          active
+                              ? Icons.radio_button_checked
+                              : Icons.radio_button_off,
+                          color: active ? Colors.indigo : Colors.grey,
+                        ),
+                        title: Text(
+                            '${acc.displayName} (${acc.accountProfileId})'),
+                        subtitle:
+                            Text('${acc.gameId} · ${acc.deviceUri}'),
+                        trailing: acc.accountProfileId == 'acc-main'
+                            ? const Chip(
+                                label:
+                                    Text('默认', style: TextStyle(fontSize: 10)),
+                                visualDensity: VisualDensity.compact,
+                              )
+                            : IconButton(
+                                tooltip: '删除该账号及隔离数据',
+                                icon: const Icon(Icons.delete_outline,
+                                    size: 18),
+                                onPressed: () => _daemon
+                                    .deleteAccount(acc.accountProfileId),
+                              ),
+                        onTap: () =>
+                            _daemon.selectAccount(acc.accountProfileId),
+                      );
+                    },
+                  ),
+                ),
+                const Divider(),
+                const Text('新增 / 更新账号档案',
+                    style: TextStyle(fontWeight: FontWeight.bold)),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: idCtrl,
+                        decoration: const InputDecoration(
+                          labelText: '账号 ID (如 acc-sub1)',
+                          isDense: true,
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: TextField(
+                        controller: nameCtrl,
+                        decoration: const InputDecoration(
+                          labelText: '显示名称 (如 B服小号)',
+                          isDense: true,
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: deviceCtrl,
+                  decoration: const InputDecoration(
+                    labelText:
+                        '默认绑定设备 URI (如 mumu12://1 或 adb://192.168.1.42:5555)',
+                    isDense: true,
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('关闭'),
+            ),
+            FilledButton.icon(
+              onPressed: () async {
+                final id = idCtrl.text.trim();
+                if (id.isEmpty) return;
+                await _daemon.upsertAccount(
+                  id: id,
+                  displayName: nameCtrl.text.trim().isEmpty
+                      ? id
+                      : nameCtrl.text.trim(),
+                  deviceUri: deviceCtrl.text.trim(),
+                );
+                idCtrl.clear();
+                nameCtrl.clear();
+              },
+              icon: const Icon(Icons.add),
+              label: const Text('保存并切换'),
+            ),
+          ],
+        ),
+      ),
+    );
+    idCtrl.dispose();
+    nameCtrl.dispose();
+    deviceCtrl.dispose();
   }
 }

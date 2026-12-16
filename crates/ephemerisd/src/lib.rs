@@ -4,6 +4,7 @@ pub mod ai_assistant;
 pub mod assets_updater;
 pub mod auto_lock;
 pub mod cron;
+pub mod fgo_planner;
 pub mod live_runner;
 pub mod notify;
 pub mod runtime_log;

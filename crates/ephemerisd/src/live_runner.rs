@@ -2469,6 +2469,57 @@ where
             continue;
         }
         filter_dismiss_retries = 0;
+        // Mid-scan popup / Bilibili SDK / unexpected navigation watchdog (`FEAT-FGO-02`):
+        // Requires 2 consecutive confirmations (~350ms apart) so transient 1-frame animations
+        // never false-trigger, while persistent mid-scan overlays fail-closed without committing
+        // a truncated/corrupted warehouse snapshot.
+        if page_idx > 0 {
+            let mid_state = detect_fgo_screen_state(
+                &analyzed.norm_frame.data,
+                analyzed.norm_frame.width,
+                analyzed.norm_frame.height,
+            );
+            let is_mid_interruption = |st: FgoUiScreenState| {
+                matches!(
+                    st,
+                    FgoUiScreenState::ModalWithTopRightClose
+                        | FgoUiScreenState::FormationMenu
+                        | FgoUiScreenState::HubWithMenuButton
+                        | FgoUiScreenState::MenuDockOpen { .. }
+                )
+            };
+            if is_mid_interruption(mid_state) {
+                if wait_for_settle {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                }
+                if let Ok(recheck_raw) = driver.capture_rgba_frame().await {
+                    if let Ok(recheck_cal) = ViewportCalibrator::calibrate_frame(&recheck_raw) {
+                        if let Ok(recheck_norm) = ViewportCalibrator::normalize_frame_to_1080p(
+                            &recheck_raw,
+                            &recheck_cal.transform,
+                        ) {
+                            let st2 = detect_fgo_screen_state(
+                                &recheck_norm.data,
+                                recheck_norm.width,
+                                recheck_norm.height,
+                            );
+                            if is_mid_interruption(st2) {
+                                log_error(
+                                    "scan",
+                                    format!(
+                                        "第 {} 页盘点中途检测到非仓库/弹层中断（{mid_state:?} -> {st2:?}），按 fail-closed 安全中止且不写残缺快照",
+                                        page_idx + 1
+                                    ),
+                                );
+                                anyhow::bail!(
+                                    "盘点中途被弹窗或界面跳转中断（{st2:?}），已安全中止且未写入残缺账本"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // An in-game filter that matches nothing replaces the grid with a centered
         // `没有符合设定条件的对象。` notice; record the stage as empty instead of segmenting the
         // bare background into phantom cells.
@@ -3787,5 +3838,78 @@ mod tests {
             "梅尔特莉莉丝"
         );
         assert_eq!(localize_cn_display_name("svt:603700", "迦摩"), "迦摩");
+    }
+
+    #[tokio::test]
+    async fn mid_scan_watchdog_aborts_fail_closed_on_persistent_modal_without_writing_ledger() {
+        let tmp =
+            std::env::temp_dir().join(format!("ephemeris-mid-watchdog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Build a synthetic top-right-X modal popup frame (`ModalWithTopRightClose`)
+        let mut modal = RgbaFrame::solid(1920, 1080, [80, 80, 80, 255], 10);
+        let paint_full = |buf: &mut [u8], x0: u32, y0: u32, w: u32, h: u32, rgba: [u8; 4]| {
+            for y in y0..(y0 + h).min(1080) {
+                for x in x0..(x0 + w).min(1920) {
+                    let p = ((y * 1920 + x) * 4) as usize;
+                    buf[p..p + 4].copy_from_slice(&rgba);
+                }
+            }
+        };
+        paint_full(&mut modal.data, 0, 0, 1920, 104, [34, 34, 31, 255]);
+        paint_full(&mut modal.data, 1806, 2, 104, 102, [12, 38, 51, 255]);
+        paint_full(&mut modal.data, 1840, 24, 36, 56, [246, 246, 242, 255]);
+        paint_full(&mut modal.data, 1852, 42, 12, 20, [12, 38, 51, 255]);
+
+        // Page 0: normal card grid; Page 1 & recheck: persistent popup modal
+        let frames = vec![make_card_grid_frame(0), modal.clone(), modal];
+        let driver =
+            MockReplayDriver::from_frames("mock://watchdog", "Mock Watchdog", frames, true)
+                .unwrap();
+        let ledger = LedgerStore::open_in_memory(&tmp).unwrap();
+        let acc = AccountProfileId::new("acc-wd");
+        let params = InventoryScanParams {
+            account_profile_id: acc.clone(),
+            game_id: "game-fgo-cn".to_owned(),
+            device_uri: "mock://watchdog".to_owned(),
+            container_id: "inventory".to_owned(),
+            asset_category: "servant".to_owned(),
+            max_pages: 5,
+            single_page: false,
+            skip_materials: true,
+            auto_navigate: false,
+            apply_in_game_filter: false,
+            auto_detect_capacity: false,
+            fallback_capacity_limit: 1000,
+            overflow_allowance: 100,
+            safety_margin_pages: 20,
+            pack_path: None,
+            output_json_path: None,
+            output_csv_path: None,
+            overlay_output_path: None,
+        };
+
+        let res = scan_inventory_with_driver(
+            &driver,
+            "mock_replay".to_owned(),
+            None,
+            &params,
+            &ledger,
+            None,
+            false,
+            |_, _| {},
+            |_| {},
+        )
+        .await;
+        assert!(res.is_err(), "persistent mid-scan modal must abort scan");
+        // Verify ZERO partial snapshot rows were written to SQLite ledger
+        let saved = ledger.query_latest_assets(&acc, "inventory", None).unwrap();
+        assert!(
+            saved.is_empty(),
+            "aborted mid-scan must not commit partial snapshot"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

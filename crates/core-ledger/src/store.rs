@@ -171,6 +171,50 @@ impl LedgerStore {
         Ok(rows)
     }
 
+    pub fn delete_account_profile(
+        &self,
+        account_profile_id: &AccountProfileId,
+    ) -> Result<bool, LedgerError> {
+        let mut conn = self.conn.lock().expect("poisoned ledger mutex");
+        let tx = conn.transaction()?;
+        let aid = account_profile_id.as_str();
+        // Clean dependent rows safely (foreign keys are ON)
+        tx.execute(
+            "DELETE FROM assets WHERE account_profile_id = ?1",
+            params![aid],
+        )?;
+        tx.execute(
+            "DELETE FROM warehouse_snapshots WHERE account_profile_id = ?1",
+            params![aid],
+        )?;
+        tx.execute(
+            "DELETE FROM retention_policies WHERE account_profile_id = ?1",
+            params![aid],
+        )?;
+        tx.execute(
+            "DELETE FROM quota_tokens WHERE account_profile_id = ?1",
+            params![aid],
+        )?;
+        tx.execute(
+            "DELETE FROM pending_high_tier_actions WHERE account_profile_id = ?1",
+            params![aid],
+        )?;
+        tx.execute(
+            "DELETE FROM cron_schedules WHERE account_profile_id = ?1",
+            params![aid],
+        )?;
+        tx.execute(
+            "DELETE FROM audit_logs WHERE account_profile_id = ?1",
+            params![aid],
+        )?;
+        let changed = tx.execute(
+            "DELETE FROM account_profiles WHERE account_profile_id = ?1",
+            params![aid],
+        )?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
     // ========================================================================
     // 2. Static Asset Catalog (.ephpack catalog.json importer)
     // ========================================================================
@@ -1327,6 +1371,62 @@ impl LedgerStore {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn get_cron_schedule(
+        &self,
+        schedule_id: &str,
+    ) -> Result<Option<CronSchedule>, LedgerError> {
+        let conn = self.conn.lock().expect("poisoned ledger mutex");
+        let row = conn
+            .query_row(
+                "SELECT schedule_id, account_profile_id, cron_expr, timezone, plugin_pipeline,
+                        enabled, last_run_at, last_status, next_run_at
+                 FROM cron_schedules WHERE schedule_id = ?1",
+                params![schedule_id],
+                |r| {
+                    let pipe_str: String = r.get(4)?;
+                    Ok(CronSchedule {
+                        schedule_id: r.get(0)?,
+                        account_profile_id: AccountProfileId::new(r.get::<_, String>(1)?),
+                        cron_expr: r.get(2)?,
+                        timezone: r.get(3)?,
+                        plugin_pipeline: serde_json::from_str(&pipe_str).unwrap_or_default(),
+                        enabled: r.get::<_, i64>(5)? != 0,
+                        last_run_at: r.get(6)?,
+                        last_status: r.get(7)?,
+                        next_run_at: r.get(8)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn delete_cron_schedule(&self, schedule_id: &str) -> Result<bool, LedgerError> {
+        let conn = self.conn.lock().expect("poisoned ledger mutex");
+        let changed = conn.execute(
+            "DELETE FROM cron_schedules WHERE schedule_id = ?1",
+            params![schedule_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn update_cron_run_status(
+        &self,
+        schedule_id: &str,
+        last_run_at: i64,
+        last_status: &str,
+        next_run_at: Option<i64>,
+    ) -> Result<(), LedgerError> {
+        let conn = self.conn.lock().expect("poisoned ledger mutex");
+        conn.execute(
+            "UPDATE cron_schedules
+             SET last_run_at = ?2, last_status = ?3, next_run_at = ?4
+             WHERE schedule_id = ?1",
+            params![schedule_id, last_run_at, last_status, next_run_at],
+        )?;
+        Ok(())
     }
 
     // ========================================================================

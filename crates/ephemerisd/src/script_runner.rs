@@ -3,6 +3,7 @@
 
 use crate::ai_assistant::configured_ai_recovery_budget;
 use crate::auto_lock::run_live_auto_lock;
+use crate::fgo_planner::run_fgo_maintenance_planner;
 use crate::live_runner::{
     auto_discover_default_ephpack, compute_and_export_duplicate_stats,
     ensure_target_container_and_tab, scan_live_inventory, LoadedFeaturePack, NavOutcome,
@@ -14,9 +15,9 @@ use core_engine::{
 };
 use core_hal::open_live_driver;
 use core_ipc::{
-    InventoryAutoLockParams, InventoryScanParams, LedgerDuplicateStatsParams, ScriptListResult,
-    ScriptRunParams, ScriptRunResult, ScriptStepOutcomeDto, ScriptSummaryDto, ScriptValidateResult,
-    ScriptValidationIssueDto,
+    FgoPlanMaintenanceParams, InventoryAutoLockParams, InventoryScanParams,
+    LedgerDuplicateStatsParams, ScriptListResult, ScriptRunParams, ScriptRunResult,
+    ScriptStepOutcomeDto, ScriptSummaryDto, ScriptValidateResult, ScriptValidationIssueDto,
 };
 use core_ledger::LedgerStore;
 use serde_json::Value;
@@ -349,6 +350,32 @@ where
                         Err(err) => format!("[Dry-Run] 重复统计预览失败: {err}"),
                     }
                 }
+                ScriptStep::PlanMaintenance {
+                    include_enhancer,
+                    include_seller,
+                    ..
+                } => {
+                    let preview = run_fgo_maintenance_planner(
+                        &FgoPlanMaintenanceParams {
+                            account_profile_id: params.account_profile_id.clone(),
+                            game_id: script.game_id.clone(),
+                            include_enhancer: *include_enhancer,
+                            include_seller: *include_seller,
+                            enqueue_high_tier: false,
+                        },
+                        ledger,
+                    )
+                    .await;
+                    match preview {
+                        Ok(r) => format!(
+                            "[Dry-Run] 维护计划预览：双仓新鲜={} · 一级自动 {} 项 · 二级高阶待办 {} 项",
+                            r.dual_container_fresh,
+                            r.low_tier_steps.len(),
+                            r.proposed_high_tier_count
+                        ),
+                        Err(err) => format!("[Dry-Run] 维护计划预览失败: {err}"),
+                    }
+                }
                 ScriptStep::AutoLock {
                     container_id,
                     asset_category,
@@ -485,6 +512,31 @@ where
                     res.total_lock_candidates,
                     res.total_sell_candidates,
                     res.anomaly_below_target_count
+                ))
+            }
+            ScriptStep::PlanMaintenance {
+                include_enhancer,
+                include_seller,
+                enqueue_high_tier,
+                ..
+            } => {
+                let res = run_fgo_maintenance_planner(
+                    &FgoPlanMaintenanceParams {
+                        account_profile_id: params.account_profile_id.clone(),
+                        game_id: script.game_id.clone(),
+                        include_enhancer: *include_enhancer,
+                        include_seller: *include_seller,
+                        enqueue_high_tier: *enqueue_high_tier,
+                    },
+                    ledger,
+                )
+                .await?;
+                Ok(format!(
+                    "维护计划完成：双仓新鲜={} · 一级步骤 {} 项 · 二级待办 {} 项 (新增入队 {})",
+                    res.dual_container_fresh,
+                    res.low_tier_steps.len(),
+                    res.proposed_high_tier_count,
+                    res.newly_enqueued_high_tier_count
                 ))
             }
             ScriptStep::AutoLock {

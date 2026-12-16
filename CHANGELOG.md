@@ -11,6 +11,11 @@
 - **`FEAT-FGO-15` 双仓重复数量统计与对账导出（`core-ledger` / `core-ipc` / `ephemerisd` / `ephemeris-cli` / `windows-client`）**：按 `asset_id` 汇总现行所持 + 灵基保管室的持有数、锁定数、未锁数、需保留数（可配水位）、可加锁候选、可售出候选及「持有 `< 保留水位` 且 0 锁定」异常标记，提供 `ledger.duplicate_stats` RPC、UTF-8 BOM CSV/JSON 导出、`ephemeris-cli duplicates` 与桌面端「重复统计 & 加锁」视图。
 - **`FEAT-FGO-16` 按需安全加锁引擎（`ephemerisd::auto_lock` / `ephemeris-cli auto-lock` / `windows-client`）**：在验证左侧栏进入「统一锁定」模式后执行只加锁绝不解锁操作；强制 5 层 Fail-Closed 护栏（卡框存在性 + `lock_score < 0.35` 只锁不解 + `0.995 / 0.015` 写门禁 + 单卡配额扣减 + 默认 Dry-Run 与前后截图/SQLite 审计留证）。
 - **`FEAT-CORE-07` 声明式自动化任务脚本引擎与内置编辑器（`docs/specs/automation-script-spec.md` / `core-engine::script` / `ephemerisd::script_runner` / `ephemeris-cli script` / `windows-client`）**：引入 `ephemeris.script.v1` 声明式步骤规范、静态安全护栏校验、`~/.ephemeris/scripts/` 持久化与 3 套内置 FGO 国服模板，并在 Flutter 桌面端新增「任务脚本」可视化步骤 + JSON 双向编辑器（含护栏校验、导入导出、Dry-Run 预览与二次确认执行）。
+- **`FEAT-CORE-03` 多账号档案隔离与切换（`core-ledger` / `ephemerisd` / `ephemeris-cli` / `windows-client`）**：新增 `account.{list,upsert,delete}` RPC、`ephemeris-cli account` 与桌面端顶部栏多账号切换及档案管理弹窗，全链路按 `activeAccountId` 隔离账本、策略、待办与审计日志。
+- **`FEAT-CORE-04` 后台 Cron 真实定时调度器（`ephemerisd` / `windows-client`）**：在 `EphemerisDaemon::run` 中启动 30 秒后台定时调度循环，支持绑定 `fgo-inventory-scanner`、`fgo-maintenance-planner` 与任意 `script:<id>` 任务脚本；新增 `cron.{delete,trigger_now}` RPC 与桌面端立即执行/删除操作。
+- **`FEAT-CORE-05` 桌面 Toast 与 Webhook 告警中心（`ephemerisd::notify` / `ephemeris-cli` / `windows-client`）**：新增 `~/.ephemeris/notify_config.json` 持久化、`notify.{get_config,save_config,test}` RPC 与 `ephemeris-cli notify-test`，自动对接急停熔断、高阶待办入队与定时巡检结束告警，支持 Bark / 飞书 / 企业微信 / Telegram。
+- **`FEAT-FGO-04..14` 低/高阶维护计划实装（`ephemerisd::fgo_planner` / `ephemeris-cli plan` / `windows-client`）**：将 `fgo-card-enhancer` 与 `fgo-card-seller` 接入实机 SQLite 账本与 `fgo.plan_maintenance` RPC，强制 `FEAT-SAFE-03` 24h 双仓新鲜度门禁与 5★ 礼装白名单合并，自动去重入队二级待办并在「高阶审阅」页支持一键核算与签发 `QuotaToken`。
+- **`FEAT-UI-04` / `FEAT-PLUG-01` 插件策略持久化与 `FEAT-FGO-02` 盘点中段看门狗**：新增 `plugin.{get_config,save_config}` 持久化、桌面端 `.epkg` 插件安装与特征包同步入口；在 `scan_inventory_with_driver` 中新增连续 2 帧确认的盘点中途弹窗中断 fail-closed 守卫。
 
 ## [v1.0.0-rc.23] - 2026-12-15
 

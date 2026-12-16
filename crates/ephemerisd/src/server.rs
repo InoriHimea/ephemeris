@@ -5,13 +5,17 @@ use crate::ai_assistant::{
 };
 use crate::auto_lock::run_live_auto_lock;
 use crate::cron::CronSpec;
+use crate::fgo_planner::run_fgo_maintenance_planner;
 use crate::live_runner::{
     auto_discover_default_ephpack, build_ledger_gallery, capture_device_to_png,
     compute_and_export_duplicate_stats, ensure_account_profile, export_inventory_from_ledger,
     inspect_frame_or_device, scan_live_inventory, scroll_device_to_top,
     seed_offline_catalog_from_default_pack, LoadedFeaturePack,
 };
-use crate::notify::{send_windows_toast, NotificationMessage, NotifySeverity};
+use crate::notify::{
+    dispatch_notification, load_notify_config, notify_config_path, save_notify_config,
+    NotificationMessage, NotifyConfig, NotifySeverity,
+};
 use crate::runtime_log::{log_error, log_info, log_warn, RuntimeLogHub};
 use crate::script_runner::{
     delete_script, list_scripts, load_script, run_task_script, save_script_json,
@@ -25,21 +29,24 @@ use core_hal::{
     LdPlayer9Enumerator, MuMu12Enumerator,
 };
 use core_ipc::{
-    error_codes, read_frame, write_frame, AdbActionResult, AdbConnectParams, AdbDisconnectParams,
-    AdbPairParams, AdbTcpipParams, AiAnalyzeScreenParams, AiBoxAdvisorParams, AiConfigDto,
-    AssetsSyncParams, AssetsSyncResult, AuditLogItemDto, DaemonPingResult, DaemonShutdownParams,
-    DeviceCaptureParams, DeviceScrollTopParams, InventoryAutoLockParams, InventoryExportParams,
-    InventoryScanParams, IpcEndpoint, IpcListener, IpcStream, LedgerAuditLogsParams,
-    LedgerDuplicateStatsParams, LedgerGalleryParams, LedgerUpdateRetentionParams, LogsExportParams,
-    LogsRecentParams, ManagedProcessInfo, PanicStopAllParams, PanicStopAllResult, PanicStopEvent,
-    PreviewSubscribeParams, ProcessListResult, ProcessStopAllParams, ProcessStopAllResult,
-    RpcNotification, RpcRequest, RpcResponse, ScriptIdParams, ScriptRunParams, ScriptSaveParams,
-    ScriptValidateParams, SessionIdParams, SessionStartParams, SessionState, SessionSummary,
-    VisionInspectParams, PROTOCOL_VERSION,
+    error_codes, read_frame, write_frame, AccountDeleteParams, AccountProfileDto,
+    AccountUpsertParams, AdbActionResult, AdbConnectParams, AdbDisconnectParams, AdbPairParams,
+    AdbTcpipParams, AiAnalyzeScreenParams, AiBoxAdvisorParams, AiConfigDto, AssetsSyncParams,
+    AssetsSyncResult, AuditLogItemDto, CronScheduleIdParams, DaemonPingResult,
+    DaemonShutdownParams, DeviceCaptureParams, DeviceScrollTopParams, FgoPlanMaintenanceParams,
+    InventoryAutoLockParams, InventoryExportParams, InventoryScanParams, IpcEndpoint, IpcListener,
+    IpcStream, LedgerAuditLogsParams, LedgerDuplicateStatsParams, LedgerGalleryParams,
+    LedgerUpdateRetentionParams, LogsExportParams, LogsRecentParams, ManagedProcessInfo,
+    NotifyConfigDto, NotifyTestParams, NotifyTestResult, PanicStopAllParams, PanicStopAllResult,
+    PanicStopEvent, PluginGetConfigParams, PluginSaveConfigParams, PreviewSubscribeParams,
+    ProcessListResult, ProcessStopAllParams, ProcessStopAllResult, RpcNotification, RpcRequest,
+    RpcResponse, ScriptIdParams, ScriptRunParams, ScriptSaveParams, ScriptValidateParams,
+    SessionIdParams, SessionStartParams, SessionState, SessionSummary, VisionInspectParams,
+    PROTOCOL_VERSION,
 };
 use core_ledger::{
-    now_epoch_ms, ActionPolicy, AuditEventType, CronSchedule, LedgerStore, OperationKind,
-    PendingActionStatus, PolicyScope, RetentionPolicy,
+    now_epoch_ms, AccountProfile, ActionPolicy, AuditEventType, CronSchedule, LedgerStore,
+    OperationKind, PendingActionStatus, PolicyScope, RetentionPolicy,
 };
 use core_plugin_host::{load_epkg_file, LoadedEpkg, PluginTrustPolicy};
 use ephemeris_plugin_sdk::{AccountProfileId, ActionId, SessionId};
@@ -176,6 +183,27 @@ impl EphemerisDaemon {
             "ephemerisd listening"
         );
 
+        // Background Cron scheduler loop (`FEAT-CORE-04`): ticks every 30s and fires due schedules.
+        let cron_state = Arc::clone(&self.state);
+        let mut cron_shutdown = self.shutdown_rx.clone();
+        let cron_handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+            // Skip immediate tick at startup so daemon binds & settles cleanly first
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    changed = cron_shutdown.changed() => {
+                        if changed.is_err() || *cron_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        run_due_cron_schedules(&cron_state).await;
+                    }
+                }
+            }
+        });
+
         loop {
             tokio::select! {
                 changed = self.shutdown_rx.changed() => {
@@ -203,6 +231,7 @@ impl EphemerisDaemon {
             }
         }
 
+        cron_handle.abort();
         Ok(())
     }
 }
@@ -941,7 +970,7 @@ async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse 
             for sid in &stopped {
                 let _ = state.ledger.revoke_session_tokens(sid);
             }
-            send_windows_toast(&NotificationMessage {
+            let panic_msg = NotificationMessage {
                 title: "全局急停已触发".into(),
                 body: format!(
                     "原因：{}（已中止 {} 个并发会话）",
@@ -949,6 +978,10 @@ async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse 
                     stopped.len()
                 ),
                 severity: NotifySeverity::PanicStop,
+            };
+            let panic_data_root = state.ledger.data_root().to_path_buf();
+            tokio::spawn(async move {
+                let _ = dispatch_notification(&panic_data_root, &panic_msg, false).await;
             });
             let event = PanicStopEvent {
                 reason: params.reason.clone(),
@@ -1336,6 +1369,321 @@ async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse 
             },
             Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
         },
+        "account.list" => match state.ledger.list_account_profiles() {
+            Ok(mut list) => {
+                if list.is_empty() {
+                    let _ = ensure_account_profile(
+                        &state.ledger,
+                        &AccountProfileId::new("acc-main"),
+                        "game-fgo-cn",
+                        "mumu12://0",
+                    );
+                    list = state.ledger.list_account_profiles().unwrap_or_default();
+                }
+                let dtos: Vec<AccountProfileDto> = list
+                    .into_iter()
+                    .map(|p| AccountProfileDto {
+                        account_profile_id: p.account_profile_id,
+                        display_name: p.display_name,
+                        game_id: p.game_id,
+                        device_driver: p.device_driver,
+                        device_uri: p.device_uri,
+                        plugin_configs_json: p.plugin_configs_json,
+                        created_at: p.created_at,
+                        updated_at: p.updated_at,
+                    })
+                    .collect();
+                RpcResponse::ok(id, serde_json::to_value(dtos).unwrap_or(json!([])))
+            }
+            Err(err) => RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None),
+        },
+        "account.upsert" => match serde_json::from_value::<AccountUpsertParams>(req.params) {
+            Ok(p) => {
+                let now = now_epoch_ms();
+                let existing = state
+                    .ledger
+                    .get_account_profile(&p.account_profile_id)
+                    .ok()
+                    .flatten();
+                let profile = AccountProfile {
+                    account_profile_id: p.account_profile_id.clone(),
+                    display_name: if p.display_name.trim().is_empty() {
+                        p.account_profile_id.as_str().to_owned()
+                    } else {
+                        p.display_name.trim().to_owned()
+                    },
+                    game_id: p.game_id,
+                    device_driver: p.device_driver,
+                    device_uri: p.device_uri,
+                    plugin_configs_json: p.plugin_configs_json.unwrap_or_else(|| {
+                        existing
+                            .as_ref()
+                            .map(|e| e.plugin_configs_json.clone())
+                            .unwrap_or_else(|| json!({}))
+                    }),
+                    created_at: existing.as_ref().map(|e| e.created_at).unwrap_or(now),
+                    updated_at: now,
+                };
+                match state.ledger.upsert_account_profile(&profile) {
+                    Ok(()) => {
+                        log_info(
+                            "account",
+                            format!(
+                                "已保存账号档案 `{}` ({} · {})",
+                                profile.account_profile_id,
+                                profile.display_name,
+                                profile.device_uri
+                            ),
+                        );
+                        RpcResponse::ok(id, serde_json::to_value(&profile).unwrap_or(Value::Null))
+                    }
+                    Err(err) => {
+                        RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                    }
+                }
+            }
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "account.delete" => match serde_json::from_value::<AccountDeleteParams>(req.params) {
+            Ok(p) => {
+                if p.account_profile_id.as_str() == "acc-main" {
+                    return RpcResponse::err(
+                        id,
+                        error_codes::INVALID_PARAMS,
+                        "默认主账号 `acc-main` 不可删除",
+                        None,
+                    );
+                }
+                match state.ledger.delete_account_profile(&p.account_profile_id) {
+                    Ok(deleted) => {
+                        log_info(
+                            "account",
+                            format!(
+                                "已删除账号档案 `{}` (deleted={deleted})",
+                                p.account_profile_id
+                            ),
+                        );
+                        RpcResponse::ok(id, json!({ "deleted": deleted }))
+                    }
+                    Err(err) => {
+                        RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                    }
+                }
+            }
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "notify.get_config" => {
+            let cfg = load_notify_config(state.ledger.data_root());
+            let dto = NotifyConfigDto {
+                enable_toast: cfg.enable_toast,
+                enable_webhook: cfg.enable_webhook,
+                webhook_provider: cfg.webhook_provider,
+                webhook_url: cfg.webhook_url,
+                telegram_bot_token: cfg.telegram_bot_token,
+                telegram_chat_id: cfg.telegram_chat_id,
+                notify_on_panic_stop: cfg.notify_on_panic_stop,
+                notify_on_high_tier_pending: cfg.notify_on_high_tier_pending,
+                notify_on_cron_completed: cfg.notify_on_cron_completed,
+                config_path: Some(
+                    notify_config_path(state.ledger.data_root())
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+            };
+            RpcResponse::ok(id, serde_json::to_value(dto).unwrap_or(Value::Null))
+        }
+        "notify.save_config" => match serde_json::from_value::<NotifyConfigDto>(req.params) {
+            Ok(dto) => {
+                let cfg = NotifyConfig {
+                    enable_toast: dto.enable_toast,
+                    enable_webhook: dto.enable_webhook,
+                    webhook_provider: dto.webhook_provider,
+                    webhook_url: dto.webhook_url,
+                    telegram_bot_token: dto.telegram_bot_token,
+                    telegram_chat_id: dto.telegram_chat_id,
+                    notify_on_panic_stop: dto.notify_on_panic_stop,
+                    notify_on_high_tier_pending: dto.notify_on_high_tier_pending,
+                    notify_on_cron_completed: dto.notify_on_cron_completed,
+                };
+                match save_notify_config(state.ledger.data_root(), &cfg) {
+                    Ok(path) => {
+                        log_info(
+                            "notify",
+                            format!(
+                                "已保存通知配置 (toast={} webhook={} provider={}) -> {}",
+                                cfg.enable_toast,
+                                cfg.enable_webhook,
+                                cfg.webhook_provider,
+                                path.display()
+                            ),
+                        );
+                        RpcResponse::ok(
+                            id,
+                            json!({
+                                "saved": true,
+                                "config_path": path.to_string_lossy().into_owned(),
+                            }),
+                        )
+                    }
+                    Err(err) => {
+                        RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                    }
+                }
+            }
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "notify.test" => {
+            let p = serde_json::from_value::<NotifyTestParams>(req.params).unwrap_or_default();
+            let msg = NotificationMessage {
+                title: p
+                    .title
+                    .unwrap_or_else(|| "Ephemeris 通知通道测试".to_owned()),
+                body: p
+                    .body
+                    .unwrap_or_else(|| "桌面 Toast 与 Webhook 告警通道连接正常。".to_owned()),
+                severity: NotifySeverity::Info,
+            };
+            let (toast_sent, webhook_status) =
+                dispatch_notification(state.ledger.data_root(), &msg, true).await;
+            let res = NotifyTestResult {
+                toast_sent,
+                webhook_status,
+            };
+            RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+        }
+        "plugin.get_config" => match serde_json::from_value::<PluginGetConfigParams>(req.params) {
+            Ok(p) => {
+                let cfg = state
+                    .ledger
+                    .get_account_profile(&p.account_profile_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|prof| prof.plugin_configs_json.get(&p.plugin_id).cloned())
+                    .unwrap_or_else(|| json!({}));
+                RpcResponse::ok(
+                    id,
+                    json!({
+                        "account_profile_id": p.account_profile_id,
+                        "plugin_id": p.plugin_id,
+                        "config_json": cfg,
+                    }),
+                )
+            }
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "plugin.save_config" => {
+            match serde_json::from_value::<PluginSaveConfigParams>(req.params) {
+                Ok(p) => {
+                    if let Err(err) = ensure_account_profile(
+                        &state.ledger,
+                        &p.account_profile_id,
+                        "game-fgo-cn",
+                        "mumu12://0",
+                    ) {
+                        return RpcResponse::err(
+                            id,
+                            error_codes::INTERNAL_ERROR,
+                            err.to_string(),
+                            None,
+                        );
+                    }
+                    let mut profile = match state.ledger.get_account_profile(&p.account_profile_id)
+                    {
+                        Ok(Some(prof)) => prof,
+                        Ok(None) => {
+                            return RpcResponse::err(
+                                id,
+                                error_codes::INTERNAL_ERROR,
+                                "account profile not found after ensure",
+                                None,
+                            )
+                        }
+                        Err(err) => {
+                            return RpcResponse::err(
+                                id,
+                                error_codes::INTERNAL_ERROR,
+                                err.to_string(),
+                                None,
+                            )
+                        }
+                    };
+                    if !profile.plugin_configs_json.is_object() {
+                        profile.plugin_configs_json = json!({});
+                    }
+                    if let Some(obj) = profile.plugin_configs_json.as_object_mut() {
+                        obj.insert(p.plugin_id.clone(), p.config_json.clone());
+                    }
+                    profile.updated_at = now_epoch_ms();
+                    match state.ledger.upsert_account_profile(&profile) {
+                        Ok(()) => {
+                            log_info(
+                                "plugin",
+                                format!(
+                                    "已保存账号 `{}` 插件 `{}` 配置",
+                                    p.account_profile_id, p.plugin_id
+                                ),
+                            );
+                            RpcResponse::ok(id, json!({ "saved": true, "plugin_id": p.plugin_id }))
+                        }
+                        Err(err) => {
+                            RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                        }
+                    }
+                }
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None)
+                }
+            }
+        }
+        "cron.delete" => match serde_json::from_value::<CronScheduleIdParams>(req.params) {
+            Ok(p) => match state.ledger.delete_cron_schedule(&p.schedule_id) {
+                Ok(deleted) => RpcResponse::ok(id, json!({ "deleted": deleted })),
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                }
+            },
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "cron.trigger_now" => match serde_json::from_value::<CronScheduleIdParams>(req.params) {
+            Ok(p) => match state.ledger.get_cron_schedule(&p.schedule_id) {
+                Ok(Some(sched)) => {
+                    let status =
+                        execute_cron_schedule(state, &sched, p.device_uri.as_deref()).await;
+                    RpcResponse::ok(
+                        id,
+                        json!({
+                            "schedule_id": sched.schedule_id,
+                            "status": status,
+                        }),
+                    )
+                }
+                Ok(None) => RpcResponse::err(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    format!("cron schedule `{}` not found", p.schedule_id),
+                    None,
+                ),
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                }
+            },
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "fgo.plan_maintenance" => {
+            match serde_json::from_value::<FgoPlanMaintenanceParams>(req.params) {
+                Ok(p) => match run_fgo_maintenance_planner(&p, &state.ledger).await {
+                    Ok(res) => {
+                        RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                    }
+                    Err(err) => {
+                        RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                    }
+                },
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None)
+                }
+            }
+        }
         other => RpcResponse::err(
             id,
             error_codes::METHOD_NOT_FOUND,
@@ -1343,6 +1691,195 @@ async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse 
             None,
         ),
     }
+}
+
+/// Periodic background Cron scheduler tick (`FEAT-CORE-04`).
+async fn run_due_cron_schedules(state: &Arc<SharedState>) {
+    let now_ms = now_epoch_ms();
+    let schedules = match state.ledger.list_enabled_cron_schedules() {
+        Ok(list) => list,
+        Err(err) => {
+            tracing::warn!(error = %err, "cron tick failed to list schedules");
+            return;
+        }
+    };
+    for sched in schedules {
+        let is_due = match sched.next_run_at {
+            Some(next_ts) => next_ts <= now_ms,
+            None => true,
+        };
+        if !is_due {
+            continue;
+        }
+        let _ = execute_cron_schedule(state, &sched, None).await;
+    }
+}
+
+/// Executes one Cron schedule pipeline (`script:<id>`, `fgo-maintenance-planner`, or
+/// `fgo-inventory-scanner`), records its status, computes its next fire timestamp, and notifies.
+async fn execute_cron_schedule(
+    state: &Arc<SharedState>,
+    sched: &CronSchedule,
+    device_override: Option<&str>,
+) -> String {
+    let now_ms = now_epoch_ms();
+    let profile = state
+        .ledger
+        .get_account_profile(&sched.account_profile_id)
+        .ok()
+        .flatten();
+    let resolved_device = if let Some(uri) = device_override {
+        Some(uri.to_owned())
+    } else if let Some(uri) = profile
+        .as_ref()
+        .map(|p| p.device_uri.clone())
+        .filter(|u| !u.trim().is_empty())
+    {
+        Some(uri)
+    } else {
+        state
+            .enumerator
+            .discover_all()
+            .await
+            .into_iter()
+            .find(|d| d.is_running)
+            .map(|d| d.device_uri)
+    };
+
+    log_info(
+        "cron",
+        format!(
+            "触发定时计划 `{}` [account={} · expr={} · pipeline={:?}]",
+            sched.schedule_id, sched.account_profile_id, sched.cron_expr, sched.plugin_pipeline
+        ),
+    );
+
+    let mut stage_notes: Vec<String> = Vec::new();
+    let mut had_error = false;
+
+    for step_name in &sched.plugin_pipeline {
+        if let Some(script_id) = step_name.strip_prefix("script:") {
+            match run_task_script(
+                &ScriptRunParams {
+                    script_id: Some(script_id.to_owned()),
+                    script_json: None,
+                    account_profile_id: sched.account_profile_id.clone(),
+                    device_uri: resolved_device.clone(),
+                    dry_run: false,
+                },
+                &state.ledger,
+                None,
+                |_, _| {},
+            )
+            .await
+            {
+                Ok(res) if res.succeeded => {
+                    stage_notes.push(format!("script:{script_id}=ok({}步)", res.steps.len()));
+                }
+                Ok(_) => {
+                    had_error = true;
+                    stage_notes.push(format!("script:{script_id}=aborted"));
+                }
+                Err(err) => {
+                    had_error = true;
+                    stage_notes.push(format!("script:{script_id}=err({err})"));
+                }
+            }
+        } else if step_name == "fgo-maintenance-planner" {
+            match run_fgo_maintenance_planner(
+                &FgoPlanMaintenanceParams {
+                    account_profile_id: sched.account_profile_id.clone(),
+                    game_id: profile
+                        .as_ref()
+                        .map(|p| p.game_id.clone())
+                        .unwrap_or_else(|| "game-fgo-cn".to_owned()),
+                    include_enhancer: true,
+                    include_seller: true,
+                    enqueue_high_tier: true,
+                },
+                &state.ledger,
+            )
+            .await
+            {
+                Ok(res) => {
+                    stage_notes.push(format!(
+                        "planner=ok(low={},high_new={})",
+                        res.low_tier_steps.len(),
+                        res.newly_enqueued_high_tier_count
+                    ));
+                }
+                Err(err) => {
+                    had_error = true;
+                    stage_notes.push(format!("planner=err({err})"));
+                }
+            }
+        } else if step_name == "fgo-inventory-scanner" {
+            let Some(ref dev_uri) = resolved_device else {
+                had_error = true;
+                stage_notes.push("scanner=skipped(no_online_device)".to_owned());
+                continue;
+            };
+            let scan_params = InventoryScanParams {
+                account_profile_id: sched.account_profile_id.clone(),
+                game_id: profile
+                    .as_ref()
+                    .map(|p| p.game_id.clone())
+                    .unwrap_or_else(|| "game-fgo-cn".to_owned()),
+                device_uri: dev_uri.clone(),
+                container_id: "inventory".to_owned(),
+                asset_category: "servant".to_owned(),
+                max_pages: 0,
+                single_page: false,
+                skip_materials: true,
+                auto_navigate: true,
+                apply_in_game_filter: true,
+                auto_detect_capacity: true,
+                fallback_capacity_limit: 1000,
+                overflow_allowance: 100,
+                safety_margin_pages: 20,
+                pack_path: None,
+                output_json_path: None,
+                output_csv_path: None,
+                overlay_output_path: None,
+            };
+            match scan_live_inventory(&scan_params, &state.ledger, None, |_, _| {}, |_| {}).await {
+                Ok(res) => {
+                    stage_notes.push(format!(
+                        "scanner=ok(pages={},items={})",
+                        res.pages_scanned, res.total_items
+                    ));
+                }
+                Err(err) => {
+                    had_error = true;
+                    stage_notes.push(format!("scanner=err({err})"));
+                }
+            }
+        } else {
+            stage_notes.push(format!("{step_name}=noop"));
+        }
+    }
+
+    let summary = format!(
+        "{}: {}",
+        if had_error { "PARTIAL_ERROR" } else { "OK" },
+        stage_notes.join("; ")
+    );
+    let next_run = CronSpec::parse(&sched.cron_expr).ok().and_then(|spec| {
+        spec.next_run_epoch_ms(chrono::Utc::now(), &sched.timezone)
+            .ok()
+            .flatten()
+    });
+    let _ = state
+        .ledger
+        .update_cron_run_status(&sched.schedule_id, now_ms, &summary, next_run);
+
+    let msg = NotificationMessage {
+        title: format!("定时巡检结束：{}", sched.schedule_id),
+        body: summary.clone(),
+        severity: NotifySeverity::Info,
+    };
+    let _ = dispatch_notification(state.ledger.data_root(), &msg, false).await;
+    summary
 }
 
 async fn handle_session_transition<F>(

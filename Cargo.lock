@@ -786,6 +786,8 @@ dependencies = [
  "core-plugin-host",
  "core-vision",
  "ephemeris-plugin-sdk",
+ "fgo-card-enhancer",
+ "fgo-card-seller",
  "jpeg-encoder",
  "reqwest",
  "serde",

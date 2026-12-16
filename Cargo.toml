@@ -35,6 +35,8 @@ core-ledger = { path = "crates/core-ledger" }
 core-engine = { path = "crates/core-engine" }
 core-plugin-host = { path = "crates/core-plugin-host" }
 core-ipc = { path = "crates/core-ipc" }
+fgo-card-enhancer = { path = "plugins/fgo-card-enhancer" }
+fgo-card-seller = { path = "plugins/fgo-card-seller" }
 
 anyhow = "1"
 async-trait = "0.1"

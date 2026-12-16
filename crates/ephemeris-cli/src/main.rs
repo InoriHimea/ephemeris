@@ -3,15 +3,17 @@
 
 use clap::{Parser, Subcommand};
 use core_ipc::{
-    read_frame, write_frame, AdbActionResult, AdbConnectParams, AdbDisconnectParams, AdbPairParams,
-    AdbTcpipParams, AssetsSyncParams, AssetsSyncResult, DaemonPingResult, DeviceCaptureParams,
-    DeviceCaptureResult, InventoryAutoLockParams, InventoryAutoLockResult, InventoryExportParams,
-    InventoryExportResult, InventoryScanParams, InventoryScanResult, IpcClient, IpcEndpoint,
-    LedgerDuplicateStatsParams, LedgerDuplicateStatsResult, PanicStopAllParams, PanicStopAllResult,
-    PluginTaskSpec, ProcessListResult, ProcessStopAllParams, ProcessStopAllResult, RpcRequest,
-    ScriptListResult, ScriptRunParams, ScriptRunResult, ScriptSaveParams, ScriptSummaryDto,
-    ScriptValidateParams, ScriptValidateResult, SessionIdParams, SessionStartParams,
-    SessionSummary, VisionInspectParams, VisionInspectResult,
+    read_frame, write_frame, AccountDeleteParams, AccountProfileDto, AccountUpsertParams,
+    AdbActionResult, AdbConnectParams, AdbDisconnectParams, AdbPairParams, AdbTcpipParams,
+    AssetsSyncParams, AssetsSyncResult, DaemonPingResult, DeviceCaptureParams, DeviceCaptureResult,
+    FgoPlanMaintenanceParams, FgoPlanMaintenanceResult, InventoryAutoLockParams,
+    InventoryAutoLockResult, InventoryExportParams, InventoryExportResult, InventoryScanParams,
+    InventoryScanResult, IpcClient, IpcEndpoint, LedgerDuplicateStatsParams,
+    LedgerDuplicateStatsResult, NotifyTestParams, NotifyTestResult, PanicStopAllParams,
+    PanicStopAllResult, PluginTaskSpec, ProcessListResult, ProcessStopAllParams,
+    ProcessStopAllResult, RpcRequest, ScriptListResult, ScriptRunParams, ScriptRunResult,
+    ScriptSaveParams, ScriptSummaryDto, ScriptValidateParams, ScriptValidateResult,
+    SessionIdParams, SessionStartParams, SessionSummary, VisionInspectParams, VisionInspectResult,
 };
 use ephemeris_plugin_sdk::{AccountProfileId, SessionId};
 use serde_json::{json, Value};
@@ -201,6 +203,46 @@ enum Commands {
         #[command(subcommand)]
         action: ScriptAction,
     },
+    /// Manage multi-account profiles (`FEAT-CORE-03`).
+    Account {
+        #[command(subcommand)]
+        action: AccountAction,
+    },
+    /// Run FGO Enhancer + Seller maintenance planner against SQLite ledger (`FEAT-FGO-04..14`).
+    Plan {
+        #[arg(long, default_value = "acc-main")]
+        account: String,
+        #[arg(long, default_value = "game-fgo-cn")]
+        game: String,
+        #[arg(long, default_value_t = false)]
+        no_enqueue: bool,
+    },
+    /// Send a test desktop Toast & configured Webhook alert (`FEAT-CORE-05`).
+    NotifyTest {
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        body: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AccountAction {
+    /// List all account profiles.
+    List,
+    /// Create or update an account profile.
+    Upsert {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "game-fgo-cn")]
+        game: String,
+        #[arg(long, default_value = "mumu12://0")]
+        device: String,
+    },
+    /// Delete a non-default account profile and its isolated ledger rows.
+    Delete { id: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1015,6 +1057,107 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         },
+        Commands::Account { action } => match action {
+            AccountAction::List => {
+                let list: Vec<AccountProfileDto> = client.call("account.list", &json!({})).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&list)?);
+                } else {
+                    for p in list {
+                        println!(
+                            "  - {} ({}) game={} device={}",
+                            p.account_profile_id, p.display_name, p.game_id, p.device_uri
+                        );
+                    }
+                }
+            }
+            AccountAction::Upsert {
+                id,
+                name,
+                game,
+                device,
+            } => {
+                let driver = if device.starts_with("adb://") {
+                    "android_direct"
+                } else if device.starts_with("ldplayer9://") {
+                    "ldplayer9"
+                } else {
+                    "mumu12"
+                };
+                let res: Value = client
+                    .call(
+                        "account.upsert",
+                        &AccountUpsertParams {
+                            account_profile_id: AccountProfileId::new(id),
+                            display_name: name,
+                            game_id: game,
+                            device_driver: driver.into(),
+                            device_uri: device,
+                            plugin_configs_json: None,
+                        },
+                    )
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            }
+            AccountAction::Delete { id } => {
+                let res: Value = client
+                    .call(
+                        "account.delete",
+                        &AccountDeleteParams {
+                            account_profile_id: AccountProfileId::new(id),
+                        },
+                    )
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            }
+        },
+        Commands::Plan {
+            account,
+            game,
+            no_enqueue,
+        } => {
+            let res: FgoPlanMaintenanceResult = client
+                .call(
+                    "fgo.plan_maintenance",
+                    &FgoPlanMaintenanceParams {
+                        account_profile_id: AccountProfileId::new(account),
+                        game_id: game,
+                        include_enhancer: true,
+                        include_seller: true,
+                        enqueue_high_tier: !no_enqueue,
+                    },
+                )
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "Maintenance Plan: dual_container_fresh={} seller_blocked={} low_tier_steps={} high_tier_proposed={} newly_enqueued={}",
+                    res.dual_container_fresh,
+                    res.seller_blocked_by_freshness_gate,
+                    res.low_tier_steps.len(),
+                    res.proposed_high_tier_count,
+                    res.newly_enqueued_high_tier_count
+                );
+                for st in &res.low_tier_steps {
+                    println!("  [LOW/{}] {}", st.plugin_id, st.description);
+                }
+            }
+        }
+        Commands::NotifyTest { title, body } => {
+            let res: NotifyTestResult = client
+                .call("notify.test", &NotifyTestParams { title, body })
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "Toast sent: {}, Webhook: {}",
+                    res.toast_sent,
+                    res.webhook_status.as_deref().unwrap_or("disabled")
+                );
+            }
+        }
         Commands::PackInfo { .. } => unreachable!("handled before daemon connect"),
     }
 
@@ -1479,6 +1622,9 @@ mod tests {
             "acc-main",
         ])
         .is_ok());
+        assert!(Cli::try_parse_from(["ephemeris-cli", "account", "list"]).is_ok());
+        assert!(Cli::try_parse_from(["ephemeris-cli", "plan", "--account", "acc-main"]).is_ok());
+        assert!(Cli::try_parse_from(["ephemeris-cli", "notify-test"]).is_ok());
         let qr = render_qr_for_dark_terminal(&build_adb_qr_payload("ADB_WIFI_test", "abc1234567"))
             .unwrap();
         // Top row is quiet zone -> must be white foreground blocks ('█') on dark terminals

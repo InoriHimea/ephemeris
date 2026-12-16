@@ -1135,3 +1135,156 @@ pub struct ScriptRunResult {
     pub elapsed_ms: u64,
     pub steps: Vec<ScriptStepOutcomeDto>,
 }
+
+// ============================================================================
+// FEAT-CORE-03: Multi-Account Profiles Management (`account.*`)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountProfileDto {
+    pub account_profile_id: AccountProfileId,
+    pub display_name: String,
+    pub game_id: String,
+    pub device_driver: String,
+    pub device_uri: String,
+    #[serde(default)]
+    pub plugin_configs_json: serde_json::Value,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountUpsertParams {
+    pub account_profile_id: AccountProfileId,
+    pub display_name: String,
+    #[serde(default = "default_fgo_game_id")]
+    pub game_id: String,
+    #[serde(default = "default_device_driver")]
+    pub device_driver: String,
+    #[serde(default)]
+    pub device_uri: String,
+    #[serde(default)]
+    pub plugin_configs_json: Option<serde_json::Value>,
+}
+
+fn default_device_driver() -> String {
+    "mumu12".to_owned()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountDeleteParams {
+    pub account_profile_id: AccountProfileId,
+}
+
+// ============================================================================
+// FEAT-CORE-05: Toast & Webhook Notification Center (`notify.*`)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyConfigDto {
+    #[serde(default = "default_true")]
+    pub enable_toast: bool,
+    #[serde(default)]
+    pub enable_webhook: bool,
+    #[serde(default = "default_notify_provider")]
+    pub webhook_provider: String,
+    #[serde(default)]
+    pub webhook_url: String,
+    #[serde(default)]
+    pub telegram_bot_token: String,
+    #[serde(default)]
+    pub telegram_chat_id: String,
+    #[serde(default = "default_true")]
+    pub notify_on_panic_stop: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_high_tier_pending: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_cron_completed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<String>,
+}
+
+fn default_notify_provider() -> String {
+    "bark".to_owned()
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyTestParams {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyTestResult {
+    pub toast_sent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_status: Option<String>,
+}
+
+// ============================================================================
+// FEAT-UI-04 / FEAT-PLUG-01: Plugin Config Persistence (`plugin.*`)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginGetConfigParams {
+    pub account_profile_id: AccountProfileId,
+    pub plugin_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginSaveConfigParams {
+    pub account_profile_id: AccountProfileId,
+    pub plugin_id: String,
+    pub config_json: serde_json::Value,
+}
+
+// ============================================================================
+// FEAT-CORE-04: Cron Delete & Immediate Trigger (`cron.*`)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CronScheduleIdParams {
+    pub schedule_id: String,
+    #[serde(default)]
+    pub device_uri: Option<String>,
+}
+
+// ============================================================================
+// FEAT-FGO-04..14: Two-Tier FGO Maintenance Planner (`fgo.plan_maintenance`)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FgoPlanMaintenanceParams {
+    pub account_profile_id: AccountProfileId,
+    #[serde(default = "default_fgo_game_id")]
+    pub game_id: String,
+    #[serde(default = "default_true")]
+    pub include_enhancer: bool,
+    #[serde(default = "default_true")]
+    pub include_seller: bool,
+    /// When `true` (default), persists generated Tier-2 high-star actions to `pending_high_tier_actions`.
+    #[serde(default = "default_true")]
+    pub enqueue_high_tier: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannedLowTierStepDto {
+    pub plugin_id: String,
+    pub step_id: String,
+    pub description: String,
+    pub payload: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FgoPlanMaintenanceResult {
+    pub account_profile_id: AccountProfileId,
+    pub game_id: String,
+    pub dual_container_fresh: bool,
+    pub missing_or_stale_containers: Vec<String>,
+    pub low_tier_steps: Vec<PlannedLowTierStepDto>,
+    pub proposed_high_tier_count: usize,
+    pub newly_enqueued_high_tier_count: usize,
+    pub seller_blocked_by_freshness_gate: bool,
+}

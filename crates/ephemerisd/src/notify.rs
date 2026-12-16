@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Severity level for Ephemeris daemon notifications.
@@ -141,6 +142,145 @@ pub fn send_windows_toast(msg: &NotificationMessage) {
             "desktop notification (non-Windows host)"
         );
     }
+}
+
+/// Persistent notification & webhook configuration stored at `~/.ephemeris/notify_config.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyConfig {
+    #[serde(default = "default_true_notify")]
+    pub enable_toast: bool,
+    #[serde(default)]
+    pub enable_webhook: bool,
+    /// `"bark"` | `"feishu"` | `"wecom"` | `"telegram"` | `"generic"`
+    #[serde(default = "default_webhook_provider")]
+    pub webhook_provider: String,
+    #[serde(default)]
+    pub webhook_url: String,
+    #[serde(default)]
+    pub telegram_bot_token: String,
+    #[serde(default)]
+    pub telegram_chat_id: String,
+    #[serde(default = "default_true_notify")]
+    pub notify_on_panic_stop: bool,
+    #[serde(default = "default_true_notify")]
+    pub notify_on_high_tier_pending: bool,
+    #[serde(default = "default_true_notify")]
+    pub notify_on_cron_completed: bool,
+}
+
+fn default_true_notify() -> bool {
+    true
+}
+
+fn default_webhook_provider() -> String {
+    "bark".to_owned()
+}
+
+impl Default for NotifyConfig {
+    fn default() -> Self {
+        Self {
+            enable_toast: true,
+            enable_webhook: false,
+            webhook_provider: default_webhook_provider(),
+            webhook_url: String::new(),
+            telegram_bot_token: String::new(),
+            telegram_chat_id: String::new(),
+            notify_on_panic_stop: true,
+            notify_on_high_tier_pending: true,
+            notify_on_cron_completed: true,
+        }
+    }
+}
+
+impl NotifyConfig {
+    pub fn build_channel(&self) -> Option<WebhookChannel> {
+        if !self.enable_webhook {
+            return None;
+        }
+        match self.webhook_provider.as_str() {
+            "bark" if !self.webhook_url.trim().is_empty() => Some(WebhookChannel::Bark {
+                endpoint_url: self.webhook_url.trim().to_owned(),
+            }),
+            "feishu" if !self.webhook_url.trim().is_empty() => Some(WebhookChannel::Feishu {
+                webhook_url: self.webhook_url.trim().to_owned(),
+            }),
+            "wecom" if !self.webhook_url.trim().is_empty() => Some(WebhookChannel::WeCom {
+                webhook_url: self.webhook_url.trim().to_owned(),
+            }),
+            "telegram"
+                if !self.telegram_bot_token.trim().is_empty()
+                    && !self.telegram_chat_id.trim().is_empty() =>
+            {
+                Some(WebhookChannel::Telegram {
+                    bot_token: self.telegram_bot_token.trim().to_owned(),
+                    chat_id: self.telegram_chat_id.trim().to_owned(),
+                })
+            }
+            "generic" if !self.webhook_url.trim().is_empty() => Some(WebhookChannel::Generic {
+                url: self.webhook_url.trim().to_owned(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+pub fn notify_config_path(data_root: &Path) -> PathBuf {
+    data_root.join("notify_config.json")
+}
+
+pub fn load_notify_config(data_root: &Path) -> NotifyConfig {
+    let p = notify_config_path(data_root);
+    std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str::<NotifyConfig>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_notify_config(data_root: &Path, cfg: &NotifyConfig) -> anyhow::Result<PathBuf> {
+    std::fs::create_dir_all(data_root)?;
+    let p = notify_config_path(data_root);
+    let body = serde_json::to_string_pretty(cfg)?;
+    std::fs::write(&p, body)?;
+    Ok(p)
+}
+
+/// Dispatches both Windows Toast (if enabled) and Webhook (if configured) according to severity.
+pub async fn dispatch_notification(
+    data_root: &Path,
+    msg: &NotificationMessage,
+    force_send: bool,
+) -> (bool, Option<String>) {
+    let cfg = load_notify_config(data_root);
+    let allowed = force_send
+        || match msg.severity {
+            NotifySeverity::PanicStop => cfg.notify_on_panic_stop,
+            NotifySeverity::PendingApproval => cfg.notify_on_high_tier_pending,
+            NotifySeverity::Info => cfg.notify_on_cron_completed,
+        };
+    if !allowed {
+        return (false, None);
+    }
+
+    let mut toast_sent = false;
+    if cfg.enable_toast {
+        send_windows_toast(msg);
+        toast_sent = true;
+    }
+
+    let webhook_status = if let Some(channel) = cfg.build_channel() {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_default();
+        match send_webhook_with_retry(&client, &channel, msg, 2).await {
+            Ok(()) => Some("webhook_ok".to_owned()),
+            Err(err) => Some(format!("webhook_error: {err}")),
+        }
+    } else {
+        None
+    };
+
+    (toast_sent, webhook_status)
 }
 
 #[cfg(test)]

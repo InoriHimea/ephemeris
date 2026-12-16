@@ -185,6 +185,16 @@ class _ScriptEditorPageState extends State<ScriptEditorPage> {
           'categories': ['servant', 'craft_essence'],
         };
         break;
+      case 'plan_maintenance':
+        step = {
+          'kind': 'plan_maintenance',
+          'label': '核算低/高阶维护计划',
+          'enabled': true,
+          'include_enhancer': true,
+          'include_seller': true,
+          'enqueue_high_tier': true,
+        };
+        break;
       case 'auto_lock':
         step = {
           'kind': 'auto_lock',
@@ -741,6 +751,10 @@ class _ScriptEditorPageState extends State<ScriptEditorPage> {
               onPressed: () => _addStep('compute_duplicate_stats'),
             ),
             ActionChip(
+              label: const Text('+ 维护计划'),
+              onPressed: () => _addStep('plan_maintenance'),
+            ),
+            ActionChip(
               label: const Text('+ 按需加锁'),
               onPressed: () => _addStep('auto_lock'),
             ),
@@ -863,6 +877,8 @@ class _ScriptEditorPageState extends State<ScriptEditorPage> {
         return '目标=${st['container_id']} / ${st['asset_category']}';
       case 'compute_duplicate_stats':
         return '从者保留=${st['servant_keep_target'] ?? 5} · 礼装保留=${st['ce_keep_target'] ?? 5}';
+      case 'plan_maintenance':
+        return '强化=${st['include_enhancer'] ?? true} · 变还=${st['include_seller'] ?? true} · 入队高阶=${st['enqueue_high_tier'] ?? true}';
       case 'auto_lock':
         return '容器=${st['container_id']} · 分类=${st['asset_category']} · dry_run=${st['dry_run'] ?? true} · 上限=${st['max_locks_per_run'] ?? 30}';
       case 'wait':

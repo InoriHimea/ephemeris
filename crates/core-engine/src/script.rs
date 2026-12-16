@@ -104,6 +104,18 @@ pub enum ScriptStep {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_csv_path: Option<String>,
     },
+    PlanMaintenance {
+        #[serde(default)]
+        label: String,
+        #[serde(default = "default_true")]
+        enabled: bool,
+        #[serde(default = "default_true")]
+        include_enhancer: bool,
+        #[serde(default = "default_true")]
+        include_seller: bool,
+        #[serde(default = "default_true")]
+        enqueue_high_tier: bool,
+    },
     AutoLock {
         #[serde(default)]
         label: String,
@@ -149,6 +161,7 @@ impl ScriptStep {
             Self::Navigate { .. } => "navigate",
             Self::ScanInventory { .. } => "scan_inventory",
             Self::ComputeDuplicateStats { .. } => "compute_duplicate_stats",
+            Self::PlanMaintenance { .. } => "plan_maintenance",
             Self::AutoLock { .. } => "auto_lock",
             Self::Wait { .. } => "wait",
             Self::Note { .. } => "note",
@@ -160,6 +173,7 @@ impl ScriptStep {
             Self::Navigate { label, .. }
             | Self::ScanInventory { label, .. }
             | Self::ComputeDuplicateStats { label, .. }
+            | Self::PlanMaintenance { label, .. }
             | Self::AutoLock { label, .. }
             | Self::Wait { label, .. }
             | Self::Note { label, .. } => label,
@@ -171,6 +185,7 @@ impl ScriptStep {
             Self::Navigate { enabled, .. }
             | Self::ScanInventory { enabled, .. }
             | Self::ComputeDuplicateStats { enabled, .. }
+            | Self::PlanMaintenance { enabled, .. }
             | Self::AutoLock { enabled, .. }
             | Self::Wait { enabled, .. }
             | Self::Note { enabled, .. } => *enabled,
@@ -356,6 +371,7 @@ pub fn validate_script(script: &TaskScript) -> ScriptValidationReport {
                     });
                 }
             }
+            ScriptStep::PlanMaintenance { .. } => {}
             ScriptStep::AutoLock {
                 container_id,
                 asset_category,

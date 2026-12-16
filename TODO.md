@@ -55,6 +55,13 @@
         - [x] `FEAT-FGO-15` 重复数量统计（只读）：`core-ledger::compute_duplicate_stats` + `ledger.duplicate_stats` RPC + UTF-8 BOM CSV/JSON 导出 + `ephemeris-cli duplicates` + Flutter「资产图鉴 → 重复统计 & 加锁」对账看板（含持有/锁定/未锁/需保留/可加锁/可售出/异常 `持有<保留且0锁定` 与 1:1 对账校验）。
         - [x] `FEAT-FGO-16` 按需加锁（只加锁绝不解锁）：`ephemerisd::auto_lock`（5 层 Fail-Closed 护栏：卡框存在 + `lock_score < 0.35` 只锁不解 + `0.995/0.015` 严格写门禁 + 配额扣减 + 默认 Dry-Run 与执行前后截图/SQLite 审计留证）+ `inventory.auto_lock` RPC + `ephemeris-cli auto-lock` + Flutter Dry-Run/二次确认触发；含 `MockReplay` 完整单测。
         - [x] `FEAT-CORE-07` 自动化任务脚本与客户端编辑器：设计规格 [automation-script-spec.md](docs/specs/automation-script-spec.md) + `core-engine::script`（`ephemeris.script.v1` 声明式步骤、静态安全护栏校验、3 套内置 FGO 国服脚本）+ `ephemerisd::script_runner`（`~/.ephemeris/scripts/` CRUD + Dry-Run 预览 + 实机执行）+ `script.*` RPC + `ephemeris-cli script` + Flutter「任务脚本」可视化步骤/JSON 双向编辑器。
+      - [x] **V1 全功能闭环补齐（2026-12-16，进入统一实机调试阶段）**：
+        - [x] `FEAT-CORE-03` 多账号与设备档案管理：`account.{list,upsert,delete}` RPC + `ephemeris-cli account` + Flutter 顶部栏账号切换器与多账号管理弹窗（账本、策略、待办、审计日志全链路物理隔离）。
+        - [x] `FEAT-CORE-04` 后台 Cron 定时调度引擎：`EphemerisDaemon::run` 内置 30 秒周期调度循环（支持 `fgo-inventory-scanner` / `fgo-maintenance-planner` / `script:<id>` 任务链、自动更新 `last_run_at/last_status/next_run_at`）+ `cron.{delete,trigger_now}` RPC + Flutter 定时面板立即执行/删除/脚本选择。
+        - [x] `FEAT-CORE-05` 桌面 Toast 与 Webhook 告警中心：`~/.ephemeris/notify_config.json` 持久化 + `notify.{get_config,save_config,test}` RPC + `ephemeris-cli notify-test` + 自动接入急停熔断、新增高阶待办与定时巡检事件 + Flutter 通知配置与测试面板。
+        - [x] `FEAT-FGO-04..14` + `FEAT-UI-03` 低/高阶维护计划实装：`ephemerisd::fgo_planner` 接入 `fgo-card-enhancer` 与 `fgo-card-seller`（强制 `FEAT-SAFE-03` 24h 双仓新鲜度门禁 + 自动合并 `retention_policies` 5★白名单/保留数 + 去重入队 `pending_high_tier_actions`）+ `fgo.plan_maintenance` RPC + `ephemeris-cli plan` + 任务脚本 `plan_maintenance` 步骤 + Flutter「高阶审阅」一键生成/预览/签发 `QuotaToken`。
+        - [x] `FEAT-UI-04` / `FEAT-PLUG-01` / `FEAT-FGO-01` 插件策略持久化与扩展管理：`plugin.{get_config,save_config}` 持久化至 SQLite + Flutter「插件配置」全面接通 `fgo-card-seller`/`fgo-card-enhancer` 双向读写、`.epkg` 插件热加载与特征包代理同步。
+        - [x] `FEAT-FGO-02` 盘点中段弹窗看门狗：`scan_inventory_with_driver` 新增连续 2 帧确认的盘点中途非仓库/弹窗中断守卫（防误杀过渡帧，持续中断时 fail-closed 中止且不写残缺快照，含 `MockReplay` 单测）。
       - [x] 垃圾快照已删除（本人 2026-12-16 同意）：`01a27a61-4508-706d-b13a-1652160bdea7`（保管室从者，36 条 assets）已从 `warehouse_snapshots`/`assets` 删除；删除前用 SQLite backup API 备份到 `~/.ephemeris/backup-before-delete-20261216-001616.db`。
     - **rc.23 实机结果（2026-12-16 00:30–00:44，本人从「灵基保管室」页启动、全 5 阶段，日志 `ephemerisd-20261216.log` + 账本）**：
       - [x] 空筛选结果按 0 件记录：保管室从者阶段筛选勾选通过（`thumb=379 kind_y=551`，打开即命中、0 轮滚动）后命中「没有符合设定条件的对象。」，`pages=0 items=0 unknown=0`，账本无垃圾行（快照 `01a27a95-b2cd-…`）。

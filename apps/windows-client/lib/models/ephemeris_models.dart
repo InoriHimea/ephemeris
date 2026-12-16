@@ -961,3 +961,177 @@ class ScriptRunResultModel {
     );
   }
 }
+
+// ============================================================================
+// FEAT-CORE-03 / FEAT-CORE-05 / FEAT-FGO-04..14 Models
+// ============================================================================
+
+class AccountProfileModel {
+  final String accountProfileId;
+  final String displayName;
+  final String gameId;
+  final String deviceDriver;
+  final String deviceUri;
+  final Map<String, dynamic> pluginConfigs;
+
+  const AccountProfileModel({
+    required this.accountProfileId,
+    required this.displayName,
+    required this.gameId,
+    required this.deviceDriver,
+    required this.deviceUri,
+    this.pluginConfigs = const {},
+  });
+
+  factory AccountProfileModel.fromJson(Map<String, dynamic> j) {
+    return AccountProfileModel(
+      accountProfileId: (j['account_profile_id'] as String?) ?? 'acc-main',
+      displayName: (j['display_name'] as String?) ?? '默认账号',
+      gameId: (j['game_id'] as String?) ?? 'game-fgo-cn',
+      deviceDriver: (j['device_driver'] as String?) ?? 'mumu12',
+      deviceUri: (j['device_uri'] as String?) ?? '',
+      pluginConfigs:
+          (j['plugin_configs_json'] as Map<String, dynamic>?) ?? const {},
+    );
+  }
+}
+
+class NotifyConfigModel {
+  bool enableToast;
+  bool enableWebhook;
+  String webhookProvider;
+  String webhookUrl;
+  String telegramBotToken;
+  String telegramChatId;
+  bool notifyOnPanicStop;
+  bool notifyOnHighTierPending;
+  bool notifyOnCronCompleted;
+  final String? configPath;
+
+  NotifyConfigModel({
+    this.enableToast = true,
+    this.enableWebhook = false,
+    this.webhookProvider = 'bark',
+    this.webhookUrl = '',
+    this.telegramBotToken = '',
+    this.telegramChatId = '',
+    this.notifyOnPanicStop = true,
+    this.notifyOnHighTierPending = true,
+    this.notifyOnCronCompleted = true,
+    this.configPath,
+  });
+
+  factory NotifyConfigModel.fromJson(Map<String, dynamic> j) {
+    return NotifyConfigModel(
+      enableToast: (j['enable_toast'] as bool?) ?? true,
+      enableWebhook: (j['enable_webhook'] as bool?) ?? false,
+      webhookProvider: (j['webhook_provider'] as String?) ?? 'bark',
+      webhookUrl: (j['webhook_url'] as String?) ?? '',
+      telegramBotToken: (j['telegram_bot_token'] as String?) ?? '',
+      telegramChatId: (j['telegram_chat_id'] as String?) ?? '',
+      notifyOnPanicStop: (j['notify_on_panic_stop'] as bool?) ?? true,
+      notifyOnHighTierPending:
+          (j['notify_on_high_tier_pending'] as bool?) ?? true,
+      notifyOnCronCompleted: (j['notify_on_cron_completed'] as bool?) ?? true,
+      configPath: j['config_path'] as String?,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'enable_toast': enableToast,
+        'enable_webhook': enableWebhook,
+        'webhook_provider': webhookProvider,
+        'webhook_url': webhookUrl,
+        'telegram_bot_token': telegramBotToken,
+        'telegram_chat_id': telegramChatId,
+        'notify_on_panic_stop': notifyOnPanicStop,
+        'notify_on_high_tier_pending': notifyOnHighTierPending,
+        'notify_on_cron_completed': notifyOnCronCompleted,
+      };
+}
+
+class PlannedLowTierStepModel {
+  final String pluginId;
+  final String stepId;
+  final String description;
+
+  const PlannedLowTierStepModel({
+    required this.pluginId,
+    required this.stepId,
+    required this.description,
+  });
+
+  factory PlannedLowTierStepModel.fromJson(Map<String, dynamic> j) {
+    return PlannedLowTierStepModel(
+      pluginId: (j['plugin_id'] as String?) ?? '',
+      stepId: (j['step_id'] as String?) ?? '',
+      description: (j['description'] as String?) ?? '',
+    );
+  }
+}
+
+class MaintenancePlanResultModel {
+  final bool dualContainerFresh;
+  final List<String> missingOrStaleContainers;
+  final List<PlannedLowTierStepModel> lowTierSteps;
+  final int proposedHighTierCount;
+  final int newlyEnqueuedHighTierCount;
+  final bool sellerBlockedByFreshnessGate;
+
+  const MaintenancePlanResultModel({
+    required this.dualContainerFresh,
+    required this.missingOrStaleContainers,
+    required this.lowTierSteps,
+    required this.proposedHighTierCount,
+    required this.newlyEnqueuedHighTierCount,
+    required this.sellerBlockedByFreshnessGate,
+  });
+
+  factory MaintenancePlanResultModel.fromJson(Map<String, dynamic> j) {
+    final missing = (j['missing_or_stale_containers'] as List<dynamic>? ??
+            const [])
+        .map((e) => e.toString())
+        .toList();
+    final low = (j['low_tier_steps'] as List<dynamic>? ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map(PlannedLowTierStepModel.fromJson)
+        .toList();
+    return MaintenancePlanResultModel(
+      dualContainerFresh: (j['dual_container_fresh'] as bool?) ?? false,
+      missingOrStaleContainers: missing,
+      lowTierSteps: low,
+      proposedHighTierCount:
+          (j['proposed_high_tier_count'] as num?)?.toInt() ?? 0,
+      newlyEnqueuedHighTierCount:
+          (j['newly_enqueued_high_tier_count'] as num?)?.toInt() ?? 0,
+      sellerBlockedByFreshnessGate:
+          (j['seller_blocked_by_freshness_gate'] as bool?) ?? false,
+    );
+  }
+}
+
+class InstalledPluginModel {
+  final String pluginId;
+  final String name;
+  final String version;
+  final String gameId;
+  final bool signatureVerified;
+
+  const InstalledPluginModel({
+    required this.pluginId,
+    required this.name,
+    required this.version,
+    required this.gameId,
+    required this.signatureVerified,
+  });
+
+  factory InstalledPluginModel.fromJson(Map<String, dynamic> j) {
+    return InstalledPluginModel(
+      pluginId: (j['plugin_id'] as String?) ?? '',
+      name: (j['name'] as String?) ?? '',
+      version: (j['version'] as String?) ?? '1.0.0',
+      gameId: (j['game_id'] as String?) ?? 'game-fgo-cn',
+      signatureVerified: (j['signature_verified'] as bool?) ?? false,
+    );
+  }
+}

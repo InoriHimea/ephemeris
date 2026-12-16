@@ -12,6 +12,14 @@ class DaemonService extends ChangeNotifier {
   static const String defaultAccountId = 'acc-main';
   static const String defaultGameId = 'game-fgo-cn';
 
+  /// Active selected account profile ID (`FEAT-CORE-03` multi-account isolation).
+  String activeAccountId = defaultAccountId;
+  List<AccountProfileModel> accountProfiles = [];
+  NotifyConfigModel? notifyConfig;
+  MaintenancePlanResultModel? lastMaintenancePlan;
+  bool plannerBusy = false;
+  List<InstalledPluginModel> installedPlugins = [];
+
   bool connected = false;
   bool connecting = false;
   bool busy = false;
@@ -363,6 +371,9 @@ class DaemonService extends ChangeNotifier {
       refreshRuntimeLogs(),
       refreshDuplicateStats(),
       refreshScripts(),
+      refreshAccounts(),
+      refreshNotifyConfig(),
+      refreshInstalledPlugins(),
     ]);
   }
 
@@ -826,7 +837,7 @@ class DaemonService extends ChangeNotifier {
     if (!connected) return;
     try {
       final gal = await _call('ledger.gallery', const {
-        'account_profile_id': defaultAccountId,
+        'account_profile_id': activeAccountId,
         'game_id': defaultGameId,
         'owned_only': false,
       }) as Map<String, dynamic>;
@@ -846,7 +857,7 @@ class DaemonService extends ChangeNotifier {
 
     try {
       final logsRaw = await _call('ledger.list_audit_logs', const {
-        'account_profile_id': defaultAccountId,
+        'account_profile_id': activeAccountId,
         'limit': 120,
       }) as List<dynamic>;
       auditLogs = logsRaw
@@ -861,7 +872,7 @@ class DaemonService extends ChangeNotifier {
     if (!connected) return;
     try {
       final raw = await _call('ledger.list_pending_actions', const {
-        'account_profile_id': defaultAccountId,
+        'account_profile_id': activeAccountId,
       }) as List<dynamic>;
       pendingActions = raw
           .whereType<Map<String, dynamic>>()
@@ -1136,7 +1147,7 @@ class DaemonService extends ChangeNotifier {
 
     try {
       await _call('session.start', {
-        'account_profile_id': defaultAccountId,
+        'account_profile_id': activeAccountId,
         'game_id': defaultGameId,
         'device_uri': deviceUri,
         'is_write_session': false,
@@ -1207,7 +1218,7 @@ class DaemonService extends ChangeNotifier {
     if (!connected) return null;
     try {
       final res = await _call('inventory.export', const {
-        'account_profile_id': defaultAccountId,
+        'account_profile_id': activeAccountId,
         'game_id': defaultGameId,
       }) as Map<String, dynamic>;
       final total = (res['total_records'] as num?)?.toInt() ?? 0;
@@ -1294,7 +1305,7 @@ class DaemonService extends ChangeNotifier {
     if (!connected) return;
     try {
       await _call('ledger.update_retention', {
-        'account_profile_id': defaultAccountId,
+        'account_profile_id': activeAccountId,
         'game_id': defaultGameId,
         'asset_id': assetId,
         'whitelisted_for_high_star_burn': allowed,
@@ -1391,7 +1402,7 @@ class DaemonService extends ChangeNotifier {
       final raw = await _call(
         'ai.box_advisor',
         {
-          'account_profile_id': defaultAccountId,
+          'account_profile_id': activeAccountId,
           'question': question,
         },
         timeout: const Duration(seconds: 95),
@@ -1497,7 +1508,7 @@ class DaemonService extends ChangeNotifier {
     if (!connected) return null;
     try {
       final raw = await _call('ledger.duplicate_stats', {
-        'account_profile_id': defaultAccountId,
+        'account_profile_id': activeAccountId,
         'game_id': defaultGameId,
         'servant_keep_target': servantKeep,
         'ce_keep_target': ceKeep,
@@ -1530,7 +1541,7 @@ class DaemonService extends ChangeNotifier {
       final csvPath = '$baseDir${sep}exports${sep}duplicates_$ts.csv';
       final jsonPath = '$baseDir${sep}exports${sep}duplicates_$ts.json';
       final raw = await _call('ledger.duplicate_stats', {
-        'account_profile_id': defaultAccountId,
+        'account_profile_id': activeAccountId,
         'game_id': defaultGameId,
         'servant_keep_target': servantKeep,
         'ce_keep_target': ceKeep,
@@ -1575,7 +1586,7 @@ class DaemonService extends ChangeNotifier {
       final raw = await _call(
         'inventory.auto_lock',
         {
-          'account_profile_id': defaultAccountId,
+          'account_profile_id': activeAccountId,
           'game_id': defaultGameId,
           'device_uri': deviceUri,
           'container_id': containerId,
@@ -1715,7 +1726,7 @@ class DaemonService extends ChangeNotifier {
         {
           if (scriptId != null) 'script_id': scriptId,
           if (scriptJson != null) 'script_json': scriptJson,
-          'account_profile_id': defaultAccountId,
+          'account_profile_id': activeAccountId,
           if (deviceUri != null && deviceUri.isNotEmpty) 'device_uri': deviceUri,
           'dry_run': dryRun,
         },
@@ -1734,6 +1745,318 @@ class DaemonService extends ChangeNotifier {
       return null;
     } finally {
       scriptBusy = false;
+      notifyListeners();
+    }
+  }
+
+  // ============================================================================
+  // FEAT-CORE-03: Multi-Account Profiles (`account.*`)
+  // ============================================================================
+
+  Future<void> refreshAccounts() async {
+    if (!connected) return;
+    try {
+      final raw = await _call('account.list', const {}) as List<dynamic>;
+      accountProfiles = raw
+          .whereType<Map<String, dynamic>>()
+          .map(AccountProfileModel.fromJson)
+          .toList();
+      if (accountProfiles.isNotEmpty &&
+          !accountProfiles.any((a) => a.accountProfileId == activeAccountId)) {
+        activeAccountId = accountProfiles.first.accountProfileId;
+      }
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  Future<void> selectAccount(String accountId) async {
+    if (accountId == activeAccountId) return;
+    activeAccountId = accountId;
+    statusMessage = '已切换当前账号档案 -> $accountId';
+    notifyListeners();
+    await Future.wait([
+      refreshGalleryAndAudit(),
+      refreshPendingActions(),
+      refreshDuplicateStats(),
+    ]);
+  }
+
+  Future<bool> upsertAccount({
+    required String id,
+    required String displayName,
+    String gameId = defaultGameId,
+    String deviceUri = 'mumu12://0',
+  }) async {
+    if (!connected) return false;
+    try {
+      final driver = deviceUri.startsWith('adb://')
+          ? 'android_direct'
+          : (deviceUri.startsWith('ldplayer9://') ? 'ldplayer9' : 'mumu12');
+      await _call('account.upsert', {
+        'account_profile_id': id,
+        'display_name': displayName,
+        'game_id': gameId,
+        'device_driver': driver,
+        'device_uri': deviceUri,
+      });
+      await refreshAccounts();
+      await selectAccount(id);
+      return true;
+    } catch (e) {
+      lastError = '保存账号档案失败：$e';
+      notifyListeners();
+      return false;
+    }
+  }
+
+  Future<bool> deleteAccount(String id) async {
+    if (!connected) return false;
+    try {
+      await _call('account.delete', {'account_profile_id': id});
+      if (activeAccountId == id) {
+        activeAccountId = defaultAccountId;
+      }
+      await refreshAccounts();
+      await refreshGalleryAndAudit();
+      return true;
+    } catch (e) {
+      lastError = '删除账号档案失败：$e';
+      notifyListeners();
+      return false;
+    }
+  }
+
+  // ============================================================================
+  // FEAT-FGO-04..14: Two-Tier Maintenance Planner (`fgo.plan_maintenance`)
+  // ============================================================================
+
+  Future<MaintenancePlanResultModel?> runMaintenancePlanner({
+    bool includeEnhancer = true,
+    bool includeSeller = true,
+    bool enqueueHighTier = true,
+  }) async {
+    if (!connected || plannerBusy) return null;
+    plannerBusy = true;
+    lastError = null;
+    statusMessage = '正在基于双仓账本核算强化/搓丸子/变还计划（强制新鲜度与千里眼护栏）...';
+    notifyListeners();
+    try {
+      final raw = await _call('fgo.plan_maintenance', {
+        'account_profile_id': activeAccountId,
+        'game_id': defaultGameId,
+        'include_enhancer': includeEnhancer,
+        'include_seller': includeSeller,
+        'enqueue_high_tier': enqueueHighTier,
+      }) as Map<String, dynamic>;
+      lastMaintenancePlan = MaintenancePlanResultModel.fromJson(raw);
+      final p = lastMaintenancePlan!;
+      statusMessage =
+          '维护计划生成完成：双仓新鲜=${p.dualContainerFresh ? "是" : "否"} · 一级自动 ${p.lowTierSteps.length} 项 · 高阶待办 ${p.proposedHighTierCount} 项（新增入队 ${p.newlyEnqueuedHighTierCount}）';
+      await refreshPendingActions();
+      return p;
+    } catch (e) {
+      lastError = '生成维护计划失败：$e';
+      statusMessage = '生成维护计划失败';
+      return null;
+    } finally {
+      plannerBusy = false;
+      notifyListeners();
+    }
+  }
+
+  // ============================================================================
+  // FEAT-CORE-05: Toast & Webhook Notification Config (`notify.*`)
+  // ============================================================================
+
+  Future<void> refreshNotifyConfig() async {
+    if (!connected) return;
+    try {
+      final raw =
+          await _call('notify.get_config', const {}) as Map<String, dynamic>;
+      notifyConfig = NotifyConfigModel.fromJson(raw);
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  Future<bool> saveNotifyConfig(NotifyConfigModel cfg) async {
+    if (!connected) return false;
+    try {
+      await _call('notify.save_config', cfg.toJson());
+      await refreshNotifyConfig();
+      statusMessage = '已保存通知与 Webhook 告警配置';
+      notifyListeners();
+      return true;
+    } catch (e) {
+      lastError = '保存通知配置失败：$e';
+      notifyListeners();
+      return false;
+    }
+  }
+
+  Future<String?> sendTestNotification() async {
+    if (!connected) return null;
+    try {
+      final raw =
+          await _call('notify.test', const {}) as Map<String, dynamic>;
+      final toast = (raw['toast_sent'] as bool?) ?? false;
+      final hook = raw['webhook_status'] as String?;
+      final msg =
+          '通知测试已发出：Toast=${toast ? "已发送" : "未开启"} · Webhook=${hook ?? "未启用"}';
+      statusMessage = msg;
+      notifyListeners();
+      return msg;
+    } catch (e) {
+      lastError = '通知测试失败：$e';
+      notifyListeners();
+      return null;
+    }
+  }
+
+  // ============================================================================
+  // FEAT-UI-04 / FEAT-PLUG-01 / FEAT-FGO-01: Plugin Config, .epkg & Assets Sync
+  // ============================================================================
+
+  Future<Map<String, dynamic>> loadPluginConfig(String pluginId) async {
+    if (!connected) return const {};
+    try {
+      final raw = await _call('plugin.get_config', {
+        'account_profile_id': activeAccountId,
+        'plugin_id': pluginId,
+      }) as Map<String, dynamic>;
+      final cfg = raw['config_json'];
+      if (cfg is Map<String, dynamic>) {
+        return cfg;
+      }
+      return const {};
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  Future<bool> savePluginConfig(
+    String pluginId,
+    Map<String, dynamic> configJson,
+  ) async {
+    if (!connected) return false;
+    try {
+      await _call('plugin.save_config', {
+        'account_profile_id': activeAccountId,
+        'plugin_id': pluginId,
+        'config_json': configJson,
+      });
+      statusMessage = '已保存插件 `$pluginId` 配置至当前账号 ($activeAccountId)';
+      notifyListeners();
+      return true;
+    } catch (e) {
+      lastError = '保存插件配置失败：$e';
+      notifyListeners();
+      return false;
+    }
+  }
+
+  Future<void> refreshInstalledPlugins() async {
+    if (!connected) return;
+    try {
+      final raw = await _call('plugin.list', const {}) as List<dynamic>;
+      installedPlugins = raw
+          .whereType<Map<String, dynamic>>()
+          .map(InstalledPluginModel.fromJson)
+          .toList();
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  Future<bool> installEpkgPlugin(String filePath) async {
+    if (!connected) return false;
+    try {
+      await _call('plugin.install', {'file_path': filePath});
+      await refreshInstalledPlugins();
+      statusMessage = '已加载 .epkg 插件 -> $filePath';
+      notifyListeners();
+      return true;
+    } catch (e) {
+      lastError = '加载 .epkg 插件失败：$e';
+      notifyListeners();
+      return false;
+    }
+  }
+
+  Future<String?> syncAssetsPack({
+    String mode = 'local_builder',
+    String? proxy,
+  }) async {
+    if (!connected) return null;
+    busy = true;
+    statusMessage = '正在同步/重建 FGO 国服特征包 (.ephpack)...';
+    notifyListeners();
+    try {
+      final raw = await _call(
+        'assets.sync',
+        {
+          'game_id': defaultGameId,
+          'mode': mode,
+          if (proxy != null && proxy.trim().isNotEmpty) 'proxy': proxy.trim(),
+        },
+        timeout: const Duration(minutes: 5),
+      ) as Map<String, dynamic>;
+      final ver = (raw['pack_version'] as String?) ?? 'ok';
+      final msg = '特征包同步任务响应：$ver';
+      statusMessage = msg;
+      await refreshGalleryAndAudit();
+      return msg;
+    } catch (e) {
+      lastError = '特征包同步失败：$e';
+      return null;
+    } finally {
+      busy = false;
+      notifyListeners();
+    }
+  }
+
+  // ============================================================================
+  // FEAT-CORE-04: Cron Delete & Immediate Trigger
+  // ============================================================================
+
+  Future<bool> deleteCronSchedule(String scheduleId) async {
+    if (!connected) return false;
+    try {
+      await _call('cron.delete', {'schedule_id': scheduleId});
+      await refreshCronSchedules();
+      statusMessage = '已删除定时计划 `$scheduleId`';
+      notifyListeners();
+      return true;
+    } catch (e) {
+      lastError = '删除定时计划失败：$e';
+      notifyListeners();
+      return false;
+    }
+  }
+
+  Future<String?> triggerCronNow(String scheduleId) async {
+    if (!connected) return null;
+    busy = true;
+    statusMessage = '正在立即执行定时计划 `$scheduleId`...';
+    notifyListeners();
+    try {
+      final raw = await _call(
+        'cron.trigger_now',
+        {
+          'schedule_id': scheduleId,
+          if (selectedDeviceUri != null) 'device_uri': selectedDeviceUri,
+        },
+        timeout: const Duration(minutes: 15),
+      ) as Map<String, dynamic>;
+      final status = (raw['status'] as String?) ?? 'OK';
+      statusMessage = '定时计划 `$scheduleId` 执行完成：$status';
+      await refreshCronSchedules();
+      await refreshGalleryAndAudit();
+      await refreshPendingActions();
+      return status;
+    } catch (e) {
+      lastError = '触发定时计划失败：$e';
+      return null;
+    } finally {
+      busy = false;
       notifyListeners();
     }
   }
