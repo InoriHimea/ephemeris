@@ -78,3 +78,22 @@
 - [x] **T4-06** `[Linux]` 实现一级全自动变还（铜银种火且硬保护礼装经验卡与默认保留金种火、双仓满宝 `1★~3★` 溢出从者且硬保护友情池稀有从者、非千里眼 `3★` 普通礼装，[lib.rs](plugins/fgo-card-seller/src/lib.rs)） `[FEAT-FGO-12]`
 - [x] **T4-07** `[Linux]` 实现二级高阶确认变还规划与执行（`4★/5★` 满宝卡池溢出扣减 `M` 且自动剔除 `0` 金方活动赠送从者、`4★` 溢出礼装校验满破水位 `N` 且剔除羁绊/情人节/纪念/千里眼礼装、`5★` 礼装默认全局只读保护仅放行白名单，[lib.rs](plugins/fgo-card-seller/src/lib.rs)） `[FEAT-FGO-13] [FEAT-FGO-14]`
 - [x] **T4-09** `[Cross]` 完成用户手册（[user-guide.md](docs/user-guide.md)）、插件开发者指南（[plugin-dev-guide.md](docs/plugin-dev-guide.md)）、社区插件模板（[examples/sample-plugin](examples/sample-plugin/src/lib.rs)）与 [CHANGELOG.md](CHANGELOG.md) 更新（Windows 安装包构建流水线已就绪）
+
+
+## 锁定态自动比对（`inventory.lock_audit` / `ephemeris-cli lock-audit`）（2026-12-17 完成）
+
+- 目标：用游戏「灵基变还」页做锁定态的独立真值，和账本 `is_locked` 核对。只读：只拖动列表，绝不点卡 / `决定` / `统一锁定` / `统一标记`，不写账本。
+- 实现：`crates/core-vision/src/return_shop.rs`（5 列页面落位、相邻帧纵向位移测量、页签识别、挂锁探针）、`crates/ephemerisd/src/lock_audit.rs`（审计循环与比对）、RPC `inventory.lock_audit`、CLI `lock-audit`（`craft_essence` / `command_code`）。
+- 实机结论（rc.31，`dd408bf`，CI 产物，独立端点 + 账本拷贝）：
+  - 概念礼装：36 步 106 秒，页面未锁 255 = 账本未锁 255，逐 `asset_id` 差异 0，未识别 0，排序一致，走到锁定区，结论「一致」。这是游戏自身的独立真值，证实 rc.26 的锁定判定对礼装正确。
+  - 指令纹章：1 步 4 秒，页面未锁 7 = 账本未锁 7；6 张识别且与账本一致；1 张页面上的卡未通过识别门槛（账本侧 `cc:8400030`），结论为「不确定」而非「一致」。
+  - 整页清点（离线 Python，98 步）：礼装 846 张，带锁 591 / 未锁 255，与账本总数一致；页头标称 841 与实数 846 差 5，原因未明（与账本无关）。
+  - 该页把未锁卡排在最前；带挂锁卡无需识别。
+- 限制：仅礼装 / 纹章；保管室礼装与从者未覆盖；桌面客户端没有入口；纹章那 1 张未识别卡未深究。
+- 迭代记录（同一功能的修复都记于此）：
+  - rc.28 `4893ceb`：首版；CI 两次因 clippy `chunks_exact_to_as_chunks` 失败（`227aa27`、`f943fe7` 修）。
+  - rc.29 `11e1aad`：实机暴露三缺陷——停止条件（分界落在行中间永不停）、末行空槽误计、页首拖动没动当到底。CI（`11e1aad` 的 rc.29 最终版）：Linux Core 49964513322 / Windows 49964513353 success。
+  - rc.30 `b45a4a7`：按页签几何（错误）+ 页首确认 + 最后一小段位移并入。
+  - rc.31 `dd408bf`：撤回按页签几何（纹章与礼装同网格：卡顶 284、行距 300；239 是列表容器上沿）。
+  - rc.31 CI：Linux Core 49969438202 / Windows 49969438199 success。
+- 未清理：`~/.ephemeris/_shop_dbg*`、桌面 `ephemeris-ci-rc28-test`（CI 包、账本拷贝、截图）——删除需用户确认。
