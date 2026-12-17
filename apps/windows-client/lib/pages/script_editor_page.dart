@@ -211,6 +211,19 @@ class _ScriptEditorPageState extends State<ScriptEditorPage> {
           'asset_ids_filter': <String>[],
         };
         break;
+      case 'mm_daily_harvest':
+        step = {
+          'kind': 'mm_daily_harvest',
+          'label': 'MementoMori 每日收菜 (默认 Dry-Run)',
+          'enabled': true,
+          'tasks': <String>[],
+          'dry_run': true,
+          'only_when_red_dot_present': false,
+          'max_fast_battle_runs': 1,
+          'max_tower_sweeps': 3,
+          'max_arena_battles': 5,
+        };
+        break;
       case 'wait':
         step = {
           'kind': 'wait',
@@ -759,6 +772,10 @@ class _ScriptEditorPageState extends State<ScriptEditorPage> {
               onPressed: () => _addStep('auto_lock'),
             ),
             ActionChip(
+              label: const Text('+ MM 收菜'),
+              onPressed: () => _addStep('mm_daily_harvest'),
+            ),
+            ActionChip(
               label: const Text('+ 导航'),
               onPressed: () => _addStep('navigate'),
             ),
@@ -881,6 +898,8 @@ class _ScriptEditorPageState extends State<ScriptEditorPage> {
         return '强化=${st['include_enhancer'] ?? true} · 变还=${st['include_seller'] ?? true} · 入队高阶=${st['enqueue_high_tier'] ?? true}';
       case 'auto_lock':
         return '容器=${st['container_id']} · 分类=${st['asset_category']} · dry_run=${st['dry_run'] ?? true} · 上限=${st['max_locks_per_run'] ?? 30}';
+      case 'mm_daily_harvest':
+        return 'MementoMori 收菜 · dry_run=${st['dry_run'] ?? true} · 红点过滤=${st['only_when_red_dot_present'] ?? false} · 零花钻锁定';
       case 'wait':
         return '等待 ${st['ms'] ?? 0} ms';
       default:

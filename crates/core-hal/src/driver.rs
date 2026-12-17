@@ -361,3 +361,69 @@ pub async fn open_live_driver(device_uri: &str) -> Result<OpenedLiveDriver, HalE
         "unsupported device URI scheme: {device_uri}"
     )))
 }
+
+/// Resolves an Ephemeris `device_uri` (`mumu12://0`, `ldplayer9://0`, `adb://<serial>`)
+/// to an online ADB serial (connecting `127.0.0.1:<port>` automatically for MuMu 12 when needed).
+pub async fn resolve_device_adb_serial(device_uri: &str) -> Result<String, HalError> {
+    if let Some(serial) = device_uri.strip_prefix("adb://") {
+        let trimmed = serial.trim();
+        if trimmed.is_empty() {
+            return Err(HalError::InvalidConfig(format!(
+                "empty adb serial in URI: {device_uri}"
+            )));
+        }
+        return Ok(trimmed.to_owned());
+    }
+
+    if let Some(idx_str) = device_uri.strip_prefix("mumu12://") {
+        let index: u32 = idx_str
+            .parse()
+            .map_err(|_| HalError::InvalidConfig(format!("invalid mumu12 URI: {device_uri}")))?;
+        let adb_port = crate::mumu12::MuMu12Enumerator
+            .discover_instances()
+            .await
+            .ok()
+            .and_then(|list| list.into_iter().find(|i| i.index == index))
+            .map(|i| i.adb_port)
+            .unwrap_or(16384 + (index as u16) * 32);
+
+        let tcp_serial = format!("127.0.0.1:{adb_port}");
+        let emu_serial = format!("emulator-{}", 5554 + index * 2);
+
+        if let Ok(devices_out) = crate::android_direct::run_adb_command(
+            None,
+            &["devices", "-l"],
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        {
+            let entries = crate::android_direct::parse_adb_devices_long(&devices_out);
+            if entries
+                .iter()
+                .any(|e| e.serial == tcp_serial && e.state == "device")
+            {
+                return Ok(tcp_serial);
+            }
+            if entries
+                .iter()
+                .any(|e| e.serial == emu_serial && e.state == "device")
+            {
+                return Ok(emu_serial);
+            }
+        }
+
+        let _ = crate::android_direct::adb_connect_wireless(None, &tcp_serial).await;
+        return Ok(tcp_serial);
+    }
+
+    if let Some(idx_str) = device_uri.strip_prefix("ldplayer9://") {
+        let index: u32 = idx_str
+            .parse()
+            .map_err(|_| HalError::InvalidConfig(format!("invalid ldplayer9 URI: {device_uri}")))?;
+        return Ok(format!("emulator-{}", 5554 + index * 2));
+    }
+
+    Err(HalError::InvalidConfig(format!(
+        "device URI `{device_uri}` does not support ADB toolkit operations"
+    )))
+}

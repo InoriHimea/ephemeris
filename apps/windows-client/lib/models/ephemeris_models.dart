@@ -1135,3 +1135,493 @@ class InstalledPluginModel {
     );
   }
 }
+
+class MmAnchorProbeModel {
+  final String key;
+  final String labelZhTw;
+  final String group;
+  final double x;
+  final double y;
+  final double width;
+  final double height;
+  final bool redDotPresent;
+  final double redDotRatio;
+  final bool buttonEnabled;
+
+  const MmAnchorProbeModel({
+    required this.key,
+    required this.labelZhTw,
+    required this.group,
+    required this.x,
+    required this.y,
+    required this.width,
+    required this.height,
+    required this.redDotPresent,
+    required this.redDotRatio,
+    required this.buttonEnabled,
+  });
+
+  factory MmAnchorProbeModel.fromJson(Map<String, dynamic> j) {
+    return MmAnchorProbeModel(
+      key: (j['key'] as String?) ?? '',
+      labelZhTw: (j['label_zh_tw'] as String?) ?? '',
+      group: (j['group'] as String?) ?? '',
+      x: (j['x'] as num?)?.toDouble() ?? 0.0,
+      y: (j['y'] as num?)?.toDouble() ?? 0.0,
+      width: (j['width'] as num?)?.toDouble() ?? 0.0,
+      height: (j['height'] as num?)?.toDouble() ?? 0.0,
+      redDotPresent: (j['red_dot_present'] as bool?) ?? false,
+      redDotRatio: (j['red_dot_ratio'] as num?)?.toDouble() ?? 0.0,
+      buttonEnabled: (j['button_enabled'] as bool?) ?? false,
+    );
+  }
+}
+
+class MmInspectResultModel {
+  final String source;
+  final String transport;
+  final int physicalWidth;
+  final int physicalHeight;
+  final String screenState;
+  final String screenLabelZhTw;
+  final bool bottomNavVisible;
+  final bool modalBackdropDark;
+  final bool anchorsCalibrated;
+  final List<String> activeRedDotKeys;
+  final List<MmAnchorProbeModel> anchorProbes;
+  final String? rawImagePath;
+  final String? overlayOutputPath;
+  final int elapsedMs;
+
+  const MmInspectResultModel({
+    required this.source,
+    required this.transport,
+    required this.physicalWidth,
+    required this.physicalHeight,
+    required this.screenState,
+    required this.screenLabelZhTw,
+    required this.bottomNavVisible,
+    required this.modalBackdropDark,
+    required this.anchorsCalibrated,
+    required this.activeRedDotKeys,
+    required this.anchorProbes,
+    required this.rawImagePath,
+    required this.overlayOutputPath,
+    required this.elapsedMs,
+  });
+
+  factory MmInspectResultModel.fromJson(Map<String, dynamic> j) {
+    return MmInspectResultModel(
+      source: (j['source'] as String?) ?? '',
+      transport: (j['transport'] as String?) ?? '',
+      physicalWidth: (j['physical_width'] as num?)?.toInt() ?? 0,
+      physicalHeight: (j['physical_height'] as num?)?.toInt() ?? 0,
+      screenState: (j['screen_state'] as String?) ?? 'unknown',
+      screenLabelZhTw: (j['screen_label_zh_tw'] as String?) ?? '未識別',
+      bottomNavVisible: (j['bottom_nav_visible'] as bool?) ?? false,
+      modalBackdropDark: (j['modal_backdrop_dark'] as bool?) ?? false,
+      anchorsCalibrated: (j['anchors_calibrated'] as bool?) ?? false,
+      activeRedDotKeys: (j['active_red_dot_keys'] as List<dynamic>? ?? const [])
+          .map((e) => e.toString())
+          .toList(),
+      anchorProbes: (j['anchor_probes'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(MmAnchorProbeModel.fromJson)
+          .toList(),
+      rawImagePath: j['raw_image_path'] as String?,
+      overlayOutputPath: j['overlay_output_path'] as String?,
+      elapsedMs: (j['elapsed_ms'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class MmAnchorProfileModel {
+  final String configPath;
+  final Map<String, dynamic> profileJson;
+  final bool calibrated;
+  final String serverRegion;
+  final String locale;
+  final int? worldId;
+  final int anchorCount;
+  final int forbiddenZoneCount;
+
+  const MmAnchorProfileModel({
+    required this.configPath,
+    required this.profileJson,
+    required this.calibrated,
+    required this.serverRegion,
+    required this.locale,
+    required this.worldId,
+    required this.anchorCount,
+    required this.forbiddenZoneCount,
+  });
+
+  factory MmAnchorProfileModel.fromJson(Map<String, dynamic> j) {
+    return MmAnchorProfileModel(
+      configPath: (j['config_path'] as String?) ?? '',
+      profileJson:
+          (j['profile_json'] as Map<String, dynamic>?) ?? <String, dynamic>{},
+      calibrated: (j['calibrated'] as bool?) ?? false,
+      serverRegion: (j['server_region'] as String?) ?? 'global',
+      locale: (j['locale'] as String?) ?? 'zh-TW',
+      worldId: (j['world_id'] as num?)?.toInt(),
+      anchorCount: (j['anchor_count'] as num?)?.toInt() ?? 0,
+      forbiddenZoneCount: (j['forbidden_zone_count'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class MmStageOutcomeModel {
+  final String taskId;
+  final String titleZhTw;
+  final String status;
+  final int plannedTaps;
+  final int executedTaps;
+  final int skippedDisabledTaps;
+  final int blockedDiamondGuardTaps;
+  final bool? redDotSeen;
+  final String detail;
+
+  const MmStageOutcomeModel({
+    required this.taskId,
+    required this.titleZhTw,
+    required this.status,
+    required this.plannedTaps,
+    required this.executedTaps,
+    required this.skippedDisabledTaps,
+    required this.blockedDiamondGuardTaps,
+    required this.redDotSeen,
+    required this.detail,
+  });
+
+  factory MmStageOutcomeModel.fromJson(Map<String, dynamic> j) {
+    return MmStageOutcomeModel(
+      taskId: (j['task_id'] as String?) ?? '',
+      titleZhTw: (j['title_zh_tw'] as String?) ?? '',
+      status: (j['status'] as String?) ?? '',
+      plannedTaps: (j['planned_taps'] as num?)?.toInt() ?? 0,
+      executedTaps: (j['executed_taps'] as num?)?.toInt() ?? 0,
+      skippedDisabledTaps: (j['skipped_disabled_taps'] as num?)?.toInt() ?? 0,
+      blockedDiamondGuardTaps:
+          (j['blocked_diamond_guard_taps'] as num?)?.toInt() ?? 0,
+      redDotSeen: j['red_dot_seen'] as bool?,
+      detail: (j['detail'] as String?) ?? '',
+    );
+  }
+}
+
+class MmDailyHarvestResultModel {
+  final String accountProfileId;
+  final String gameId;
+  final String deviceUri;
+  final String serverRegion;
+  final String locale;
+  final bool dryRun;
+  final bool anchorsCalibrated;
+  final String initialScreenState;
+  final String initialScreenLabelZhTw;
+  final int totalStages;
+  final int completedStages;
+  final int skippedStages;
+  final int totalPlannedTaps;
+  final int totalExecutedTaps;
+  final int diamondGuardBlocks;
+  final String? beforeOverlayPath;
+  final String? afterScreenshotPath;
+  final int elapsedMs;
+  final List<MmStageOutcomeModel> stages;
+
+  const MmDailyHarvestResultModel({
+    required this.accountProfileId,
+    required this.gameId,
+    required this.deviceUri,
+    required this.serverRegion,
+    required this.locale,
+    required this.dryRun,
+    required this.anchorsCalibrated,
+    required this.initialScreenState,
+    required this.initialScreenLabelZhTw,
+    required this.totalStages,
+    required this.completedStages,
+    required this.skippedStages,
+    required this.totalPlannedTaps,
+    required this.totalExecutedTaps,
+    required this.diamondGuardBlocks,
+    required this.beforeOverlayPath,
+    required this.afterScreenshotPath,
+    required this.elapsedMs,
+    required this.stages,
+  });
+
+  factory MmDailyHarvestResultModel.fromJson(Map<String, dynamic> j) {
+    return MmDailyHarvestResultModel(
+      accountProfileId: (j['account_profile_id'] as String?) ?? 'acc-main',
+      gameId: (j['game_id'] as String?) ?? 'game-mementomori',
+      deviceUri: (j['device_uri'] as String?) ?? '',
+      serverRegion: (j['server_region'] as String?) ?? 'global',
+      locale: (j['locale'] as String?) ?? 'zh-TW',
+      dryRun: (j['dry_run'] as bool?) ?? true,
+      anchorsCalibrated: (j['anchors_calibrated'] as bool?) ?? false,
+      initialScreenState: (j['initial_screen_state'] as String?) ?? 'unknown',
+      initialScreenLabelZhTw:
+          (j['initial_screen_label_zh_tw'] as String?) ?? '未識別',
+      totalStages: (j['total_stages'] as num?)?.toInt() ?? 0,
+      completedStages: (j['completed_stages'] as num?)?.toInt() ?? 0,
+      skippedStages: (j['skipped_stages'] as num?)?.toInt() ?? 0,
+      totalPlannedTaps: (j['total_planned_taps'] as num?)?.toInt() ?? 0,
+      totalExecutedTaps: (j['total_executed_taps'] as num?)?.toInt() ?? 0,
+      diamondGuardBlocks: (j['diamond_guard_blocks'] as num?)?.toInt() ?? 0,
+      beforeOverlayPath: j['before_overlay_path'] as String?,
+      afterScreenshotPath: j['after_screenshot_path'] as String?,
+      elapsedMs: (j['elapsed_ms'] as num?)?.toInt() ?? 0,
+      stages: (j['stages'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(MmStageOutcomeModel.fromJson)
+          .toList(),
+    );
+  }
+}
+
+class ToolkitAppStatusModel {
+  final String id;
+  final String name;
+  final String packageName;
+  final String category;
+  final bool installed;
+  final String? versionName;
+
+  const ToolkitAppStatusModel({
+    required this.id,
+    required this.name,
+    required this.packageName,
+    required this.category,
+    required this.installed,
+    required this.versionName,
+  });
+
+  factory ToolkitAppStatusModel.fromJson(Map<String, dynamic> j) {
+    return ToolkitAppStatusModel(
+      id: (j['id'] as String?) ?? '',
+      name: (j['name'] as String?) ?? '',
+      packageName: (j['package_name'] as String?) ?? '',
+      category: (j['category'] as String?) ?? '',
+      installed: (j['installed'] as bool?) ?? false,
+      versionName: j['version_name'] as String?,
+    );
+  }
+}
+
+class ToolkitEnvStatusModel {
+  final String deviceUri;
+  final String adbSerial;
+  final String androidVersion;
+  final String cpuAbi;
+  final String displaySize;
+  final String systemLocale;
+  final String currentHttpProxy;
+  final String? suggestedHostLanIp;
+  final bool gmsReady;
+  final bool playStoreInstalled;
+  final bool mementomoriInstalled;
+  final bool fgoCnInstalled;
+  final List<ToolkitAppStatusModel> apps;
+
+  const ToolkitEnvStatusModel({
+    required this.deviceUri,
+    required this.adbSerial,
+    required this.androidVersion,
+    required this.cpuAbi,
+    required this.displaySize,
+    required this.systemLocale,
+    required this.currentHttpProxy,
+    required this.suggestedHostLanIp,
+    required this.gmsReady,
+    required this.playStoreInstalled,
+    required this.mementomoriInstalled,
+    required this.fgoCnInstalled,
+    required this.apps,
+  });
+
+  factory ToolkitEnvStatusModel.fromJson(Map<String, dynamic> j) {
+    return ToolkitEnvStatusModel(
+      deviceUri: (j['device_uri'] as String?) ?? '',
+      adbSerial: (j['adb_serial'] as String?) ?? '',
+      androidVersion: (j['android_version'] as String?) ?? '',
+      cpuAbi: (j['cpu_abi'] as String?) ?? '',
+      displaySize: (j['display_size'] as String?) ?? '',
+      systemLocale: (j['system_locale'] as String?) ?? '',
+      currentHttpProxy: (j['current_http_proxy'] as String?) ?? '未設定',
+      suggestedHostLanIp: j['suggested_host_lan_ip'] as String?,
+      gmsReady: (j['gms_ready'] as bool?) ?? false,
+      playStoreInstalled: (j['play_store_installed'] as bool?) ?? false,
+      mementomoriInstalled: (j['mementomori_installed'] as bool?) ?? false,
+      fgoCnInstalled: (j['fgo_cn_installed'] as bool?) ?? false,
+      apps: (j['apps'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(ToolkitAppStatusModel.fromJson)
+          .toList(),
+    );
+  }
+}
+
+class ToolkitPresetModel {
+  final String id;
+  final String name;
+  final String category;
+  final String packageName;
+  final String description;
+  final String actionKind;
+  final String? downloadUrl;
+  final String? officialPageUrl;
+  final bool requiresProxyHint;
+
+  const ToolkitPresetModel({
+    required this.id,
+    required this.name,
+    required this.category,
+    required this.packageName,
+    required this.description,
+    required this.actionKind,
+    required this.downloadUrl,
+    required this.officialPageUrl,
+    required this.requiresProxyHint,
+  });
+
+  factory ToolkitPresetModel.fromJson(Map<String, dynamic> j) {
+    return ToolkitPresetModel(
+      id: (j['id'] as String?) ?? '',
+      name: (j['name'] as String?) ?? '',
+      category: (j['category'] as String?) ?? '',
+      packageName: (j['package_name'] as String?) ?? '',
+      description: (j['description'] as String?) ?? '',
+      actionKind: (j['action_kind'] as String?) ?? '',
+      downloadUrl: j['download_url'] as String?,
+      officialPageUrl: j['official_page_url'] as String?,
+      requiresProxyHint: (j['requires_proxy_hint'] as bool?) ?? false,
+    );
+  }
+}
+
+class ToolkitInstallResultModel {
+  final bool ok;
+  final String deviceUri;
+  final String adbSerial;
+  final String sourceResolved;
+  final String packageFormat;
+  final int apkCount;
+  final int obbCount;
+  final String? sha256;
+  final bool launched;
+  final String message;
+  final int elapsedMs;
+
+  const ToolkitInstallResultModel({
+    required this.ok,
+    required this.deviceUri,
+    required this.adbSerial,
+    required this.sourceResolved,
+    required this.packageFormat,
+    required this.apkCount,
+    required this.obbCount,
+    required this.sha256,
+    required this.launched,
+    required this.message,
+    required this.elapsedMs,
+  });
+
+  factory ToolkitInstallResultModel.fromJson(Map<String, dynamic> j) {
+    return ToolkitInstallResultModel(
+      ok: (j['ok'] as bool?) ?? false,
+      deviceUri: (j['device_uri'] as String?) ?? '',
+      adbSerial: (j['adb_serial'] as String?) ?? '',
+      sourceResolved: (j['source_resolved'] as String?) ?? '',
+      packageFormat: (j['package_format'] as String?) ?? '',
+      apkCount: (j['apk_count'] as num?)?.toInt() ?? 0,
+      obbCount: (j['obb_count'] as num?)?.toInt() ?? 0,
+      sha256: j['sha256'] as String?,
+      launched: (j['launched'] as bool?) ?? false,
+      message: (j['message'] as String?) ?? '',
+      elapsedMs: (j['elapsed_ms'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class ToolkitStageStepModel {
+  final String key;
+  final String label;
+  final String state;
+
+  const ToolkitStageStepModel({
+    required this.key,
+    required this.label,
+    required this.state,
+  });
+
+  factory ToolkitStageStepModel.fromJson(Map<String, dynamic> j) {
+    return ToolkitStageStepModel(
+      key: (j['key'] as String?) ?? '',
+      label: (j['label'] as String?) ?? '',
+      state: (j['state'] as String?) ?? 'pending',
+    );
+  }
+}
+
+class ToolkitProgressModel {
+  final String taskLabel;
+  final String deviceUri;
+  final String stage;
+  final String stageTitle;
+  final int stageIndex;
+  final int totalStages;
+  final double overallProgress;
+  final double? stageProgress;
+  final String detail;
+  final int? bytesDownloaded;
+  final int? bytesTotal;
+  final String status;
+  final List<ToolkitStageStepModel> steps;
+  final int updatedAtMs;
+
+  const ToolkitProgressModel({
+    required this.taskLabel,
+    required this.deviceUri,
+    required this.stage,
+    required this.stageTitle,
+    required this.stageIndex,
+    required this.totalStages,
+    required this.overallProgress,
+    required this.stageProgress,
+    required this.detail,
+    required this.bytesDownloaded,
+    required this.bytesTotal,
+    required this.status,
+    required this.steps,
+    required this.updatedAtMs,
+  });
+
+  bool get isRunning => status == 'running';
+  bool get isDone => status == 'done';
+  bool get isFailed => status == 'failed';
+
+  factory ToolkitProgressModel.fromJson(Map<String, dynamic> j) {
+    return ToolkitProgressModel(
+      taskLabel: (j['task_label'] as String?) ?? '',
+      deviceUri: (j['device_uri'] as String?) ?? '',
+      stage: (j['stage'] as String?) ?? '',
+      stageTitle: (j['stage_title'] as String?) ?? '',
+      stageIndex: (j['stage_index'] as num?)?.toInt() ?? 1,
+      totalStages: (j['total_stages'] as num?)?.toInt() ?? 1,
+      overallProgress: (j['overall_progress'] as num?)?.toDouble() ?? 0.0,
+      stageProgress: (j['stage_progress'] as num?)?.toDouble(),
+      detail: (j['detail'] as String?) ?? '',
+      bytesDownloaded: (j['bytes_downloaded'] as num?)?.toInt(),
+      bytesTotal: (j['bytes_total'] as num?)?.toInt(),
+      status: (j['status'] as String?) ?? 'running',
+      steps: (j['steps'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(ToolkitStageStepModel.fromJson)
+          .toList(),
+      updatedAtMs: (j['updated_at_ms'] as num?)?.toInt() ?? 0,
+    );
+  }
+}

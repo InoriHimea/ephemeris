@@ -15,12 +15,14 @@ members = [
     "plugins/fgo-inventory-scanner",
     "plugins/fgo-card-enhancer",
     "plugins/fgo-card-seller",
+    "plugins/game-mementomori",
+    "plugins/mm-daily-routine",
     "tools/fgo-cn-asset-builder",
     "examples/sample-plugin",
 ]
 
 [workspace.package]
-version = "1.0.0-rc.32"
+version = "1.0.0-rc.33"
 edition = "2021"
 rust-version = "1.97"
 authors = ["Ephemeris Contributors"]
@@ -37,6 +39,8 @@ core-plugin-host = { path = "crates/core-plugin-host" }
 core-ipc = { path = "crates/core-ipc" }
 fgo-card-enhancer = { path = "plugins/fgo-card-enhancer" }
 fgo-card-seller = { path = "plugins/fgo-card-seller" }
+game-mementomori = { path = "plugins/game-mementomori" }
+mm-daily-routine = { path = "plugins/mm-daily-routine" }
 
 anyhow = "1"
 async-trait = "0.1"

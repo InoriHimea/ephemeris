@@ -1,0 +1,626 @@
+import 'dart:convert';
+import 'dart:io';
+import 'package:flutter/material.dart';
+import '../models/ephemeris_models.dart';
+import '../services/daemon_service.dart';
+
+class _MmTaskMeta {
+  final String id;
+  final String title;
+  final String subtitle;
+
+  const _MmTaskMeta(this.id, this.title, this.subtitle);
+}
+
+const List<_MmTaskMeta> _mmDailyTasks = [
+  _MmTaskMeta('auto_battle_claim', '冒險・自動戰鬥領獎', '領取離線收益寶箱，防止滿 24h 溢出'),
+  _MmTaskMeta('free_fast_battle', '冒險・免費高速戰鬥', '上限 1 次，掛載鑽石圖標阻斷守衛'),
+  _MmTaskMeta('gift_box_claim', '禮物箱・一鍵領取', '領取營運補償與每日郵件獎勵'),
+  _MmTaskMeta('friend_points', '好友點數・一鍵收發', '一鍵送出與領取友情點數'),
+  _MmTaskMeta('guild_checkin_and_raid', '公會・簽到與討伐掃蕩', '每日公會簽到與免費公會討伐掃蕩'),
+  _MmTaskMeta('fountain_of_prayers', '試煉・祈願之泉收派', '一鍵領取已完成遠征並派遣現有委託'),
+  _MmTaskMeta('tower_of_infinity_sweep', '試煉・無窮之塔掃蕩', '每日免費掃蕩（上限 ≤3 次，零花鑽）'),
+  _MmTaskMeta('battle_league_free', '試煉・競技場免費挑戰', '選擇底層對手並跳過戰鬥（上限 ≤5 次）'),
+  _MmTaskMeta('daily_missions_claim', '任務・每日獎勵一鍵領取', '末段結算本日收菜達成的活躍度獎勵'),
+];
+
+class MementoMoriPage extends StatefulWidget {
+  final DaemonService daemon;
+
+  const MementoMoriPage({super.key, required this.daemon});
+
+  @override
+  State<MementoMoriPage> createState() => _MementoMoriPageState();
+}
+
+class _MementoMoriPageState extends State<MementoMoriPage> {
+  final Set<String> _selectedTasks = _mmDailyTasks.map((t) => t.id).toSet();
+  bool _dryRun = true;
+  bool _onlyRedDot = false;
+  bool _allowUncalibratedOverride = false;
+  int _maxTowerSweeps = 3;
+  int _maxArenaBattles = 5;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (widget.daemon.connected && widget.daemon.mmAnchors == null) {
+        widget.daemon.refreshMmAnchors();
+      }
+    });
+  }
+
+  Future<void> _confirmAndRunLive(String deviceUri) async {
+    final calibrated = widget.daemon.mmAnchors?.calibrated ?? false;
+    final proceed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('確認在 MuMu 12 上執行實機收菜？'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('目標裝置：$deviceUri（國際服・繁體中文・單服）'),
+            Text('已選階段：${_selectedTasks.length} / ${_mmDailyTasks.length} 項'),
+            const SizedBox(height: 8),
+            const Text(
+              '安全護欄：已強制鎖定「零花鑽模式」與「抽卡/儲值禁區攔截」，按 F12 可隨時急停。',
+              style: TextStyle(fontSize: 12),
+            ),
+            if (!calibrated) ...[
+              const SizedBox(height: 8),
+              Text(
+                _allowUncalibratedOverride
+                    ? '注意：目前錨點尚未標定，但已勾選允許未標定試運行，請全程盯緊模擬器畫面！'
+                    : '注意：目前錨點狀態為「未標定」，守護進程會 Fail-Closed 拒絕實機點擊，請先截屏校對並標記已標定。',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: Colors.orange.shade800,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('確認實機執行'),
+          ),
+        ],
+      ),
+    );
+    if (proceed == true) {
+      await widget.daemon.runMementoMoriHarvest(
+        deviceUri: deviceUri,
+        tasks: _selectedTasks.toList(),
+        dryRun: false,
+        onlyWhenRedDotPresent: _onlyRedDot,
+        allowUncalibratedLive: _allowUncalibratedOverride,
+        maxTowerSweeps: _maxTowerSweeps,
+        maxArenaBattles: _maxArenaBattles,
+      );
+    }
+  }
+
+  Future<void> _showAnchorEditorDialog() async {
+    final current =
+        widget.daemon.mmAnchors ?? await widget.daemon.refreshMmAnchors();
+    if (!mounted || current == null) return;
+
+    final encoder = const JsonEncoder.withIndent('  ');
+    final ctrl =
+        TextEditingController(text: encoder.convert(current.profileJson));
+    bool markCalibrated = current.calibrated;
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('MementoMori 1920x1080 錨點標定配置'),
+          content: SizedBox(
+            width: 680,
+            height: 480,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '配置檔案：${current.configPath}',
+                  style: const TextStyle(fontSize: 12, color: Colors.black54),
+                ),
+                const SizedBox(height: 6),
+                SwitchListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('已確認實機截圖與錨點框對齊（calibrated）'),
+                  subtitle: const Text('未標定狀態下預設只允許 Dry-Run 預演，避免誤點'),
+                  value: markCalibrated,
+                  onChanged: (v) {
+                    setDialogState(() {
+                      markCalibrated = v;
+                      try {
+                        final parsed =
+                            jsonDecode(ctrl.text) as Map<String, dynamic>;
+                        parsed['calibrated'] = v;
+                        ctrl.text = encoder.convert(parsed);
+                      } catch (_) {}
+                    });
+                  },
+                ),
+                const SizedBox(height: 6),
+                Expanded(
+                  child: TextField(
+                    controller: ctrl,
+                    maxLines: null,
+                    expands: true,
+                    style:
+                        const TextStyle(fontFamily: 'Consolas', fontSize: 12),
+                    decoration: const InputDecoration(
+                      border: OutlineInputBorder(),
+                      labelText: 'mm_anchors.json',
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () async {
+                final ok = await widget.daemon.resetMmAnchors();
+                if (ok && ctx.mounted) Navigator.pop(ctx);
+              },
+              child: const Text('重置預設模板'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () async {
+                try {
+                  final parsed =
+                      jsonDecode(ctrl.text) as Map<String, dynamic>;
+                  parsed['calibrated'] = markCalibrated;
+                  final ok = await widget.daemon.saveMmAnchors(parsed);
+                  if (ok && ctx.mounted) Navigator.pop(ctx);
+                } catch (e) {
+                  if (ctx.mounted) {
+                    ScaffoldMessenger.of(ctx).showSnackBar(
+                      SnackBar(content: Text('JSON 格式錯誤：$e')),
+                    );
+                  }
+                }
+              },
+              child: const Text('驗證並儲存'),
+            ),
+          ],
+        ),
+      ),
+    );
+    ctrl.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final d = widget.daemon;
+    final devices = d.devices;
+    final activeDevice = d.selectedDeviceUri ??
+        (devices.isNotEmpty ? devices.first.deviceUri : 'mumu12://0');
+    final anchors = d.mmAnchors;
+    final inspect = d.lastMmInspect;
+    final harvest = d.lastMmHarvest;
+    final previewPath =
+        harvest?.beforeOverlayPath ?? inspect?.overlayOutputPath;
+
+    return Padding(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                'MementoMori 收菜試運行控制台',
+                style: Theme.of(context).textTheme.headlineSmall,
+              ),
+              const Chip(
+                avatar: Icon(Icons.public, size: 16),
+                label: Text('國際服 · 繁體中文 · 單服 · MuMu 12 (16:9)'),
+              ),
+              Chip(
+                avatar: Icon(
+                  (anchors?.calibrated ?? false)
+                      ? Icons.verified
+                      : Icons.tune,
+                  size: 16,
+                  color: (anchors?.calibrated ?? false)
+                      ? Colors.green.shade700
+                      : Colors.orange.shade800,
+                ),
+                label: Text(
+                  (anchors?.calibrated ?? false)
+                      ? '錨點已標定 (${anchors!.anchorCount} 項)'
+                      : '錨點未標定（安全預設僅 Dry-Run）',
+                ),
+              ),
+              const Chip(
+                avatar: Icon(Icons.shield_outlined, size: 16),
+                label: Text('零花鑽保護：強制開啟'),
+              ),
+              FilledButton.tonalIcon(
+                style: FilledButton.styleFrom(
+                  backgroundColor: Colors.red.shade700,
+                  foregroundColor: Colors.white,
+                ),
+                onPressed: () => d.triggerGlobalPanicStop('MM_CONSOLE_STOP'),
+                icon: const Icon(Icons.stop_circle_outlined, size: 18),
+                label: const Text('全局急停 (F12)'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Wrap(
+                    spacing: 12,
+                    runSpacing: 8,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      SizedBox(
+                        width: 260,
+                        child: DropdownButtonFormField<String>(
+                          value: devices.any((x) => x.deviceUri == activeDevice)
+                              ? activeDevice
+                              : null,
+                          decoration: const InputDecoration(
+                            labelText: 'MuMu 12 目標裝置',
+                            isDense: true,
+                            border: OutlineInputBorder(),
+                          ),
+                          hint: Text(activeDevice),
+                          items: devices
+                              .map((dev) => DropdownMenuItem<String>(
+                                    value: dev.deviceUri,
+                                    child: Text(
+                                      '${dev.displayName} (${dev.deviceUri})',
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ))
+                              .toList(),
+                          onChanged: (v) {
+                            if (v != null) d.selectDevice(v);
+                          },
+                        ),
+                      ),
+                      FilterChip(
+                        selected: _dryRun,
+                        label: const Text('Dry-Run 試運行（零點擊）'),
+                        onSelected: (v) => setState(() => _dryRun = v),
+                      ),
+                      FilterChip(
+                        selected: _onlyRedDot,
+                        label: const Text('僅執行偵測到紅點的項目'),
+                        onSelected: (v) => setState(() => _onlyRedDot = v),
+                      ),
+                      if (!(anchors?.calibrated ?? false) && !_dryRun)
+                        FilterChip(
+                          selected: _allowUncalibratedOverride,
+                          label: const Text('允許未標定實機試跑'),
+                          onSelected: (v) =>
+                              setState(() => _allowUncalibratedOverride = v),
+                        ),
+                      OutlinedButton.icon(
+                        onPressed: d.connected ? _showAnchorEditorDialog : null,
+                        icon: const Icon(Icons.edit_location_alt_outlined,
+                            size: 18),
+                        label: const Text('錨點標定 / JSON'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: _mmDailyTasks.map((t) {
+                      final selected = _selectedTasks.contains(t.id);
+                      return Tooltip(
+                        message: t.subtitle,
+                        child: FilterChip(
+                          selected: selected,
+                          label: Text(t.title,
+                              style: const TextStyle(fontSize: 12)),
+                          onSelected: (v) {
+                            setState(() {
+                              if (v) {
+                                _selectedTasks.add(t.id);
+                              } else {
+                                _selectedTasks.remove(t.id);
+                              }
+                            });
+                          },
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                  const SizedBox(height: 12),
+                  Wrap(
+                    spacing: 10,
+                    runSpacing: 8,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      FilledButton.tonalIcon(
+                        onPressed: (!d.connected || d.mmBusy)
+                            ? null
+                            : () =>
+                                d.inspectMementoMori(deviceUri: activeDevice),
+                        icon: const Icon(Icons.camera_alt_outlined, size: 18),
+                        label: const Text('實機截屏診斷（紅點 & 錨點疊加圖）'),
+                      ),
+                      FilledButton.icon(
+                        onPressed:
+                            (!d.connected || d.mmBusy || _selectedTasks.isEmpty)
+                                ? null
+                                : () {
+                                    if (_dryRun) {
+                                      d.runMementoMoriHarvest(
+                                        deviceUri: activeDevice,
+                                        tasks: _selectedTasks.toList(),
+                                        dryRun: true,
+                                        onlyWhenRedDotPresent: _onlyRedDot,
+                                        maxTowerSweeps: _maxTowerSweeps,
+                                        maxArenaBattles: _maxArenaBattles,
+                                      );
+                                    } else {
+                                      _confirmAndRunLive(activeDevice);
+                                    }
+                                  },
+                        icon: Icon(
+                          _dryRun
+                              ? Icons.play_circle_outline
+                              : Icons.bolt_outlined,
+                          size: 18,
+                        ),
+                        label: Text(
+                          _dryRun ? '開始收菜試運行 (Dry-Run)' : '實機執行收菜（二次確認）',
+                        ),
+                      ),
+                      SizedBox(
+                        width: 130,
+                        child: DropdownButtonFormField<int>(
+                          value: _maxTowerSweeps,
+                          decoration: const InputDecoration(
+                            labelText: '無窮之塔掃蕩',
+                            isDense: true,
+                            border: OutlineInputBorder(),
+                          ),
+                          items: const [1, 2, 3]
+                              .map((n) => DropdownMenuItem<int>(
+                                    value: n,
+                                    child: Text('$n 次'),
+                                  ))
+                              .toList(),
+                          onChanged: (v) {
+                            if (v != null) {
+                              setState(() => _maxTowerSweeps = v);
+                            }
+                          },
+                        ),
+                      ),
+                      SizedBox(
+                        width: 130,
+                        child: DropdownButtonFormField<int>(
+                          value: _maxArenaBattles,
+                          decoration: const InputDecoration(
+                            labelText: '競技場免費次',
+                            isDense: true,
+                            border: OutlineInputBorder(),
+                          ),
+                          items: const [1, 2, 3, 4, 5]
+                              .map((n) => DropdownMenuItem<int>(
+                                    value: n,
+                                    child: Text('$n 場'),
+                                  ))
+                              .toList(),
+                          onChanged: (v) {
+                            if (v != null) {
+                              setState(() => _maxArenaBattles = v);
+                            }
+                          },
+                        ),
+                      ),
+                      if (d.mmBusy)
+                        const SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Expanded(
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Expanded(
+                  flex: 6,
+                  child: Card(
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              const Icon(Icons.crop_free, size: 18),
+                              const SizedBox(width: 6),
+                              const Text(
+                                '1920x1080 錨點 / 紅點 / 禁區視覺校對圖',
+                                style: TextStyle(fontWeight: FontWeight.w600),
+                              ),
+                              const Spacer(),
+                              if (inspect != null)
+                                Text(
+                                  '${inspect.screenLabelZhTw} · 紅點 ${inspect.activeRedDotKeys.length}',
+                                  style: const TextStyle(
+                                      fontSize: 12, color: Colors.black54),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 8),
+                          Expanded(
+                            child: Container(
+                              width: double.infinity,
+                              decoration: BoxDecoration(
+                                color: Colors.black87,
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: (previewPath != null &&
+                                      File(previewPath).existsSync())
+                                  ? ClipRRect(
+                                      borderRadius: BorderRadius.circular(8),
+                                      child: InteractiveViewer(
+                                        child: Image.file(
+                                          File(previewPath),
+                                          key: ValueKey(
+                                            '$previewPath-${File(previewPath).lastModifiedSync().millisecondsSinceEpoch}',
+                                          ),
+                                          fit: BoxFit.contain,
+                                        ),
+                                      ),
+                                    )
+                                  : const Center(
+                                      child: Text(
+                                        '點擊上方「實機截屏診斷」或「收菜試運行 (Dry-Run)」後，\n這裡會顯示帶紅點/錨點/抽卡禁區框的 MuMu 12 畫面。',
+                                        textAlign: TextAlign.center,
+                                        style: TextStyle(color: Colors.white70),
+                                      ),
+                                    ),
+                            ),
+                          ),
+                          if (inspect != null &&
+                              inspect.activeRedDotKeys.isNotEmpty) ...[
+                            const SizedBox(height: 8),
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 4,
+                              children: inspect.activeRedDotKeys
+                                  .map((k) => Chip(
+                                        visualDensity: VisualDensity.compact,
+                                        backgroundColor: Colors.red.shade50,
+                                        label: Text('紅點: $k',
+                                            style:
+                                                const TextStyle(fontSize: 11)),
+                                      ))
+                                  .toList(),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  flex: 5,
+                  child: Card(
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              const Icon(Icons.checklist_rtl, size: 18),
+                              const SizedBox(width: 6),
+                              const Text(
+                                '收菜階段試運行 / 執行報告',
+                                style: TextStyle(fontWeight: FontWeight.w600),
+                              ),
+                              const Spacer(),
+                              if (harvest != null)
+                                Text(
+                                  '${harvest.dryRun ? "Dry-Run" : "實機"} · ${harvest.totalExecutedTaps}/${harvest.totalPlannedTaps} 次點擊',
+                                  style: const TextStyle(
+                                      fontSize: 12, color: Colors.black54),
+                                ),
+                            ],
+                          ),
+                          const Divider(),
+                          Expanded(
+                            child: harvest == null
+                                ? const Center(
+                                    child: Text(
+                                      '尚未執行試運行。\n\n建議首次聯調順序：\n1. 在 MuMu 12 打開 MementoMori（橫屏 1920x1080）停在主頁\n2. 點「實機截屏診斷」確認框線與紅點位置\n3. 執行 Dry-Run 核對點擊軌跡，標定完成後再實機試跑',
+                                      style: TextStyle(
+                                          fontSize: 13, color: Colors.black54),
+                                    ),
+                                  )
+                                : ListView.separated(
+                                    itemCount: harvest.stages.length,
+                                    separatorBuilder: (_, __) =>
+                                        const Divider(height: 1),
+                                    itemBuilder: (ctx, idx) {
+                                      final st = harvest.stages[idx];
+                                      final color = st.blockedDiamondGuardTaps >
+                                              0
+                                          ? Colors.orange.shade800
+                                          : (st.status.startsWith('COMPLETED')
+                                              ? Colors.green.shade700
+                                              : (st.status == 'DRY_RUN_PLANNED'
+                                                  ? Colors.blue.shade700
+                                                  : Colors.grey.shade600));
+                                      return ListTile(
+                                        dense: true,
+                                        leading: Icon(
+                                          st.blockedDiamondGuardTaps > 0
+                                              ? Icons.gpp_good
+                                              : Icons.check_circle_outline,
+                                          color: color,
+                                          size: 20,
+                                        ),
+                                        title: Text(
+                                          '${st.titleZhTw}  [${st.status}]',
+                                          style: TextStyle(
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.w600,
+                                            color: color,
+                                          ),
+                                        ),
+                                        subtitle: Text(
+                                          st.detail,
+                                          style: const TextStyle(fontSize: 12),
+                                        ),
+                                      );
+                                    },
+                                  ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}

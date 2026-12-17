@@ -7,6 +7,7 @@ pub mod pool;
 pub mod return_shop;
 pub mod roi;
 pub mod scroll;
+pub mod ui_primitives;
 
 pub use features::{
     compute_center_dhash64, cosine_similarity, decode_features_bin, encode_features_bin,
@@ -38,4 +39,9 @@ pub use scroll::{
     estimate_scrollbar_thumb_y_in_range, frame_diff_ratio, is_frame_settled, row_lcs_similarity,
     viewport_diff_ratio, CellRowSignature, ScrollDeduplicator, ROW_OVERLAP_MIN_SIMILARITY,
     SCROLL_END_HOLD_MS, STATIC_FRAME_MAX_DIFF_RATIO,
+};
+pub use ui_primitives::{
+    detect_diamond_icon_in_rect, detect_red_dot_in_rect, is_button_enabled,
+    sample_region_color_stats, ButtonEnabledProbe, DiamondIconGuardResult, RedDotDetection,
+    RegionColorStats,
 };

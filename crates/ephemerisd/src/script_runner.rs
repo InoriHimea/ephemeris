@@ -8,6 +8,7 @@ use crate::live_runner::{
     auto_discover_default_ephpack, compute_and_export_duplicate_stats,
     ensure_target_container_and_tab, scan_live_inventory, LoadedFeaturePack, NavOutcome,
 };
+use crate::mm_runner::run_live_mm_daily_harvest;
 use crate::runtime_log::{log_error, log_info, log_warn};
 use anyhow::{Context, Result};
 use core_engine::{
@@ -16,8 +17,9 @@ use core_engine::{
 use core_hal::open_live_driver;
 use core_ipc::{
     FgoPlanMaintenanceParams, InventoryAutoLockParams, InventoryScanParams,
-    LedgerDuplicateStatsParams, ScriptListResult, ScriptRunParams, ScriptRunResult,
-    ScriptStepOutcomeDto, ScriptSummaryDto, ScriptValidateResult, ScriptValidationIssueDto,
+    LedgerDuplicateStatsParams, MmDailyHarvestParams, ScriptListResult, ScriptRunParams,
+    ScriptRunResult, ScriptStepOutcomeDto, ScriptSummaryDto, ScriptValidateResult,
+    ScriptValidationIssueDto,
 };
 use core_ledger::LedgerStore;
 use serde_json::Value;
@@ -385,6 +387,23 @@ where
                 } => format!(
                     "[Dry-Run] 计划按需加锁 {container_id}/{asset_category} (step.dry_run={dry_run}, 上限={max_locks_per_run}；强制卡框+0.995/0.015+只加锁绝不解锁护栏)"
                 ),
+                ScriptStep::MmDailyHarvest {
+                    tasks,
+                    dry_run,
+                    only_when_red_dot_present,
+                    max_fast_battle_runs,
+                    max_tower_sweeps,
+                    max_arena_battles,
+                    ..
+                } => format!(
+                    "[Dry-Run] 計劃執行 MementoMori 收菜（mode={}, tasks={}, red_dot_only={}, fast={}, tower={}, arena={}，零花鑽護欄已鎖定）",
+                    if *dry_run { "Dry-Run" } else { "實機" },
+                    if tasks.is_empty() { "全部9項".to_owned() } else { tasks.join(",") },
+                    only_when_red_dot_present,
+                    max_fast_battle_runs,
+                    if *max_tower_sweeps == 0 { 3 } else { *max_tower_sweeps },
+                    if *max_arena_battles == 0 { 5 } else { *max_arena_battles },
+                ),
                 ScriptStep::Wait { ms, .. } => format!("[Dry-Run] 计划等待 {ms}ms"),
                 ScriptStep::Note { message, .. } => format!("[Dry-Run] 备注：{message}"),
             };
@@ -580,6 +599,52 @@ where
                     res.skipped_locked_count,
                     res.skipped_low_confidence_count,
                     res.skipped_no_card_frame_count
+                ))
+            }
+            ScriptStep::MmDailyHarvest {
+                tasks,
+                dry_run,
+                only_when_red_dot_present,
+                max_fast_battle_runs,
+                max_tower_sweeps,
+                max_arena_battles,
+                ..
+            } => {
+                let uri = params
+                    .device_uri
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .context("mm_daily_harvest 步驟需要提供 device_uri（例如 mumu12://0）")?;
+                let mm_params = MmDailyHarvestParams {
+                    account_profile_id: params.account_profile_id.clone(),
+                    device_uri: uri.to_owned(),
+                    tasks: tasks.clone(),
+                    dry_run: *dry_run,
+                    only_when_red_dot_present: *only_when_red_dot_present,
+                    allow_uncalibrated_live: false,
+                    max_fast_battle_runs: (*max_fast_battle_runs).clamp(1, 1),
+                    max_tower_sweeps: if *max_tower_sweeps == 0 {
+                        3
+                    } else {
+                        (*max_tower_sweeps).clamp(1, 3)
+                    },
+                    max_arena_battles: if *max_arena_battles == 0 {
+                        5
+                    } else {
+                        (*max_arena_battles).clamp(1, 5)
+                    },
+                    step_delay_ms: 950,
+                };
+                let res =
+                    run_live_mm_daily_harvest(&mm_params, ledger, cancel_rx, |_, _| {}).await?;
+                Ok(format!(
+                    "MementoMori 收菜({})完成：{}/{} 階段 · 點擊={}/{} · 零花鑽攔截={}",
+                    if res.dry_run { "Dry-Run" } else { "實機" },
+                    res.completed_stages,
+                    res.total_stages,
+                    res.total_executed_taps,
+                    res.total_planned_taps,
+                    res.diamond_guard_blocks
                 ))
             }
             ScriptStep::Wait { ms, .. } => {

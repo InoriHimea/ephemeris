@@ -259,6 +259,12 @@ class DaemonService extends ChangeNotifier {
           }
           notifyListeners();
         }
+      } else if (method == 'event.toolkit_progress' &&
+          params is Map<String, dynamic>) {
+        toolkitProgress = ToolkitProgressModel.fromJson(params);
+        statusMessage =
+            '${toolkitProgress!.stageTitle} · ${toolkitProgress!.detail}';
+        notifyListeners();
       } else if (method == 'event.panic_stop') {
         panicActive = true;
         statusMessage = '已收到全局急停广播！所有活跃会话已冻结。';
@@ -309,7 +315,7 @@ class DaemonService extends ChangeNotifier {
   void _startPollTimer() {
     _pollTimer?.cancel();
     _pollTimer = Timer.periodic(const Duration(seconds: 5), (_) {
-      if (connected && !busy) {
+      if (connected && !busy && !toolkitBusy) {
         unawaited(_heartbeat());
       }
     });
@@ -2057,6 +2063,466 @@ class DaemonService extends ChangeNotifier {
       return null;
     } finally {
       busy = false;
+      notifyListeners();
+    }
+  }
+
+  // ============================================================================
+  // FEAT-V2-03: MementoMori (Global / zh-TW / MuMu 12) Daily Harvest Trial Run
+  // ============================================================================
+
+  MmAnchorProfileModel? mmAnchors;
+  MmInspectResultModel? lastMmInspect;
+  MmDailyHarvestResultModel? lastMmHarvest;
+  bool mmBusy = false;
+
+  Future<MmAnchorProfileModel?> refreshMmAnchors() async {
+    if (!connected) return null;
+    try {
+      final raw =
+          await _call('mm.get_anchors', const {}) as Map<String, dynamic>;
+      mmAnchors = MmAnchorProfileModel.fromJson(raw);
+      notifyListeners();
+      return mmAnchors;
+    } catch (e) {
+      lastError = '讀取 MementoMori 錨點失敗：$e';
+      notifyListeners();
+      return null;
+    }
+  }
+
+  Future<bool> saveMmAnchors(Map<String, dynamic> profileJson) async {
+    if (!connected) return false;
+    try {
+      final raw = await _call('mm.save_anchors', {
+        'profile_json': profileJson,
+      }) as Map<String, dynamic>;
+      mmAnchors = MmAnchorProfileModel.fromJson(raw);
+      statusMessage =
+          '已儲存 MementoMori 錨點配置（calibrated=${mmAnchors?.calibrated}）';
+      lastError = null;
+      notifyListeners();
+      return true;
+    } catch (e) {
+      lastError = '儲存 MementoMori 錨點失敗：$e';
+      notifyListeners();
+      return false;
+    }
+  }
+
+  Future<bool> resetMmAnchors() async {
+    if (!connected) return false;
+    try {
+      final raw =
+          await _call('mm.reset_anchors', const {}) as Map<String, dynamic>;
+      mmAnchors = MmAnchorProfileModel.fromJson(raw);
+      statusMessage = '已重置 MementoMori 錨點為預設 1920x1080 繁中模板';
+      lastError = null;
+      notifyListeners();
+      return true;
+    } catch (e) {
+      lastError = '重置 MementoMori 錨點失敗：$e';
+      notifyListeners();
+      return false;
+    }
+  }
+
+  Future<MmInspectResultModel?> inspectMementoMori({
+    String? deviceUri,
+    String? imagePath,
+  }) async {
+    if (!connected) return null;
+    final dev = deviceUri ?? selectedDeviceUri ?? 'mumu12://0';
+    mmBusy = true;
+    lastError = null;
+    statusMessage = '正在對 MementoMori ($dev) 執行截屏紅點與錨點診斷...';
+    notifyListeners();
+    try {
+      final raw = await _call(
+        'mm.inspect',
+        {
+          if (imagePath == null) 'device_uri': dev,
+          if (imagePath != null) 'image_path': imagePath,
+        },
+        timeout: const Duration(seconds: 60),
+      ) as Map<String, dynamic>;
+      lastMmInspect = MmInspectResultModel.fromJson(raw);
+      statusMessage =
+          'MementoMori 診斷完成：${lastMmInspect!.screenLabelZhTw} · 偵測紅點 ${lastMmInspect!.activeRedDotKeys.length} 處 (${lastMmInspect!.elapsedMs}ms)';
+      await refreshMmAnchors();
+      return lastMmInspect;
+    } catch (e) {
+      lastError = 'MementoMori 截屏診斷失敗：$e';
+      return null;
+    } finally {
+      mmBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<MmDailyHarvestResultModel?> runMementoMoriHarvest({
+    String? deviceUri,
+    List<String> tasks = const [],
+    bool dryRun = true,
+    bool onlyWhenRedDotPresent = false,
+    bool allowUncalibratedLive = false,
+    int maxTowerSweeps = 3,
+    int maxArenaBattles = 5,
+    int stepDelayMs = 950,
+  }) async {
+    if (!connected) return null;
+    final dev = deviceUri ?? selectedDeviceUri ?? 'mumu12://0';
+    mmBusy = true;
+    lastError = null;
+    statusMessage = dryRun
+        ? '正在執行 MementoMori 收菜試運行（Dry-Run 零點擊）...'
+        : '正在 MuMu 12 上執行 MementoMori 實機收菜（零花鑽護欄）...';
+    notifyListeners();
+    try {
+      final raw = await _call(
+        'mm.daily_harvest',
+        {
+          'account_profile_id': activeAccountId,
+          'device_uri': dev,
+          'tasks': tasks,
+          'dry_run': dryRun,
+          'only_when_red_dot_present': onlyWhenRedDotPresent,
+          'allow_uncalibrated_live': allowUncalibratedLive,
+          'max_fast_battle_runs': 1,
+          'max_tower_sweeps': maxTowerSweeps,
+          'max_arena_battles': maxArenaBattles,
+          'step_delay_ms': stepDelayMs,
+        },
+        timeout: const Duration(minutes: 10),
+      ) as Map<String, dynamic>;
+      lastMmHarvest = MmDailyHarvestResultModel.fromJson(raw);
+      statusMessage =
+          'MementoMori 收菜(${dryRun ? 'Dry-Run' : '實機'})完成：${lastMmHarvest!.completedStages}/${lastMmHarvest!.totalStages} 階段 · 點擊 ${lastMmHarvest!.totalExecutedTaps}/${lastMmHarvest!.totalPlannedTaps} · 鑽石攔截 ${lastMmHarvest!.diamondGuardBlocks}';
+      await refreshGalleryAndAudit();
+      return lastMmHarvest;
+    } catch (e) {
+      lastError = 'MementoMori 收菜執行失敗：$e';
+      return null;
+    } finally {
+      mmBusy = false;
+      notifyListeners();
+    }
+  }
+
+  // ============================================================================
+  // Android / MuMu 12 Environment One-Click Toolkit (`toolkit.*`)
+  // ============================================================================
+
+  ToolkitEnvStatusModel? toolkitEnv;
+  List<ToolkitPresetModel> toolkitPresets = [];
+  ToolkitInstallResultModel? lastToolkitInstall;
+  ToolkitProgressModel? toolkitProgress;
+  bool toolkitBusy = false;
+
+  void clearToolkitProgress() {
+    if (toolkitBusy) return;
+    toolkitProgress = null;
+    notifyListeners();
+  }
+
+  Future<void> refreshToolkitPresets() async {
+    if (!connected) return;
+    try {
+      final raw =
+          await _call('toolkit.list_presets', const {}) as List<dynamic>;
+      toolkitPresets = raw
+          .whereType<Map<String, dynamic>>()
+          .map(ToolkitPresetModel.fromJson)
+          .toList();
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  Future<ToolkitEnvStatusModel?> refreshToolkitEnv({String? deviceUri}) async {
+    if (!connected) return null;
+    final dev = deviceUri ?? selectedDeviceUri ?? 'mumu12://0';
+    toolkitBusy = true;
+    lastError = null;
+    statusMessage = '正在檢測裝置 $dev 的谷歌框架、市場與遊戲安裝環境...';
+    notifyListeners();
+    try {
+      final raw = await _call(
+        'toolkit.env_status',
+        {'device_uri': dev},
+        timeout: const Duration(seconds: 40),
+      ) as Map<String, dynamic>;
+      toolkitEnv = ToolkitEnvStatusModel.fromJson(raw);
+      statusMessage =
+          '環境檢測完成 ($dev)：GMS=${toolkitEnv!.gmsReady ? "已就緒" : "未安裝"} · Play=${toolkitEnv!.playStoreInstalled ? "已裝" : "缺"} · MementoMori=${toolkitEnv!.mementomoriInstalled ? "已裝" : "未裝"}';
+      return toolkitEnv;
+    } catch (e) {
+      lastError = '環境檢測失敗：$e';
+      return null;
+    } finally {
+      toolkitBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<ToolkitInstallResultModel?> installToolkitPreset(
+    String presetId, {
+    String? deviceUri,
+    String? proxyUrl,
+    bool autoLaunch = true,
+  }) async {
+    if (!connected) return null;
+    final dev = deviceUri ?? selectedDeviceUri ?? 'mumu12://0';
+    final matched =
+        toolkitPresets.where((p) => p.id == presetId).toList(growable: false);
+    final label = matched.isNotEmpty ? matched.first.name : presetId;
+    final isAction =
+        matched.isNotEmpty && matched.first.actionKind == 'device_action';
+    final initSteps = isAction
+        ? const [
+            ToolkitStageStepModel(
+                key: 'connect', label: '連接模擬器', state: 'active'),
+            ToolkitStageStepModel(
+                key: 'launch', label: '喚起應用', state: 'pending'),
+          ]
+        : const [
+            ToolkitStageStepModel(
+                key: 'connect', label: '連接模擬器', state: 'active'),
+            ToolkitStageStepModel(
+                key: 'download', label: '下載安裝包', state: 'pending'),
+            ToolkitStageStepModel(
+                key: 'verify', label: '安全校驗', state: 'pending'),
+            ToolkitStageStepModel(
+                key: 'extract', label: '解析與拆包', state: 'pending'),
+            ToolkitStageStepModel(
+                key: 'install', label: '寫入模擬器', state: 'pending'),
+            ToolkitStageStepModel(
+                key: 'launch', label: '啟動並完成', state: 'pending'),
+          ];
+    toolkitBusy = true;
+    lastError = null;
+    toolkitProgress = ToolkitProgressModel(
+      taskLabel: label,
+      deviceUri: dev,
+      stage: 'connect',
+      stageTitle: '1/${initSteps.length} 連接模擬器',
+      stageIndex: 1,
+      totalStages: initSteps.length,
+      overallProgress: 0.03,
+      stageProgress: null,
+      detail: '已提交任務，正在連接 $dev 並準備執行「$label」...',
+      bytesDownloaded: null,
+      bytesTotal: null,
+      status: 'running',
+      steps: initSteps,
+      updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+    );
+    statusMessage = '正在執行工具箱一鍵項目 `$label` ($dev)...';
+    notifyListeners();
+    try {
+      final raw = await _call(
+        'toolkit.install_preset',
+        {
+          'device_uri': dev,
+          'preset_id': presetId,
+          if (proxyUrl != null && proxyUrl.trim().isNotEmpty)
+            'proxy_url': proxyUrl.trim(),
+          'auto_launch': autoLaunch,
+        },
+        timeout: const Duration(minutes: 30),
+      ) as Map<String, dynamic>;
+      lastToolkitInstall = ToolkitInstallResultModel.fromJson(raw);
+      statusMessage = lastToolkitInstall!.message;
+      await refreshToolkitEnv(deviceUri: dev);
+      return lastToolkitInstall;
+    } catch (e) {
+      lastError = '一鍵安裝 `$label` 失敗：$e';
+      if (toolkitProgress != null && !toolkitProgress!.isFailed) {
+        toolkitProgress = ToolkitProgressModel(
+          taskLabel: toolkitProgress!.taskLabel,
+          deviceUri: toolkitProgress!.deviceUri,
+          stage: toolkitProgress!.stage,
+          stageTitle: toolkitProgress!.stageTitle,
+          stageIndex: toolkitProgress!.stageIndex,
+          totalStages: toolkitProgress!.totalStages,
+          overallProgress: toolkitProgress!.overallProgress,
+          stageProgress: null,
+          detail: '執行失敗：$e',
+          bytesDownloaded: toolkitProgress!.bytesDownloaded,
+          bytesTotal: toolkitProgress!.bytesTotal,
+          status: 'failed',
+          steps: toolkitProgress!.steps
+              .map((s) => s.state == 'active'
+                  ? ToolkitStageStepModel(
+                      key: s.key, label: s.label, state: 'failed')
+                  : s)
+              .toList(),
+          updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+        );
+      }
+      return null;
+    } finally {
+      toolkitBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<ToolkitInstallResultModel?> installToolkitPackage(
+    String source, {
+    String? deviceUri,
+    String? proxyUrl,
+    String? autoLaunchPackage,
+  }) async {
+    if (!connected) return null;
+    final dev = deviceUri ?? selectedDeviceUri ?? 'mumu12://0';
+    final trimmedSrc = source.trim();
+    final isRemote =
+        trimmedSrc.startsWith('https://') || trimmedSrc.startsWith('http://');
+    final initSteps = isRemote
+        ? const [
+            ToolkitStageStepModel(
+                key: 'connect', label: '連接模擬器', state: 'active'),
+            ToolkitStageStepModel(
+                key: 'download', label: '下載安裝包', state: 'pending'),
+            ToolkitStageStepModel(
+                key: 'verify', label: '安全校驗', state: 'pending'),
+            ToolkitStageStepModel(
+                key: 'extract', label: '解析與拆包', state: 'pending'),
+            ToolkitStageStepModel(
+                key: 'install', label: '寫入模擬器', state: 'pending'),
+            ToolkitStageStepModel(
+                key: 'launch', label: '啟動並完成', state: 'pending'),
+          ]
+        : const [
+            ToolkitStageStepModel(
+                key: 'connect', label: '連接模擬器', state: 'active'),
+            ToolkitStageStepModel(
+                key: 'verify', label: '安全校驗', state: 'pending'),
+            ToolkitStageStepModel(
+                key: 'extract', label: '解析與拆包', state: 'pending'),
+            ToolkitStageStepModel(
+                key: 'install', label: '寫入模擬器', state: 'pending'),
+            ToolkitStageStepModel(
+                key: 'launch', label: '啟動並完成', state: 'pending'),
+          ];
+    toolkitBusy = true;
+    lastError = null;
+    toolkitProgress = ToolkitProgressModel(
+      taskLabel: isRemote ? '遠端直鏈下載並安裝套件' : '本地 APK / XAPK 拆包安裝',
+      deviceUri: dev,
+      stage: 'connect',
+      stageTitle: '1/${initSteps.length} 連接模擬器',
+      stageIndex: 1,
+      totalStages: initSteps.length,
+      overallProgress: 0.03,
+      stageProgress: null,
+      detail: '正在連接 $dev 並準備處理安裝來源...',
+      bytesDownloaded: null,
+      bytesTotal: null,
+      status: 'running',
+      steps: initSteps,
+      updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+    );
+    statusMessage = '正在向 $dev 安裝套件（自動支援 .apk / .xapk / .apks 拆包）...';
+    notifyListeners();
+    try {
+      final raw = await _call(
+        'toolkit.install_package',
+        {
+          'device_uri': dev,
+          'source': trimmedSrc,
+          if (proxyUrl != null && proxyUrl.trim().isNotEmpty)
+            'proxy_url': proxyUrl.trim(),
+          if (autoLaunchPackage != null && autoLaunchPackage.trim().isNotEmpty)
+            'auto_launch_package': autoLaunchPackage.trim(),
+        },
+        timeout: const Duration(minutes: 30),
+      ) as Map<String, dynamic>;
+      lastToolkitInstall = ToolkitInstallResultModel.fromJson(raw);
+      statusMessage = lastToolkitInstall!.message;
+      await refreshToolkitEnv(deviceUri: dev);
+      return lastToolkitInstall;
+    } catch (e) {
+      lastError = '安裝套件失敗：$e';
+      if (toolkitProgress != null && !toolkitProgress!.isFailed) {
+        toolkitProgress = ToolkitProgressModel(
+          taskLabel: toolkitProgress!.taskLabel,
+          deviceUri: toolkitProgress!.deviceUri,
+          stage: toolkitProgress!.stage,
+          stageTitle: toolkitProgress!.stageTitle,
+          stageIndex: toolkitProgress!.stageIndex,
+          totalStages: toolkitProgress!.totalStages,
+          overallProgress: toolkitProgress!.overallProgress,
+          stageProgress: null,
+          detail: '安裝失敗：$e',
+          bytesDownloaded: toolkitProgress!.bytesDownloaded,
+          bytesTotal: toolkitProgress!.bytesTotal,
+          status: 'failed',
+          steps: toolkitProgress!.steps
+              .map((s) => s.state == 'active'
+                  ? ToolkitStageStepModel(
+                      key: s.key, label: s.label, state: 'failed')
+                  : s)
+              .toList(),
+          updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+        );
+      }
+      return null;
+    } finally {
+      toolkitBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<bool> setToolkitProxy({
+    String? deviceUri,
+    String? proxyHostPort,
+  }) async {
+    if (!connected) return false;
+    final dev = deviceUri ?? selectedDeviceUri ?? 'mumu12://0';
+    toolkitBusy = true;
+    lastError = null;
+    notifyListeners();
+    try {
+      final raw = await _call('toolkit.set_proxy', {
+        'device_uri': dev,
+        if (proxyHostPort != null && proxyHostPort.trim().isNotEmpty)
+          'proxy_host_port': proxyHostPort.trim(),
+      }) as Map<String, dynamic>;
+      statusMessage = (raw['message'] as String?) ?? '代理設定已更新';
+      await refreshToolkitEnv(deviceUri: dev);
+      return true;
+    } catch (e) {
+      lastError = '設定模擬器代理失敗：$e';
+      return false;
+    } finally {
+      toolkitBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<bool> runToolkitAction(String action, {String? deviceUri}) async {
+    if (!connected) return false;
+    final dev = deviceUri ?? selectedDeviceUri ?? 'mumu12://0';
+    toolkitBusy = true;
+    lastError = null;
+    notifyListeners();
+    try {
+      final raw = await _call('toolkit.run_action', {
+        'device_uri': dev,
+        'action': action,
+      }) as Map<String, dynamic>;
+      statusMessage = (raw['message'] as String?) ?? '操作完成';
+      if (action == 'uninstall_go_google_installer' ||
+          action == 'set_resolution_1080p' ||
+          action == 'reset_resolution') {
+        await refreshToolkitEnv(deviceUri: dev);
+      }
+      return true;
+    } catch (e) {
+      lastError = '執行工具箱動作 `$action` 失敗：$e';
+      return false;
+    } finally {
+      toolkitBusy = false;
       notifyListeners();
     }
   }

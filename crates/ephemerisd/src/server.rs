@@ -13,6 +13,10 @@ use crate::live_runner::{
     seed_offline_catalog_from_default_pack, LoadedFeaturePack,
 };
 use crate::lock_audit::run_live_lock_audit;
+use crate::mm_runner::{
+    get_mm_anchor_profile_dto, inspect_mm_device_or_image, reset_mm_anchor_profile,
+    run_live_mm_daily_harvest, save_mm_anchor_profile_dto, set_single_mm_anchor,
+};
 use crate::notify::{
     dispatch_notification, load_notify_config, notify_config_path, save_notify_config,
     NotificationMessage, NotifyConfig, NotifySeverity,
@@ -23,6 +27,10 @@ use crate::script_runner::{
     validate_script_json,
 };
 use crate::session::{SessionError, SessionManager};
+use crate::toolkit::{
+    inspect_device_env, install_package_with_progress, install_preset_with_progress,
+    list_toolkit_presets, run_device_action, set_device_proxy,
+};
 use core_hal::{
     adb_connect_wireless, adb_disconnect_wireless, adb_enable_tcpip, adb_kill_server,
     adb_list_mdns_services, adb_mdns_check, adb_pair_wireless, adb_resolved_binary_path,
@@ -38,12 +46,14 @@ use core_ipc::{
     InventoryAutoLockParams, InventoryExportParams, InventoryLockAuditParams, InventoryScanParams,
     IpcEndpoint, IpcListener, IpcStream, LedgerAuditLogsParams, LedgerDuplicateStatsParams,
     LedgerGalleryParams, LedgerUpdateRetentionParams, LogsExportParams, LogsRecentParams,
-    ManagedProcessInfo, NotifyConfigDto, NotifyTestParams, NotifyTestResult, PanicStopAllParams,
+    ManagedProcessInfo, MmAnchorProfileSaveParams, MmAnchorSetParams, MmDailyHarvestParams,
+    MmInspectParams, NotifyConfigDto, NotifyTestParams, NotifyTestResult, PanicStopAllParams,
     PanicStopAllResult, PanicStopEvent, PluginGetConfigParams, PluginSaveConfigParams,
     PreviewSubscribeParams, ProcessListResult, ProcessStopAllParams, ProcessStopAllResult,
     RpcNotification, RpcRequest, RpcResponse, ScriptIdParams, ScriptRunParams, ScriptSaveParams,
     ScriptValidateParams, SessionIdParams, SessionStartParams, SessionState, SessionSummary,
-    VisionInspectParams, PROTOCOL_VERSION,
+    ToolkitActionParams, ToolkitDeviceParams, ToolkitInstallPackageParams,
+    ToolkitInstallPresetParams, ToolkitProxyParams, VisionInspectParams, PROTOCOL_VERSION,
 };
 use core_ledger::{
     now_epoch_ms, AccountProfile, ActionPolicy, AuditEventType, CronSchedule, LedgerStore,
@@ -1700,6 +1710,131 @@ async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse 
                 }
             }
         }
+        "mm.inspect" => match serde_json::from_value::<MmInspectParams>(req.params) {
+            Ok(p) => match inspect_mm_device_or_image(&p, state.ledger.data_root()).await {
+                Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null)),
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                }
+            },
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "mm.get_anchors" => match get_mm_anchor_profile_dto(state.ledger.data_root()) {
+            Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null)),
+            Err(err) => RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None),
+        },
+        "mm.save_anchors" => {
+            match serde_json::from_value::<MmAnchorProfileSaveParams>(req.params) {
+                Ok(p) => match save_mm_anchor_profile_dto(state.ledger.data_root(), &p) {
+                    Ok(res) => {
+                        RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                    }
+                    Err(err) => {
+                        RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                    }
+                },
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None)
+                }
+            }
+        }
+        "mm.set_anchor" => match serde_json::from_value::<MmAnchorSetParams>(req.params) {
+            Ok(p) => match set_single_mm_anchor(state.ledger.data_root(), &p) {
+                Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null)),
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                }
+            },
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "mm.reset_anchors" => match reset_mm_anchor_profile(state.ledger.data_root()) {
+            Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null)),
+            Err(err) => RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None),
+        },
+        "mm.daily_harvest" => match serde_json::from_value::<MmDailyHarvestParams>(req.params) {
+            Ok(p) => match run_live_mm_daily_harvest(&p, &state.ledger, None, |_, _| {}).await {
+                Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null)),
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                }
+            },
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "toolkit.list_presets" => {
+            let presets = list_toolkit_presets();
+            RpcResponse::ok(id, serde_json::to_value(presets).unwrap_or(Value::Null))
+        }
+        "toolkit.env_status" => match serde_json::from_value::<ToolkitDeviceParams>(req.params) {
+            Ok(p) => match inspect_device_env(&p).await {
+                Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null)),
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                }
+            },
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "toolkit.install_package" => {
+            match serde_json::from_value::<ToolkitInstallPackageParams>(req.params) {
+                Ok(p) => match install_package_with_progress(
+                    &p,
+                    state.ledger.data_root(),
+                    Some(&state.events_tx),
+                    None,
+                    None,
+                )
+                .await
+                {
+                    Ok(res) => {
+                        RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                    }
+                    Err(err) => {
+                        RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                    }
+                },
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None)
+                }
+            }
+        }
+        "toolkit.install_preset" => {
+            match serde_json::from_value::<ToolkitInstallPresetParams>(req.params) {
+                Ok(p) => match install_preset_with_progress(
+                    &p,
+                    state.ledger.data_root(),
+                    Some(&state.events_tx),
+                )
+                .await
+                {
+                    Ok(res) => {
+                        RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                    }
+                    Err(err) => {
+                        RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                    }
+                },
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None)
+                }
+            }
+        }
+        "toolkit.set_proxy" => match serde_json::from_value::<ToolkitProxyParams>(req.params) {
+            Ok(p) => match set_device_proxy(&p).await {
+                Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null)),
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                }
+            },
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "toolkit.run_action" => match serde_json::from_value::<ToolkitActionParams>(req.params) {
+            Ok(p) => match run_device_action(&p).await {
+                Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null)),
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                }
+            },
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
         other => RpcResponse::err(
             id,
             error_codes::METHOD_NOT_FOUND,
@@ -1799,6 +1934,39 @@ async fn execute_cron_schedule(
                 Err(err) => {
                     had_error = true;
                     stage_notes.push(format!("script:{script_id}=err({err})"));
+                }
+            }
+        } else if step_name == "mm-daily-routine" {
+            let Some(ref dev_uri) = resolved_device else {
+                had_error = true;
+                stage_notes.push("mm_harvest=skipped(no_online_device)".to_owned());
+                continue;
+            };
+            let mm_params = MmDailyHarvestParams {
+                account_profile_id: sched.account_profile_id.clone(),
+                device_uri: dev_uri.clone(),
+                tasks: vec![],
+                dry_run: true,
+                only_when_red_dot_present: false,
+                allow_uncalibrated_live: false,
+                max_fast_battle_runs: 1,
+                max_tower_sweeps: 3,
+                max_arena_battles: 5,
+                step_delay_ms: 950,
+            };
+            match run_live_mm_daily_harvest(&mm_params, &state.ledger, None, |_, _| {}).await {
+                Ok(res) => {
+                    stage_notes.push(format!(
+                        "mm_harvest=ok(stages={}/{},taps={}/{})",
+                        res.completed_stages,
+                        res.total_stages,
+                        res.total_executed_taps,
+                        res.total_planned_taps
+                    ));
+                }
+                Err(err) => {
+                    had_error = true;
+                    stage_notes.push(format!("mm_harvest=err({err})"));
                 }
             }
         } else if step_name == "fgo-maintenance-planner" {

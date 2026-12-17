@@ -18,13 +18,13 @@ pub use android_direct::{
     adb_list_mdns_services, adb_mdns_check, adb_pair_wireless, adb_resolved_binary_path,
     adb_server_is_running, adb_start_server, encode_scrcpy_touch_event, is_emulator_adb_serial,
     is_wireless_adb_serial, parse_adb_devices_long, parse_adb_mdns_services, parse_android_wifi_ip,
-    select_physical_usb_serial, AdbDeviceEntry, AdbMdnsService, AdbTcpipResult,
+    run_adb_command, select_physical_usb_serial, AdbDeviceEntry, AdbMdnsService, AdbTcpipResult,
     AndroidDirectDriver, AndroidDirectEnumerator,
 };
 pub use driver::{
-    open_live_driver, CompositeEnumerator, DeviceDriver, DeviceEnumerator, DeviceInfo,
-    DriverCapabilities, DriverKind, HalError, OpenedLiveDriver, PolylineDragOptions, RgbaFrame,
-    SwipeOptions,
+    open_live_driver, resolve_device_adb_serial, CompositeEnumerator, DeviceDriver,
+    DeviceEnumerator, DeviceInfo, DriverCapabilities, DriverKind, HalError, OpenedLiveDriver,
+    PolylineDragOptions, RgbaFrame, SwipeOptions,
 };
 pub use ldplayer9::{parse_ldconsole_list2, LdInstanceRow, LdPlayer9Driver, LdPlayer9Enumerator};
 pub use mock_replay::{
