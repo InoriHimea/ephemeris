@@ -134,11 +134,11 @@ pub fn list_toolkit_presets() -> Vec<ToolkitPresetDto> {
             category: "store".into(),
             package_name: "com.qooapp.qoohelper".into(),
             description:
-                "從 QooApp 官方直鏈下載安裝，免切 Google Play 區服即可直接搜裝並更新 MementoMori（自動處理 XAPK）。"
+                "從 QooApp 官方 APK 直鏈（自動跟隨動態跳轉）下載安裝，免切 Google Play 區服即可直接搜裝並更新 MementoMori（自動處理 XAPK）。"
                     .into(),
             action_kind: "download_install".into(),
-            download_url: Some("https://apps.qoo-app.com/dl".into()),
-            official_page_url: Some("https://apps.qoo-app.com".into()),
+            download_url: Some("https://d.qoo-apk.com/QooApp.apk".into()),
+            official_page_url: Some("https://apps.qoo-app.com/dl".into()),
             requires_proxy_hint: true,
         },
         ToolkitPresetDto {
@@ -551,6 +551,8 @@ async fn download_package_to_cache(
     downloads_dir: &Path,
     filename_hint: &str,
 ) -> Result<PathBuf> {
+    use std::io::Write;
+
     if !url.starts_with("https://") && !url.starts_with("http://") {
         anyhow::bail!("不支援的下載協定：{url}");
     }
@@ -558,7 +560,8 @@ async fn download_package_to_cache(
 
     let mut client_builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(20))
-        .timeout(Duration::from_secs(300))
+        .read_timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(1800))
         .user_agent("EphemerisToolkit/1.0");
     if let Some(proxy_raw) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
         let proxy = reqwest::Proxy::all(proxy_raw)
@@ -568,11 +571,15 @@ async fn download_package_to_cache(
     let client = client_builder.build()?;
 
     log_info("toolkit", format!("開始下載安裝包：{url}"));
-    let resp = client.get(url).send().await.with_context(|| {
+    let mut resp = client.get(url).send().await.with_context(|| {
         format!("連線下載失敗：{url}（如在牆內請填入代理地址如 http://127.0.0.1:7890）")
     })?;
 
     let status = resp.status();
+    let final_url = resp.url().to_string();
+    if final_url != url {
+        log_info("toolkit", format!("下載連結已自動跳轉 -> {final_url}"));
+    }
     if !status.is_success() {
         anyhow::bail!(
             "下載來源回應 HTTP {}（若為 403/503 可能是下載站反爬驗證；請用瀏覽器從官網下載 .apk/.xapk 後貼入本地路徑安裝）",
@@ -588,25 +595,96 @@ async fn download_package_to_cache(
         .to_ascii_lowercase();
     if content_type.contains("text/html") {
         anyhow::bail!(
-            "下載端點回傳了 HTML 頁面而非 APK/XAPK（可能遇到下載站人機驗證）；請於瀏覽器下載安裝包後使用本地路徑一鍵安裝。"
+            "下載端點回傳了 HTML 頁面而非 APK/XAPK（{final_url}）；請改用直鏈或於瀏覽器下載安裝包後使用本地路徑一鍵安裝。"
         );
     }
 
-    let bytes = resp.bytes().await?;
-    if bytes.len() < 4 || &bytes[..4] != ZIP_MAGIC {
-        anyhow::bail!(
-            "下載內容不是有效的 APK/XAPK/ZIP（大小 {} bytes）；請改用瀏覽器下載後選擇本地檔案安裝。",
-            bytes.len()
+    let total_len = resp.content_length();
+    if let Some(total) = total_len {
+        log_info(
+            "toolkit",
+            format!(
+                "遠端檔案大小：{:.2} MB，開始串流寫入磁碟...",
+                total as f64 / (1024.0 * 1024.0)
+            ),
         );
     }
 
     let out_path = downloads_dir.join(filename_hint);
-    std::fs::write(&out_path, &bytes)?;
+    let part_path = downloads_dir.join(format!("{filename_hint}.part"));
+    let write_res: Result<u64> = async {
+        let file = std::fs::File::create(&part_path)?;
+        let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
+        let mut magic_buf = Vec::with_capacity(4);
+        let mut magic_checked = false;
+        let mut downloaded: u64 = 0;
+        let mut next_log_pct: u64 = 20;
+        let mut next_log_bytes: u64 = 25 * 1024 * 1024;
+
+        while let Some(chunk) = resp.chunk().await? {
+            if !magic_checked {
+                let need = 4 - magic_buf.len();
+                let take = need.min(chunk.len());
+                magic_buf.extend_from_slice(&chunk[..take]);
+                if magic_buf.len() == 4 {
+                    if magic_buf.as_slice() != ZIP_MAGIC {
+                        anyhow::bail!(
+                            "下載內容標頭不是有效的 APK/XAPK/ZIP（{final_url}）；請改用瀏覽器下載後選擇本地檔案安裝。"
+                        );
+                    }
+                    magic_checked = true;
+                }
+            }
+            writer.write_all(&chunk)?;
+            downloaded += chunk.len() as u64;
+
+            if let Some(total) = total_len.filter(|&t| t > 0) {
+                let pct = downloaded.saturating_mul(100) / total;
+                if pct >= next_log_pct && next_log_pct < 100 {
+                    log_info(
+                        "toolkit",
+                        format!(
+                            "下載進度：{}% ({:.1}/{:.1} MB)",
+                            pct.min(100),
+                            downloaded as f64 / (1024.0 * 1024.0),
+                            total as f64 / (1024.0 * 1024.0)
+                        ),
+                    );
+                    next_log_pct = (pct / 20 + 1) * 20;
+                }
+            } else if downloaded >= next_log_bytes {
+                log_info(
+                    "toolkit",
+                    format!("已下載 {:.1} MB...", downloaded as f64 / (1024.0 * 1024.0)),
+                );
+                next_log_bytes += 25 * 1024 * 1024;
+            }
+        }
+
+        if !magic_checked {
+            anyhow::bail!(
+                "下載內容過小（僅 {downloaded} bytes），不是有效的 APK/XAPK/ZIP；請改用瀏覽器下載後選擇本地檔案安裝。"
+            );
+        }
+        writer.flush()?;
+        Ok(downloaded)
+    }
+    .await;
+
+    let downloaded = match write_res {
+        Ok(n) => n,
+        Err(err) => {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(err);
+        }
+    };
+
+    std::fs::rename(&part_path, &out_path)?;
     log_info(
         "toolkit",
         format!(
             "已下載安裝包 ({:.2} MB) -> {}",
-            bytes.len() as f64 / (1024.0 * 1024.0),
+            downloaded as f64 / (1024.0 * 1024.0),
             out_path.display()
         ),
     );
@@ -1125,5 +1203,19 @@ mod tests {
         assert!(verify_zip_magic_and_sha256(&html_path).is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn qooapp_preset_uses_direct_apk_redirect_endpoint() {
+        let presets = list_toolkit_presets();
+        let qoo = presets.iter().find(|p| p.id == "qooapp").unwrap();
+        assert_eq!(
+            qoo.download_url.as_deref(),
+            Some("https://d.qoo-apk.com/QooApp.apk")
+        );
+        assert_eq!(
+            qoo.official_page_url.as_deref(),
+            Some("https://apps.qoo-app.com/dl")
+        );
     }
 }

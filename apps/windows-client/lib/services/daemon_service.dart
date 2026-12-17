@@ -2273,7 +2273,7 @@ class DaemonService extends ChangeNotifier {
             'proxy_url': proxyUrl.trim(),
           'auto_launch': autoLaunch,
         },
-        timeout: const Duration(minutes: 8),
+        timeout: const Duration(minutes: 30),
       ) as Map<String, dynamic>;
       lastToolkitInstall = ToolkitInstallResultModel.fromJson(raw);
       statusMessage = lastToolkitInstall!.message;
@@ -2311,7 +2311,7 @@ class DaemonService extends ChangeNotifier {
           if (autoLaunchPackage != null && autoLaunchPackage.trim().isNotEmpty)
             'auto_launch_package': autoLaunchPackage.trim(),
         },
-        timeout: const Duration(minutes: 8),
+        timeout: const Duration(minutes: 30),
       ) as Map<String, dynamic>;
       lastToolkitInstall = ToolkitInstallResultModel.fromJson(raw);
       statusMessage = lastToolkitInstall!.message;
