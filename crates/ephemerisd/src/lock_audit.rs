@@ -25,9 +25,8 @@ use core_vision::{
     estimate_vertical_shift, extract_center_embedding_128, layout_return_shop_cards,
     return_shop_active_tab, return_shop_card_index, FgoUiScreenState, ReturnShopGeometry,
     ReturnShopTab, CARD_NORM_HEIGHT, CARD_NORM_WIDTH, MIN_SIMILARITY_MARGIN,
-    MIN_SIMILARITY_THRESHOLD, RETURN_SHOP_COLS, RETURN_SHOP_GEOMETRY_COMMAND_CODE,
-    RETURN_SHOP_GEOMETRY_CRAFT_ESSENCE, RETURN_SHOP_SCROLLBAR_X, RETURN_SHOP_THUMB_AT_END_MIN_Y,
-    RETURN_SHOP_THUMB_AT_TOP_MAX_Y, SCROLL_END_HOLD_MS,
+    MIN_SIMILARITY_THRESHOLD, RETURN_SHOP_COLS, RETURN_SHOP_GEOMETRY, RETURN_SHOP_SCROLLBAR_X,
+    RETURN_SHOP_THUMB_AT_END_MIN_Y, RETURN_SHOP_THUMB_AT_TOP_MAX_Y, SCROLL_END_HOLD_MS,
 };
 use ephemeris_plugin_sdk::{AssetRecord, LogicalPoint, LogicalRect};
 use std::collections::BTreeMap;
@@ -290,20 +289,13 @@ where
     let t0 = Instant::now();
     let is_cancelled = || cancel_rx.is_some_and(|rx| *rx.borrow());
     let max_steps = params.max_steps.clamp(1, MAX_STEPS_CAP);
-    let (allowed_prefixes, expected_tab, geometry): (&[&str], ReturnShopTab, ReturnShopGeometry) =
+    let (allowed_prefixes, expected_tab): (&[&str], ReturnShopTab) =
         match params.asset_category.as_str() {
-            "craft_essence" => (
-                &["ce:"],
-                ReturnShopTab::CraftEssence,
-                RETURN_SHOP_GEOMETRY_CRAFT_ESSENCE,
-            ),
-            "command_code" => (
-                &["cc:"],
-                ReturnShopTab::CommandCode,
-                RETURN_SHOP_GEOMETRY_COMMAND_CODE,
-            ),
+            "craft_essence" => (&["ce:"], ReturnShopTab::CraftEssence),
+            "command_code" => (&["cc:"], ReturnShopTab::CommandCode),
             other => bail!("lock audit does not support asset category `{other}`"),
         };
+    let geometry = RETURN_SHOP_GEOMETRY;
     let ledger_rows = ledger.query_latest_assets(
         &params.account_profile_id,
         &params.container_id,

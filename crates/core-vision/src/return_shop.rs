@@ -27,9 +27,13 @@ const CARD_PITCH_Y: f32 = 300.0;
 /// Number of card columns on the sell screen.
 pub const RETURN_SHOP_COLS: usize = 5;
 
-/// Card geometry of one sell-screen tab. Craft essences are tall cards (`268` px) and command codes
-/// short ones (`198` px) in the same `300` px row pitch, so the first row starts at a different `y`
-/// on each tab. Measured on live frames with the list at its top (1920x1080 canonical space).
+/// Card geometry of the sell screen, measured with the list at its top (1920x1080 canonical space).
+///
+/// The grid is identical on the craft essence and command code tabs: the first row's cards start at
+/// `y = 284` and rows are `300` px apart. Command code artwork is shorter than a craft essence card
+/// (about `185` px against `268` px) but sits in the same slots, so one crop height serves both and
+/// matches how the warehouse scan crops them. (An edge at `y = 239` is the fixed top of the list
+/// container, not a card.)
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ReturnShopGeometry {
     /// Top edge of the first row's cards when the list is scrolled to its top.
@@ -40,21 +44,14 @@ pub struct ReturnShopGeometry {
     pub padlock_y1: f32,
 }
 
-/// Craft essences: card top `284`, height `268`; the padlock sits `+115..+149` below the card top
-/// (live: 846 cards, locked `0.42-0.47` bright ratio in the strip, unlocked `0.00`).
-pub const RETURN_SHOP_GEOMETRY_CRAFT_ESSENCE: ReturnShopGeometry = ReturnShopGeometry {
+/// Card top `284`, crop height `268`; the padlock sits about `+115..+149` below the card top on
+/// craft essences (live: 846 cards, locked `0.42-0.47` bright ratio in the strip, unlocked `0.00`)
+/// and about `+135` on command codes.
+pub const RETURN_SHOP_GEOMETRY: ReturnShopGeometry = ReturnShopGeometry {
     card_top: 284.0,
     card_height: 268.0,
     padlock_y0: 102.0,
     padlock_y1: 172.0,
-};
-
-/// Command codes: card top `239`, height `198`; the padlock sits `+42..+72` below the card top.
-pub const RETURN_SHOP_GEOMETRY_COMMAND_CODE: ReturnShopGeometry = ReturnShopGeometry {
-    card_top: 239.0,
-    card_height: 198.0,
-    padlock_y0: 30.0,
-    padlock_y1: 84.0,
 };
 
 /// One card slot of the sell screen, positioned by its absolute list index.
@@ -274,7 +271,7 @@ mod tests {
 
     #[test]
     fn layout_follows_measured_geometry() {
-        let ce = RETURN_SHOP_GEOMETRY_CRAFT_ESSENCE;
+        let ce = RETURN_SHOP_GEOMETRY;
         let top = layout_return_shop_cards(0, ce);
         assert_eq!(top.len(), 2 * RETURN_SHOP_COLS);
         assert_eq!(top[0].row, 0);
@@ -288,23 +285,13 @@ mod tests {
         assert_eq!(one.len(), 2 * RETURN_SHOP_COLS);
         // A drag of 385..459 px never skips a row: the next frame's first row is at most one past
         // the previous frame's last row.
-        for geometry in [ce, RETURN_SHOP_GEOMETRY_COMMAND_CODE] {
-            for shift in 0..4000u32 {
-                let last = layout_return_shop_cards(shift, geometry)
-                    .last()
-                    .unwrap()
-                    .row;
-                for moved in 385..=459u32 {
-                    let next_first = layout_return_shop_cards(shift + moved, geometry)[0].row;
-                    assert!(next_first <= last + 1, "row skipped at {shift}+{moved}");
-                }
+        for shift in 0..4000u32 {
+            let last = layout_return_shop_cards(shift, ce).last().unwrap().row;
+            for moved in 385..=459u32 {
+                let next_first = layout_return_shop_cards(shift + moved, ce)[0].row;
+                assert!(next_first <= last + 1, "row skipped at {shift}+{moved}");
             }
         }
-        // Command codes start higher (239) than craft essences (284) and their first row is fully
-        // visible at the top of the list.
-        let cc = layout_return_shop_cards(0, RETURN_SHOP_GEOMETRY_COMMAND_CODE);
-        assert_eq!(cc[0].row, 0);
-        assert_eq!(cc[0].bounds.y, RETURN_SHOP_GEOMETRY_COMMAND_CODE.card_top);
     }
 
     #[test]
@@ -315,8 +302,7 @@ mod tests {
         for row in 0..3 {
             for col in 0..RETURN_SHOP_COLS {
                 let x = (CARD_X0 + CARD_PITCH_X * col as f32) as u32;
-                let y = (RETURN_SHOP_GEOMETRY_CRAFT_ESSENCE.card_top + CARD_PITCH_Y * row as f32)
-                    as u32;
+                let y = (RETURN_SHOP_GEOMETRY.card_top + CARD_PITCH_Y * row as f32) as u32;
                 for dy in 0..40 {
                     for dx in 0..200 {
                         let p = (((y + dy) * w + x + dx) * 4) as usize;
@@ -383,7 +369,7 @@ mod tests {
     #[test]
     fn padlock_strip_separates_locked_from_unlocked_cards() {
         let (w, h) = (1920u32, 1080u32);
-        let geometry = RETURN_SHOP_GEOMETRY_CRAFT_ESSENCE;
+        let geometry = RETURN_SHOP_GEOMETRY;
         let card = layout_return_shop_cards(0, geometry).remove(0);
         let mut rgba = vec![30u8; (w * h * 4) as usize];
         assert!(!detect_return_shop_padlock(
