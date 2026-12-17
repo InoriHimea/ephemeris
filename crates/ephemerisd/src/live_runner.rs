@@ -339,6 +339,26 @@ pub fn localize_cn_display_name(asset_id: &str, raw_name: &str) -> String {
     }
 }
 
+/// Sub-window offsets `(dx, dy)` in logical px tried, in order, when a card's first crop is rejected
+/// by the Fail-Closed gates. A card that is a couple of pixels off the nominal grid (or whose artwork
+/// is small and alignment sensitive, such as command codes) can pass the very same gates one jittered
+/// crop later; the gates themselves are never relaxed. Shared by the warehouse scan and the lock audit
+/// so both recognise the same cards.
+pub(crate) const MICRO_SHIFT_RETRY_OFFSETS: [(f32, f32); 12] = [
+    (0.0, -4.0),
+    (0.0, 4.0),
+    (-3.0, 0.0),
+    (3.0, 0.0),
+    (-3.0, -4.0),
+    (3.0, -4.0),
+    (-3.0, 4.0),
+    (3.0, 4.0),
+    (0.0, -6.0),
+    (0.0, 6.0),
+    (-5.0, 0.0),
+    (5.0, 0.0),
+];
+
 /// Searches standard local locations for a prebuilt `fgo-cn-latest.ephpack`.
 pub fn auto_discover_default_ephpack() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("EPHEMERIS_PACK_PATH") {
@@ -917,20 +937,7 @@ fn analyze_rgba_frame(
             // Strict Fail-Closed micro-shift retry: if the initial crop missed by 2–6px jitter,
             // probe neighboring sub-windows with identical category-scoped Fail-Closed gates.
             if decision.is_unknown && (!in_verified_warehouse || presence.has_real_card_content) {
-                for (dx, dy) in [
-                    (0.0f32, -4.0f32),
-                    (0.0, 4.0),
-                    (-3.0, 0.0),
-                    (3.0, 0.0),
-                    (-3.0, -4.0),
-                    (3.0, -4.0),
-                    (-3.0, 4.0),
-                    (3.0, 4.0),
-                    (0.0, -6.0),
-                    (0.0, 6.0),
-                    (-5.0, 0.0),
-                    (5.0, 0.0),
-                ] {
+                for (dx, dy) in MICRO_SHIFT_RETRY_OFFSETS {
                     if (dx.abs() > 4.0 || dy.abs() > 4.0) && decision.top1_similarity < 0.80 {
                         break;
                     }

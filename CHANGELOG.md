@@ -17,6 +17,19 @@
 - **`FEAT-FGO-04..14` 低/高阶维护计划实装（`ephemerisd::fgo_planner` / `ephemeris-cli plan` / `windows-client`）**：将 `fgo-card-enhancer` 与 `fgo-card-seller` 接入实机 SQLite 账本与 `fgo.plan_maintenance` RPC，强制 `FEAT-SAFE-03` 24h 双仓新鲜度门禁与 5★ 礼装白名单合并，自动去重入队二级待办并在「高阶审阅」页支持一键核算与签发 `QuotaToken`。
 - **`FEAT-UI-04` / `FEAT-PLUG-01` 插件策略持久化与 `FEAT-FGO-02` 盘点中段看门狗**：新增 `plugin.{get_config,save_config}` 持久化、桌面端 `.epkg` 插件安装与特征包同步入口；在 `scan_inventory_with_driver` 中新增连续 2 帧确认的盘点中途弹窗中断 fail-closed 守卫。
 
+## [v1.0.0-rc.32] - 2026-12-17
+
+修复 `lock-audit` 在指令纹章页把 1 张卡读成「未识别」的问题（只读审计识别，不改门限）。
+
+### Fixed
+- **审计识别缺少仓库盘点的微位移重试**：纹章页第 2 行第 1 列的「纹章：死尸」`cc:8400030` 首次裁剪得 `r1=0.9195 / r2=0.8264`（次位为「纹章：光轮」`cc:8400050`），`margin=0.093`，不满足分类内门限（`r1≥0.900 且 margin≥0.130`），被记为未识别；同一张卡在仓库盘点里能识别（置信度 0.997、余量 0.183），因为盘点在首次判未知后还有一轮微位移重试（12 个偏移）。纹章画面较小，相似度对 2–3px 的裁剪偏移很敏感：实测偏移 `(+3,0)` 时 `r1=0.9336 / margin=0.162`，用同一组门限即可通过。
+- `ephemerisd::live_runner` 的微位移偏移表抽为共享常量 `MICRO_SHIFT_RETRY_OFFSETS`；`ephemerisd::lock_audit::identify` 复用同一张表与同一门限（`r1 ≥ 0.995`、`margin ≥ 0.015` 以及分类内门限不变），仅当首次裁剪未通过时才尝试偏移裁剪。
+- 新增单测：偏移表大小/范围/无重复；门限判定边界。
+
+### Verified (live, 2026-12-17)
+- 离线复刻 `identify()`：纹章页 7 张未锁卡中 6 张首次裁剪命中，`cc:8400030` 在偏移 `(+3,0)` 命中；3 个空槽仍全部判空。
+- 实机复测见下条提交记录。
+
 ## [v1.0.0-rc.31] - 2026-12-17
 
 撤回 rc.30 的「按页签几何」，恢复单一几何；保留 rc.30 的其余修复。

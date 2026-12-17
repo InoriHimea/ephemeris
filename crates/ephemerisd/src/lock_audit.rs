@@ -13,7 +13,9 @@
 //! 3. **Same recognition gates as the warehouse scan**: no threshold is relaxed; a card that does not
 //!    pass is reported as unknown and the audit result is marked inconclusive.
 
-use crate::live_runner::{auto_discover_default_ephpack, LoadedFeaturePack};
+use crate::live_runner::{
+    auto_discover_default_ephpack, LoadedFeaturePack, MICRO_SHIFT_RETRY_OFFSETS,
+};
 use crate::runtime_log::{log_error, log_info};
 use anyhow::{bail, Context, Result};
 use core_hal::{open_live_driver, DeviceDriver, RgbaFrame, SwipeOptions, ViewportCalibrator};
@@ -23,8 +25,8 @@ use core_vision::{
     check_card_frame_presence, compute_center_dhash64, crop_and_resize_rgba,
     detect_fgo_screen_state, detect_return_shop_padlock, estimate_scrollbar_thumb_y_at_x,
     estimate_vertical_shift, extract_center_embedding_128, layout_return_shop_cards,
-    return_shop_active_tab, return_shop_card_index, FgoUiScreenState, ReturnShopGeometry,
-    ReturnShopTab, CARD_NORM_HEIGHT, CARD_NORM_WIDTH, MIN_SIMILARITY_MARGIN,
+    return_shop_active_tab, return_shop_card_index, FgoUiScreenState, MatchDecision,
+    ReturnShopGeometry, ReturnShopTab, CARD_NORM_HEIGHT, CARD_NORM_WIDTH, MIN_SIMILARITY_MARGIN,
     MIN_SIMILARITY_THRESHOLD, RETURN_SHOP_COLS, RETURN_SHOP_GEOMETRY, RETURN_SHOP_SCROLLBAR_X,
     RETURN_SHOP_THUMB_AT_END_MIN_Y, RETURN_SHOP_THUMB_AT_TOP_MAX_Y, SCROLL_END_HOLD_MS,
 };
@@ -237,41 +239,84 @@ fn refine_shift(norm: &RgbaFrame, shift: u32, geometry: ReturnShopGeometry) -> u
     (shift as i32 - best.0).max(0) as u32
 }
 
+/// Matches one `128x140` card patch against the feature pack. `None` when the patch cannot be
+/// described (malformed buffer), which callers treat as unknown.
+fn match_patch(
+    patch: &[u8],
+    pack: &LoadedFeaturePack,
+    allowed_prefixes: &[&str],
+) -> Option<MatchDecision> {
+    let phash = compute_center_dhash64(patch, CARD_NORM_WIDTH, CARD_NORM_HEIGHT).ok()?;
+    let emb = extract_center_embedding_128(patch, CARD_NORM_WIDTH, CARD_NORM_HEIGHT).ok()?;
+    Some(
+        pack.feature_index
+            .search_with_prefixes(phash, &emb, allowed_prefixes),
+    )
+}
+
+/// `true` when the decision passes the same Fail-Closed gates the warehouse scan applies.
+fn decision_accepted(decision: &MatchDecision) -> bool {
+    !decision.is_unknown
+        && decision.top1_similarity >= MIN_SIMILARITY_THRESHOLD
+        && decision.margin >= MIN_SIMILARITY_MARGIN
+}
+
 /// Looks at a card without a padlock: empty slot, unrecognised card, or the identified asset. The
-/// recognition gates are the same as the warehouse scan's.
+/// recognition gates are the same as the warehouse scan's, including its micro-shift retry: a card
+/// whose first crop is rejected is re-cropped at the [`MICRO_SHIFT_RETRY_OFFSETS`] and accepted only
+/// if a jittered crop passes the identical gates. Command code artwork is small and its similarity
+/// moves several points with a 2-3 px offset, so without the retry the audit would reject cards the
+/// scan recognises.
 fn identify(
     norm: &RgbaFrame,
     bounds: LogicalRect,
     pack: &LoadedFeaturePack,
     allowed_prefixes: &[&str],
 ) -> Identified {
-    let patch = crop_and_resize_rgba(
-        &norm.data,
-        norm.width,
-        norm.height,
-        bounds,
-        CARD_NORM_WIDTH,
-        CARD_NORM_HEIGHT,
-    );
+    let crop = |rect: LogicalRect| {
+        crop_and_resize_rgba(
+            &norm.data,
+            norm.width,
+            norm.height,
+            rect,
+            CARD_NORM_WIDTH,
+            CARD_NORM_HEIGHT,
+        )
+    };
+    let patch = crop(bounds);
     if check_card_frame_presence(&patch).is_ok_and(|p| p.is_empty_background) {
         return Identified::Empty;
     }
-    let (Ok(phash), Ok(emb)) = (
-        compute_center_dhash64(&patch, CARD_NORM_WIDTH, CARD_NORM_HEIGHT),
-        extract_center_embedding_128(&patch, CARD_NORM_WIDTH, CARD_NORM_HEIGHT),
-    ) else {
+    let Some(mut decision) = match_patch(&patch, pack, allowed_prefixes) else {
         return Identified::Unknown;
     };
-    let decision = pack
-        .feature_index
-        .search_with_prefixes(phash, &emb, allowed_prefixes);
-    if decision.is_unknown
-        || decision.top1_similarity < MIN_SIMILARITY_THRESHOLD
-        || decision.margin < MIN_SIMILARITY_MARGIN
-    {
-        return Identified::Unknown;
+    if !decision_accepted(&decision) {
+        for (dx, dy) in MICRO_SHIFT_RETRY_OFFSETS {
+            if (dx.abs() > 4.0 || dy.abs() > 4.0) && decision.top1_similarity < 0.80 {
+                break;
+            }
+            let shifted = LogicalRect::new(
+                (bounds.x + dx).clamp(0.0, norm.width.saturating_sub(16) as f32),
+                (bounds.y + dy).clamp(0.0, norm.height.saturating_sub(16) as f32),
+                bounds.width,
+                bounds.height,
+            );
+            let Some(candidate) = match_patch(&crop(shifted), pack, allowed_prefixes) else {
+                continue;
+            };
+            if decision_accepted(&candidate) {
+                decision = candidate;
+                break;
+            } else if candidate.top1_similarity > decision.top1_similarity {
+                decision = candidate;
+            }
+        }
     }
-    Identified::Card(decision.asset_id)
+    if decision_accepted(&decision) {
+        Identified::Card(decision.asset_id)
+    } else {
+        Identified::Unknown
+    }
 }
 
 /// Core audit loop. Works identically on real devices and replay/mock drivers.
@@ -641,6 +686,46 @@ mod tests {
             seen.extend([card(i, true)]);
         }
         assert_eq!(first_fully_locked_row(&seen), None);
+    }
+
+    #[test]
+    fn micro_shift_retry_stays_within_the_warehouse_scan_window() {
+        // The audit retries rejected crops at the same offsets as the warehouse scan. They must stay
+        // small enough never to reach a neighbouring card (35 px gutter) and be distinct.
+        assert_eq!(MICRO_SHIFT_RETRY_OFFSETS.len(), 12);
+        for (dx, dy) in MICRO_SHIFT_RETRY_OFFSETS {
+            assert!(
+                dx.abs() <= 6.0 && dy.abs() <= 6.0,
+                "offset ({dx}, {dy}) too large"
+            );
+        }
+        for (i, a) in MICRO_SHIFT_RETRY_OFFSETS.iter().enumerate() {
+            for b in &MICRO_SHIFT_RETRY_OFFSETS[i + 1..] {
+                assert_ne!(a, b, "duplicate retry offset");
+            }
+        }
+    }
+
+    #[test]
+    fn decision_gate_requires_a_known_confident_margin() {
+        let accepted = MatchDecision {
+            asset_id: "cc:8400030".to_owned(),
+            is_unknown: false,
+            force_locked: false,
+            top1_similarity: MIN_SIMILARITY_THRESHOLD,
+            top2_similarity: 0.0,
+            margin: MIN_SIMILARITY_MARGIN,
+        };
+        assert!(decision_accepted(&accepted));
+        let mut unknown = accepted.clone();
+        unknown.is_unknown = true;
+        assert!(!decision_accepted(&unknown));
+        let mut thin = accepted.clone();
+        thin.margin = MIN_SIMILARITY_MARGIN - 0.001;
+        assert!(!decision_accepted(&thin));
+        let mut weak = accepted;
+        weak.top1_similarity = MIN_SIMILARITY_THRESHOLD - 0.001;
+        assert!(!decision_accepted(&weak));
     }
 
     #[test]
