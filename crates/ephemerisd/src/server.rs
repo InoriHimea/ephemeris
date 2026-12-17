@@ -12,6 +12,7 @@ use crate::live_runner::{
     inspect_frame_or_device, scan_live_inventory, scroll_device_to_top,
     seed_offline_catalog_from_default_pack, LoadedFeaturePack,
 };
+use crate::lock_audit::run_live_lock_audit;
 use crate::notify::{
     dispatch_notification, load_notify_config, notify_config_path, save_notify_config,
     NotificationMessage, NotifyConfig, NotifySeverity,
@@ -34,15 +35,15 @@ use core_ipc::{
     AdbTcpipParams, AiAnalyzeScreenParams, AiBoxAdvisorParams, AiConfigDto, AssetsSyncParams,
     AssetsSyncResult, AuditLogItemDto, CronScheduleIdParams, DaemonPingResult,
     DaemonShutdownParams, DeviceCaptureParams, DeviceScrollTopParams, FgoPlanMaintenanceParams,
-    InventoryAutoLockParams, InventoryExportParams, InventoryScanParams, IpcEndpoint, IpcListener,
-    IpcStream, LedgerAuditLogsParams, LedgerDuplicateStatsParams, LedgerGalleryParams,
-    LedgerUpdateRetentionParams, LogsExportParams, LogsRecentParams, ManagedProcessInfo,
-    NotifyConfigDto, NotifyTestParams, NotifyTestResult, PanicStopAllParams, PanicStopAllResult,
-    PanicStopEvent, PluginGetConfigParams, PluginSaveConfigParams, PreviewSubscribeParams,
-    ProcessListResult, ProcessStopAllParams, ProcessStopAllResult, RpcNotification, RpcRequest,
-    RpcResponse, ScriptIdParams, ScriptRunParams, ScriptSaveParams, ScriptValidateParams,
-    SessionIdParams, SessionStartParams, SessionState, SessionSummary, VisionInspectParams,
-    PROTOCOL_VERSION,
+    InventoryAutoLockParams, InventoryExportParams, InventoryLockAuditParams, InventoryScanParams,
+    IpcEndpoint, IpcListener, IpcStream, LedgerAuditLogsParams, LedgerDuplicateStatsParams,
+    LedgerGalleryParams, LedgerUpdateRetentionParams, LogsExportParams, LogsRecentParams,
+    ManagedProcessInfo, NotifyConfigDto, NotifyTestParams, NotifyTestResult, PanicStopAllParams,
+    PanicStopAllResult, PanicStopEvent, PluginGetConfigParams, PluginSaveConfigParams,
+    PreviewSubscribeParams, ProcessListResult, ProcessStopAllParams, ProcessStopAllResult,
+    RpcNotification, RpcRequest, RpcResponse, ScriptIdParams, ScriptRunParams, ScriptSaveParams,
+    ScriptValidateParams, SessionIdParams, SessionStartParams, SessionState, SessionSummary,
+    VisionInspectParams, PROTOCOL_VERSION,
 };
 use core_ledger::{
     now_epoch_ms, AccountProfile, ActionPolicy, AuditEventType, CronSchedule, LedgerStore,
@@ -1306,6 +1307,21 @@ async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse 
         "inventory.auto_lock" => {
             match serde_json::from_value::<InventoryAutoLockParams>(req.params) {
                 Ok(p) => match run_live_auto_lock(&p, &state.ledger, None, |_, _| {}).await {
+                    Ok(res) => {
+                        RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                    }
+                    Err(err) => {
+                        RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                    }
+                },
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None)
+                }
+            }
+        }
+        "inventory.lock_audit" => {
+            match serde_json::from_value::<InventoryLockAuditParams>(req.params) {
+                Ok(p) => match run_live_lock_audit(&p, &state.ledger, None, |_, _| {}).await {
                     Ok(res) => {
                         RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
                     }

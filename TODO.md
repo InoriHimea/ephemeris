@@ -114,6 +114,13 @@
           - **整页只读采集结果（98 步，同日）**：数出 846 张，带锁 591 / 未锁 255，**与账本礼装快照 `01a27e4f…`（846 行；锁 591 / 未锁 255）总数完全一致**；该页「未锁在前」（仅 2 段游程），账本顺序不同故逐位置比较无意义，应按 `asset_id` 多重集比对。页头标称 841 与实数 846 不符（差 5，与账本一致，原因待查）。详见 `feature.md`「锁定态自动比对」实机取证与修订方案。
           - 工具结论：采集脚本在列表底部不会自停（搜索窗口下限过高），Rust 实现须用「全范围搜索 + 最佳位移远小于期望即到底」。临时文件在 `~/.ephemeris/_shop_dbg2/`（待清理，需用户确认）。
           - [ ] 下一步（Rust）：5 列页面网格 + 仅拖动滚动 + 位移匹配 + 未锁卡识别至首个带锁行 + 与账本 `is_locked=0` 多重集比对（RPC/CLI）；CI 验证。
+            - 状态（2026-12-17）：rc.28 已写完并推送（`core-vision/src/return_shop.rs`、`ephemerisd/src/lock_audit.rs`、RPC `inventory.lock_audit`、CLI `lock-audit`）；本机无法编译（无 MSVC），首次 CI 结果与实机验证见下。
+          - Rust 实现设计（2026-12-17，本人要求继续）：
+            - `core-vision/src/roi.rs`：`pub const FGO_RETURN_SHOP_VIEWPORT`（5 列网格区）、`pub struct ReturnShopCard { row, col, bounds }`、`pub fn layout_return_shop_cards(norm, shift_px) -> Vec<ReturnShopCard>`（按绝对位移落位）、`pub fn estimate_vertical_shift(prev, cur, min_shift, max_shift, region) -> Option<(u32, f32)>`（全范围灰度匹配）。
+            - `ephemerisd/src/lock_audit.rs`（新）：`run_lock_audit`：确认 `ReturnShop` + 目标页签 → 回到页首 → 循环{截帧、按位移落位、逐卡挂锁判定、未锁卡识别} → 首个带锁行即停 → 与账本最新 `COMPLETED` 快照的 `is_locked=0` 多重集比对 → 结果 DTO。
+            - 安全：只调用 `driver.swipe`（拖动网格），绝不 tap 卡片/`决定`/`统一锁定`/`统一标记`；每步核对仍在 `ReturnShop`；识别阈值不变（`MIN_SIMILARITY_MARGIN` / 0.995）。
+            - 比对口径：按 `asset_id` 计数；差异分三类：`ledger_locked_but_shop_sellable`（账本误判为已锁）、`shop_unknown`（该页未锁但识别失败，不能下结论）、`count_mismatch`（两侧都未锁但张数不同）。
+            - 接口：RPC `inventory.lock_audit`；CLI `lock-audit`；客户端展示留待后续（本步不做）。
         - [ ] 账本核对发现（独立问题，待查）：rc.26 礼装盘点 846 行里相邻同 asset 重复 197 个，指令纹章 43 个、保管室礼装 2 个；从者阶段无重复。同卡多张是真实情形（家里大量同款 1/20 礼装），但需用该页真值确认总数是否与游戏内 841（礼装）/ 247（纹章）一致——账本 846 vs 游戏标称 841，差 5。
         - 验收标准：[ ] 能从该页逐卡判出「锁定中」；[ ] 按 `asset_id` 汇总「未锁数」，与账本同类别未锁数逐项比对并输出差异；[ ] 只读（只滚动，绝不点卡/点「决定」）。
         - 授权边界：只读；不改 `FEAT-SAFE-02`；不发版（tag 由 Ephemeris Architect 处理）。

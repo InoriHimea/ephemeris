@@ -7,13 +7,14 @@ use core_ipc::{
     AdbActionResult, AdbConnectParams, AdbDisconnectParams, AdbPairParams, AdbTcpipParams,
     AssetsSyncParams, AssetsSyncResult, DaemonPingResult, DeviceCaptureParams, DeviceCaptureResult,
     FgoPlanMaintenanceParams, FgoPlanMaintenanceResult, InventoryAutoLockParams,
-    InventoryAutoLockResult, InventoryExportParams, InventoryExportResult, InventoryScanParams,
-    InventoryScanResult, IpcClient, IpcEndpoint, LedgerDuplicateStatsParams,
-    LedgerDuplicateStatsResult, NotifyTestParams, NotifyTestResult, PanicStopAllParams,
-    PanicStopAllResult, PluginTaskSpec, ProcessListResult, ProcessStopAllParams,
-    ProcessStopAllResult, RpcRequest, ScriptListResult, ScriptRunParams, ScriptRunResult,
-    ScriptSaveParams, ScriptSummaryDto, ScriptValidateParams, ScriptValidateResult,
-    SessionIdParams, SessionStartParams, SessionSummary, VisionInspectParams, VisionInspectResult,
+    InventoryAutoLockResult, InventoryExportParams, InventoryExportResult,
+    InventoryLockAuditParams, InventoryLockAuditResult, InventoryScanParams, InventoryScanResult,
+    IpcClient, IpcEndpoint, LedgerDuplicateStatsParams, LedgerDuplicateStatsResult,
+    NotifyTestParams, NotifyTestResult, PanicStopAllParams, PanicStopAllResult, PluginTaskSpec,
+    ProcessListResult, ProcessStopAllParams, ProcessStopAllResult, RpcRequest, ScriptListResult,
+    ScriptRunParams, ScriptRunResult, ScriptSaveParams, ScriptSummaryDto, ScriptValidateParams,
+    ScriptValidateResult, SessionIdParams, SessionStartParams, SessionSummary, VisionInspectParams,
+    VisionInspectResult,
 };
 use ephemeris_plugin_sdk::{AccountProfileId, SessionId};
 use serde_json::{json, Value};
@@ -197,6 +198,23 @@ enum Commands {
         max_locks: u32,
         #[arg(long, default_value_t = 60)]
         max_pages: u32,
+    },
+    /// Read-only cross-check of the ledger's lock flags against the in-game `灵基变还` page.
+    ///
+    /// The emulator must already show that page on the tab being audited. The command only drags
+    /// the list (never taps a card or `决定`) and writes nothing to the ledger.
+    LockAudit {
+        #[arg(long, default_value = "acc-main")]
+        account: String,
+        #[arg(long)]
+        device: String,
+        #[arg(long, default_value = "inventory")]
+        container: String,
+        /// `craft_essence` or `command_code`.
+        #[arg(long, default_value = "craft_essence")]
+        category: String,
+        #[arg(long, default_value_t = 80)]
+        max_steps: u32,
     },
     /// Manage, validate, and run FEAT-CORE-07 declarative automation task scripts.
     Script {
@@ -961,6 +979,70 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
+        Commands::LockAudit {
+            account,
+            device,
+            container,
+            category,
+            max_steps,
+        } => {
+            let res: InventoryLockAuditResult = client
+                .call(
+                    "inventory.lock_audit",
+                    &InventoryLockAuditParams {
+                        account_profile_id: AccountProfileId::new(account),
+                        game_id: "game-fgo-cn".into(),
+                        device_uri: device,
+                        container_id: container,
+                        asset_category: category,
+                        max_steps,
+                        pack_path: None,
+                    },
+                )
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "Lock audit {}/{}: 页面未锁={} (未识别 {}), 账本未锁={} 已锁={}, 步数={}, 用时={}ms",
+                    res.container_id,
+                    res.asset_category,
+                    res.shop_unlocked_total,
+                    res.shop_unknown_count,
+                    res.ledger_unlocked_total,
+                    res.ledger_locked_total,
+                    res.steps,
+                    res.elapsed_ms
+                );
+                if res.truncated {
+                    println!("结果不完整：达到步数上限前没有走到锁定区。");
+                }
+                if !res.order_consistent {
+                    println!(
+                        "警告：页面上出现「已锁卡在未锁卡之前」，该页排序假设不成立，结论不可靠。"
+                    );
+                }
+                if res.matches {
+                    println!("结论：页面未锁卡与账本逐 asset_id 完全一致。");
+                } else if res.items.is_empty() {
+                    println!("没有 asset_id 级差异，但结果不确定（见上方说明或未识别数）。");
+                } else {
+                    println!(
+                        "差异（delta = 账本未锁 − 页面未锁；负数表示账本把可出售的卡记成了已锁）："
+                    );
+                    for it in &res.items {
+                        println!(
+                            "  {:+4}  页面={} 账本={}  {}  {}",
+                            it.delta,
+                            it.shop_unlocked,
+                            it.ledger_unlocked,
+                            it.asset_id,
+                            it.display_name.as_deref().unwrap_or("")
+                        );
+                    }
+                }
+            }
+        }
         Commands::Script { action } => match action {
             ScriptAction::List => {
                 let res: ScriptListResult = client.call("script.list", &json!({})).await?;
@@ -1610,6 +1692,15 @@ mod tests {
             "mumu12://0",
             "--max-locks",
             "20",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "ephemeris-cli",
+            "lock-audit",
+            "--device",
+            "mumu12://0",
+            "--category",
+            "command_code",
         ])
         .is_ok());
         assert!(Cli::try_parse_from(["ephemeris-cli", "script", "list"]).is_ok());

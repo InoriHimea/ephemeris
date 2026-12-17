@@ -1047,6 +1047,83 @@ pub struct InventoryAutoLockResult {
 }
 
 // ============================================================================
+// Lock audit: cross-check the ledger's lock flags against the in-game `灵基变还` page
+// ============================================================================
+
+fn default_lock_audit_max_steps() -> u32 {
+    80
+}
+
+/// Read-only lock audit against the in-game `灵基变还` (sell) page.
+///
+/// The device must already show that page on the tab being audited. The audit only drags the list
+/// (never taps a card, `决定`, `统一锁定` or `统一标记`) and writes nothing to the ledger.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InventoryLockAuditParams {
+    pub account_profile_id: AccountProfileId,
+    #[serde(default = "default_fgo_game_id")]
+    pub game_id: String,
+    pub device_uri: String,
+    /// Ledger container to compare against (`灵基一览` = `inventory`).
+    #[serde(default = "default_container_inventory")]
+    pub container_id: String,
+    /// `craft_essence` or `command_code`; the audited sell-page tab must match.
+    pub asset_category: String,
+    /// Hard cap on drag steps (clamped to `1..=200`).
+    #[serde(default = "default_lock_audit_max_steps")]
+    pub max_steps: u32,
+    #[serde(default)]
+    pub pack_path: Option<String>,
+}
+
+/// Per-`asset_id` comparison row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockAuditItemDto {
+    pub asset_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// Cards of this asset that the sell page lists as sellable (no padlock).
+    pub shop_unlocked: u32,
+    /// Cards of this asset the ledger snapshot records as unlocked.
+    pub ledger_unlocked: u32,
+    /// `ledger_unlocked - shop_unlocked`; negative means the ledger wrongly marked cards as locked.
+    pub delta: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InventoryLockAuditResult {
+    pub account_profile_id: AccountProfileId,
+    pub device_uri: String,
+    pub container_id: String,
+    pub asset_category: String,
+    /// Ledger snapshot the sell page was compared against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_captured_at_ms: Option<i64>,
+    pub steps: u32,
+    /// Cards seen on the sell page without a padlock (sellable).
+    pub shop_unlocked_total: u32,
+    /// Sellable cards whose artwork could not be identified (excluded from `items`).
+    pub shop_unknown_count: u32,
+    /// Cards seen with a padlock before the audit stopped.
+    pub shop_locked_seen: u32,
+    pub ledger_unlocked_total: u32,
+    pub ledger_locked_total: u32,
+    /// Whole unlocked block was reached: a full padlocked row was seen after it.
+    pub reached_locked_block: bool,
+    /// Every unlocked card precedes every locked one (the property the audit relies on).
+    pub order_consistent: bool,
+    /// The step cap ended the run before the locked block (or list end) was reached.
+    pub truncated: bool,
+    /// Rows where the two sides disagree, sorted by `delta` then `asset_id`.
+    pub items: Vec<LockAuditItemDto>,
+    /// `true` when nothing disagrees and the run is conclusive.
+    pub matches: bool,
+    pub elapsed_ms: u64,
+}
+
+// ============================================================================
 // FEAT-CORE-07: Declarative Automation Task Scripts & Editor RPCs
 // ============================================================================
 

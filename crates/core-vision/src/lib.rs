@@ -4,6 +4,7 @@
 pub mod features;
 pub mod grid;
 pub mod pool;
+pub mod return_shop;
 pub mod roi;
 pub mod scroll;
 
@@ -18,6 +19,12 @@ pub use grid::{
     FGO_GRID_VIEWPORT, FGO_SECOND_ARCHIVE_VIEWPORT, MAX_ROW_CLIP_RATIO,
 };
 pub use pool::{InferencePoolConfig, SharedInferencePool};
+pub use return_shop::{
+    detect_return_shop_padlock, estimate_vertical_shift, layout_return_shop_cards,
+    return_shop_active_tab, return_shop_card_index, ReturnShopCard, ReturnShopTab,
+    FGO_RETURN_SHOP_VIEWPORT, RETURN_SHOP_COLS, RETURN_SHOP_PADLOCK_MIN_BRIGHT_RATIO,
+    RETURN_SHOP_SCROLLBAR_X, RETURN_SHOP_THUMB_AT_END_MIN_Y, RETURN_SHOP_THUMB_AT_TOP_MAX_Y,
+};
 pub use roi::{
     check_card_frame_presence, compute_dynamic_scan_max_pages, detect_active_tab_capacity,
     detect_fgo_screen_state, detect_unified_lock_mode_active, find_filter_kind_row_y,
