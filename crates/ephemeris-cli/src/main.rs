@@ -10,9 +10,11 @@ use core_ipc::{
     InventoryAutoLockResult, InventoryExportParams, InventoryExportResult,
     InventoryLockAuditParams, InventoryLockAuditResult, InventoryScanParams, InventoryScanResult,
     IpcClient, IpcEndpoint, LedgerDuplicateStatsParams, LedgerDuplicateStatsResult,
-    NotifyTestParams, NotifyTestResult, PanicStopAllParams, PanicStopAllResult, PluginTaskSpec,
-    ProcessListResult, ProcessStopAllParams, ProcessStopAllResult, RpcRequest, ScriptListResult,
-    ScriptRunParams, ScriptRunResult, ScriptSaveParams, ScriptSummaryDto, ScriptValidateParams,
+    MmAnchorProfileResult, MmAnchorProfileSaveParams, MmAnchorSetParams, MmDailyHarvestParams,
+    MmDailyHarvestResult, MmInspectParams, MmInspectResult, NotifyTestParams, NotifyTestResult,
+    PanicStopAllParams, PanicStopAllResult, PluginTaskSpec, ProcessListResult,
+    ProcessStopAllParams, ProcessStopAllResult, RpcRequest, ScriptListResult, ScriptRunParams,
+    ScriptRunResult, ScriptSaveParams, ScriptSummaryDto, ScriptValidateParams,
     ScriptValidateResult, SessionIdParams, SessionStartParams, SessionSummary, VisionInspectParams,
     VisionInspectResult,
 };
@@ -242,6 +244,77 @@ enum Commands {
         #[arg(long)]
         body: Option<String>,
     },
+    /// MementoMori (Global / zh-TW / MuMu 12) inspection, anchor calibration, and daily harvest trial run (`FEAT-V2-03`).
+    Mm {
+        #[command(subcommand)]
+        action: MmAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MmAction {
+    /// Capture/inspect a MementoMori 16:9 frame for red dots, screen state, and anchor overlay PNG.
+    Inspect {
+        #[arg(long)]
+        device: Option<String>,
+        #[arg(long)]
+        image: Option<String>,
+        #[arg(long)]
+        out_overlay: Option<String>,
+    },
+    /// Run MementoMori daily harvest (defaults to safe Dry-Run trial preview; pass `--live` to click).
+    Harvest {
+        #[arg(long, default_value = "acc-main")]
+        account: String,
+        #[arg(long, default_value = "mumu12://0")]
+        device: String,
+        /// Optional subset of tasks (e.g. `--task auto_battle_claim --task gift_box_claim`).
+        #[arg(long = "task")]
+        tasks: Vec<String>,
+        /// Execute real guarded clicks on MuMu 12 (default: Dry-Run zero clicks).
+        #[arg(long, default_value_t = false)]
+        live: bool,
+        /// Only run stages whose entry anchor currently shows a red notification badge.
+        #[arg(long, default_value_t = false)]
+        red_dot_only: bool,
+        /// Explicitly allow live clicks even when `mm_anchors.json` has `calibrated=false`.
+        #[arg(long, default_value_t = false)]
+        allow_uncalibrated: bool,
+        #[arg(long, default_value_t = 3)]
+        max_tower_sweeps: u32,
+        #[arg(long, default_value_t = 5)]
+        max_arena_battles: u32,
+        #[arg(long, default_value_t = 950)]
+        delay_ms: u64,
+    },
+    /// Inspect, adjust, mark calibrated, or reset `~/.ephemeris/mm_anchors.json`.
+    Anchors {
+        #[command(subcommand)]
+        action: MmAnchorsAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MmAnchorsAction {
+    /// Print current MementoMori 1920x1080 anchor profile & calibration status.
+    Show,
+    /// Update one named anchor rectangle in `mm_anchors.json`.
+    Set {
+        key: String,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        #[arg(long)]
+        calibrated: Option<bool>,
+    },
+    /// Mark `mm_anchors.json` as calibrated (or uncalibrated with `--uncalibrated`).
+    MarkCalibrated {
+        #[arg(long, default_value_t = false)]
+        uncalibrated: bool,
+    },
+    /// Reset `mm_anchors.json` to default 1920x1080 Global zh-TW template.
+    Reset,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1240,6 +1313,190 @@ async fn main() -> anyhow::Result<()> {
                 );
             }
         }
+        Commands::Mm { action } => match action {
+            MmAction::Inspect {
+                device,
+                image,
+                out_overlay,
+            } => {
+                let res: MmInspectResult = client
+                    .call(
+                        "mm.inspect",
+                        &MmInspectParams {
+                            device_uri: device,
+                            image_path: image,
+                            output_overlay_path: out_overlay,
+                        },
+                    )
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!(
+                        "MementoMori Inspect [{}] {}x{} | screen={} ({}) | bottom_nav={} | modal_dark={} | calibrated={} | {}ms",
+                        res.transport,
+                        res.physical_width,
+                        res.physical_height,
+                        res.screen_state,
+                        res.screen_label_zh_tw,
+                        res.bottom_nav_visible,
+                        res.modal_backdrop_dark,
+                        res.anchors_calibrated,
+                        res.elapsed_ms
+                    );
+                    println!(
+                        "Active Red Dots ({}): {}",
+                        res.active_red_dot_keys.len(),
+                        if res.active_red_dot_keys.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            res.active_red_dot_keys.join(", ")
+                        }
+                    );
+                    if let Some(p) = &res.overlay_output_path {
+                        println!("Overlay PNG: {p}");
+                    }
+                }
+            }
+            MmAction::Harvest {
+                account,
+                device,
+                tasks,
+                live,
+                red_dot_only,
+                allow_uncalibrated,
+                max_tower_sweeps,
+                max_arena_battles,
+                delay_ms,
+            } => {
+                let res: MmDailyHarvestResult = client
+                    .call(
+                        "mm.daily_harvest",
+                        &MmDailyHarvestParams {
+                            account_profile_id: AccountProfileId::new(account),
+                            device_uri: device,
+                            tasks,
+                            dry_run: !live,
+                            only_when_red_dot_present: red_dot_only,
+                            allow_uncalibrated_live: allow_uncalibrated,
+                            max_fast_battle_runs: 1,
+                            max_tower_sweeps,
+                            max_arena_battles,
+                            step_delay_ms: delay_ms,
+                        },
+                    )
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!(
+                        "MementoMori Daily Harvest [mode={} | region={}/{} | calibrated={} | screen={}]",
+                        if res.dry_run { "DRY-RUN" } else { "LIVE" },
+                        res.server_region,
+                        res.locale,
+                        res.anchors_calibrated,
+                        res.initial_screen_label_zh_tw
+                    );
+                    println!(
+                        "Stages: {}/{} completed ({} skipped) | Taps: {}/{} | Diamond Guard Blocks: {} | {}ms",
+                        res.completed_stages,
+                        res.total_stages,
+                        res.skipped_stages,
+                        res.total_executed_taps,
+                        res.total_planned_taps,
+                        res.diamond_guard_blocks,
+                        res.elapsed_ms
+                    );
+                    for st in &res.stages {
+                        println!(
+                            "  - [{}] {} (taps {}/{}, diamond_blocked={}, disabled_skipped={}) :: {}",
+                            st.status,
+                            st.title_zh_tw,
+                            st.executed_taps,
+                            st.planned_taps,
+                            st.blocked_diamond_guard_taps,
+                            st.skipped_disabled_taps,
+                            st.detail
+                        );
+                    }
+                    if let Some(p) = &res.before_overlay_path {
+                        println!("Before Overlay PNG: {p}");
+                    }
+                    if let Some(p) = &res.after_screenshot_path {
+                        println!("After Screenshot PNG: {p}");
+                    }
+                }
+            }
+            MmAction::Anchors { action } => match action {
+                MmAnchorsAction::Show => {
+                    let res: MmAnchorProfileResult =
+                        client.call("mm.get_anchors", &json!({})).await?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!(
+                            "MementoMori Anchors: {} | {}/{} | calibrated={} | anchors={} | forbidden_zones={}",
+                            res.config_path,
+                            res.server_region,
+                            res.locale,
+                            res.calibrated,
+                            res.anchor_count,
+                            res.forbidden_zone_count
+                        );
+                        println!("{}", serde_json::to_string_pretty(&res.profile_json)?);
+                    }
+                }
+                MmAnchorsAction::Set {
+                    key,
+                    x,
+                    y,
+                    width,
+                    height,
+                    calibrated,
+                } => {
+                    let res: MmAnchorProfileResult = client
+                        .call(
+                            "mm.set_anchor",
+                            &MmAnchorSetParams {
+                                key,
+                                x,
+                                y,
+                                width,
+                                height,
+                                mark_calibrated: calibrated,
+                            },
+                        )
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                MmAnchorsAction::MarkCalibrated { uncalibrated } => {
+                    let cur: MmAnchorProfileResult =
+                        client.call("mm.get_anchors", &json!({})).await?;
+                    let mut prof = cur.profile_json;
+                    if let Some(obj) = prof.as_object_mut() {
+                        obj.insert("calibrated".into(), Value::Bool(!uncalibrated));
+                    }
+                    let res: MmAnchorProfileResult = client
+                        .call(
+                            "mm.save_anchors",
+                            &MmAnchorProfileSaveParams { profile_json: prof },
+                        )
+                        .await?;
+                    println!(
+                        "MementoMori anchors calibrated={} ({})",
+                        res.calibrated, res.config_path
+                    );
+                }
+                MmAnchorsAction::Reset => {
+                    let res: MmAnchorProfileResult =
+                        client.call("mm.reset_anchors", &json!({})).await?;
+                    println!(
+                        "Reset MementoMori anchors -> {} (calibrated={})",
+                        res.config_path, res.calibrated
+                    );
+                }
+            },
+        },
         Commands::PackInfo { .. } => unreachable!("handled before daemon connect"),
     }
 
@@ -1716,6 +1973,21 @@ mod tests {
         assert!(Cli::try_parse_from(["ephemeris-cli", "account", "list"]).is_ok());
         assert!(Cli::try_parse_from(["ephemeris-cli", "plan", "--account", "acc-main"]).is_ok());
         assert!(Cli::try_parse_from(["ephemeris-cli", "notify-test"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["ephemeris-cli", "mm", "inspect", "--device", "mumu12://0"])
+                .is_ok()
+        );
+        assert!(Cli::try_parse_from([
+            "ephemeris-cli",
+            "mm",
+            "harvest",
+            "--device",
+            "mumu12://0",
+            "--task",
+            "auto_battle_claim"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from(["ephemeris-cli", "mm", "anchors", "show"]).is_ok());
         let qr = render_qr_for_dark_terminal(&build_adb_qr_payload("ADB_WIFI_test", "abc1234567"))
             .unwrap();
         // Top row is quiet zone -> must be white foreground blocks ('█') on dark terminals

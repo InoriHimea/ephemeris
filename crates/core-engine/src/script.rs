@@ -139,6 +139,26 @@ pub enum ScriptStep {
         #[serde(default)]
         asset_ids_filter: Vec<String>,
     },
+    MmDailyHarvest {
+        #[serde(default)]
+        label: String,
+        #[serde(default = "default_true")]
+        enabled: bool,
+        /// Empty = all 9 Tier-1 daily harvest modules.
+        #[serde(default)]
+        tasks: Vec<String>,
+        /// Defaults to `true` (safe trial-run dry preview).
+        #[serde(default = "default_true")]
+        dry_run: bool,
+        #[serde(default)]
+        only_when_red_dot_present: bool,
+        #[serde(default = "default_keep_one")]
+        max_fast_battle_runs: u32,
+        #[serde(default)]
+        max_tower_sweeps: u32,
+        #[serde(default)]
+        max_arena_battles: u32,
+    },
     Wait {
         #[serde(default)]
         label: String,
@@ -163,6 +183,7 @@ impl ScriptStep {
             Self::ComputeDuplicateStats { .. } => "compute_duplicate_stats",
             Self::PlanMaintenance { .. } => "plan_maintenance",
             Self::AutoLock { .. } => "auto_lock",
+            Self::MmDailyHarvest { .. } => "mm_daily_harvest",
             Self::Wait { .. } => "wait",
             Self::Note { .. } => "note",
         }
@@ -175,6 +196,7 @@ impl ScriptStep {
             | Self::ComputeDuplicateStats { label, .. }
             | Self::PlanMaintenance { label, .. }
             | Self::AutoLock { label, .. }
+            | Self::MmDailyHarvest { label, .. }
             | Self::Wait { label, .. }
             | Self::Note { label, .. } => label,
         }
@@ -187,6 +209,7 @@ impl ScriptStep {
             | Self::ComputeDuplicateStats { enabled, .. }
             | Self::PlanMaintenance { enabled, .. }
             | Self::AutoLock { enabled, .. }
+            | Self::MmDailyHarvest { enabled, .. }
             | Self::Wait { enabled, .. }
             | Self::Note { enabled, .. } => *enabled,
         }
@@ -418,6 +441,48 @@ pub fn validate_script(script: &TaskScript) -> ScriptValidationReport {
                     });
                 }
             }
+            ScriptStep::MmDailyHarvest {
+                dry_run,
+                enabled,
+                max_fast_battle_runs,
+                max_tower_sweeps,
+                max_arena_battles,
+                ..
+            } => {
+                if *max_fast_battle_runs > 1 {
+                    issues.push(ScriptValidationIssue {
+                        severity: ValidationSeverity::Error,
+                        step_index: Some(idx),
+                        code: "MM_FAST_BATTLE_EXCEEDS_FREE_CAP".into(),
+                        message: "MementoMori 免費高速戰鬥上限為 1（嚴禁自動消耗鑽石）".into(),
+                    });
+                }
+                if *max_tower_sweeps > 3 {
+                    issues.push(ScriptValidationIssue {
+                        severity: ValidationSeverity::Error,
+                        step_index: Some(idx),
+                        code: "MM_TOWER_SWEEP_CAP_EXCEEDED".into(),
+                        message: "無窮之塔每日免費掃蕩次數上限為 3".into(),
+                    });
+                }
+                if *max_arena_battles > 5 {
+                    issues.push(ScriptValidationIssue {
+                        severity: ValidationSeverity::Error,
+                        step_index: Some(idx),
+                        code: "MM_ARENA_BATTLE_CAP_EXCEEDED".into(),
+                        message: "競技場每日免費挑戰次數上限為 5".into(),
+                    });
+                }
+                if *enabled && !*dry_run {
+                    requires_write_confirmation = true;
+                    issues.push(ScriptValidationIssue {
+                        severity: ValidationSeverity::Warning,
+                        step_index: Some(idx),
+                        code: "MM_LIVE_HARVEST_REQUIRES_CONFIRMATION".into(),
+                        message: "該步驟將在 MuMu 12 上執行 MementoMori 實機收菜點擊（零花鑽護欄已強制開啟）".into(),
+                    });
+                }
+            }
             ScriptStep::Wait { ms, .. } => {
                 if *ms > MAX_WAIT_STEP_MS {
                     issues.push(ScriptValidationIssue {
@@ -598,6 +663,27 @@ pub fn builtin_fgo_cn_scripts() -> Vec<TaskScript> {
                     max_pages: 60,
                     auto_navigate: true,
                     asset_ids_filter: vec![],
+                },
+            ],
+        },
+        TaskScript {
+            schema_version: SCRIPT_SCHEMA_VERSION.to_owned(),
+            id: "mm-global-tw-daily-harvest-dryrun".to_owned(),
+            name: "MementoMori（國際服・繁中）每日收菜試運行".to_owned(),
+            version: "1.0.0".to_owned(),
+            game_id: "game-mementomori".to_owned(),
+            description: "在 MuMu 12 橫屏 1920x1080 上預演 MementoMori 9 項無損日常收菜（自動戰鬥領獎、免費高速戰鬥、禮物箱、好友點、公會簽到與討伐、祈願之泉、無窮之塔、競技場與每日任務），嚴禁花鑽與抽卡誤觸。".to_owned(),
+            builtin: true,
+            steps: vec![
+                ScriptStep::MmDailyHarvest {
+                    label: "MementoMori 全套日常收菜（Dry-Run 試運行）".to_owned(),
+                    enabled: true,
+                    tasks: vec![],
+                    dry_run: true,
+                    only_when_red_dot_present: false,
+                    max_fast_battle_runs: 1,
+                    max_tower_sweeps: 3,
+                    max_arena_battles: 5,
                 },
             ],
         },

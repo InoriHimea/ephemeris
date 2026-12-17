@@ -413,6 +413,7 @@ class _AuditAndCronPageState extends State<AuditAndCronPage> {
     final options = <String>[
       'fgo-inventory-scanner',
       'fgo-maintenance-planner',
+      'mm-daily-routine',
       for (final s in widget.daemon.taskScripts) 'script:${s.id}',
     ];
     String selectedTask = options.first;

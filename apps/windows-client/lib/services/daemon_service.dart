@@ -2061,6 +2061,148 @@ class DaemonService extends ChangeNotifier {
     }
   }
 
+  // ============================================================================
+  // FEAT-V2-03: MementoMori (Global / zh-TW / MuMu 12) Daily Harvest Trial Run
+  // ============================================================================
+
+  MmAnchorProfileModel? mmAnchors;
+  MmInspectResultModel? lastMmInspect;
+  MmDailyHarvestResultModel? lastMmHarvest;
+  bool mmBusy = false;
+
+  Future<MmAnchorProfileModel?> refreshMmAnchors() async {
+    if (!connected) return null;
+    try {
+      final raw =
+          await _call('mm.get_anchors', const {}) as Map<String, dynamic>;
+      mmAnchors = MmAnchorProfileModel.fromJson(raw);
+      notifyListeners();
+      return mmAnchors;
+    } catch (e) {
+      lastError = '讀取 MementoMori 錨點失敗：$e';
+      notifyListeners();
+      return null;
+    }
+  }
+
+  Future<bool> saveMmAnchors(Map<String, dynamic> profileJson) async {
+    if (!connected) return false;
+    try {
+      final raw = await _call('mm.save_anchors', {
+        'profile_json': profileJson,
+      }) as Map<String, dynamic>;
+      mmAnchors = MmAnchorProfileModel.fromJson(raw);
+      statusMessage =
+          '已儲存 MementoMori 錨點配置（calibrated=${mmAnchors?.calibrated}）';
+      lastError = null;
+      notifyListeners();
+      return true;
+    } catch (e) {
+      lastError = '儲存 MementoMori 錨點失敗：$e';
+      notifyListeners();
+      return false;
+    }
+  }
+
+  Future<bool> resetMmAnchors() async {
+    if (!connected) return false;
+    try {
+      final raw =
+          await _call('mm.reset_anchors', const {}) as Map<String, dynamic>;
+      mmAnchors = MmAnchorProfileModel.fromJson(raw);
+      statusMessage = '已重置 MementoMori 錨點為預設 1920x1080 繁中模板';
+      lastError = null;
+      notifyListeners();
+      return true;
+    } catch (e) {
+      lastError = '重置 MementoMori 錨點失敗：$e';
+      notifyListeners();
+      return false;
+    }
+  }
+
+  Future<MmInspectResultModel?> inspectMementoMori({
+    String? deviceUri,
+    String? imagePath,
+  }) async {
+    if (!connected) return null;
+    final dev = deviceUri ?? selectedDeviceUri ?? 'mumu12://0';
+    mmBusy = true;
+    lastError = null;
+    statusMessage = '正在對 MementoMori ($dev) 執行截屏紅點與錨點診斷...';
+    notifyListeners();
+    try {
+      final raw = await _call(
+        'mm.inspect',
+        {
+          if (imagePath == null) 'device_uri': dev,
+          if (imagePath != null) 'image_path': imagePath,
+        },
+        timeout: const Duration(seconds: 60),
+      ) as Map<String, dynamic>;
+      lastMmInspect = MmInspectResultModel.fromJson(raw);
+      statusMessage =
+          'MementoMori 診斷完成：${lastMmInspect!.screenLabelZhTw} · 偵測紅點 ${lastMmInspect!.activeRedDotKeys.length} 處 (${lastMmInspect!.elapsedMs}ms)';
+      await refreshMmAnchors();
+      return lastMmInspect;
+    } catch (e) {
+      lastError = 'MementoMori 截屏診斷失敗：$e';
+      return null;
+    } finally {
+      mmBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<MmDailyHarvestResultModel?> runMementoMoriHarvest({
+    String? deviceUri,
+    List<String> tasks = const [],
+    bool dryRun = true,
+    bool onlyWhenRedDotPresent = false,
+    bool allowUncalibratedLive = false,
+    int maxTowerSweeps = 3,
+    int maxArenaBattles = 5,
+    int stepDelayMs = 950,
+  }) async {
+    if (!connected) return null;
+    final dev = deviceUri ?? selectedDeviceUri ?? 'mumu12://0';
+    mmBusy = true;
+    lastError = null;
+    statusMessage = dryRun
+        ? '正在執行 MementoMori 收菜試運行（Dry-Run 零點擊）...'
+        : '正在 MuMu 12 上執行 MementoMori 實機收菜（零花鑽護欄）...';
+    notifyListeners();
+    try {
+      final raw = await _call(
+        'mm.daily_harvest',
+        {
+          'account_profile_id': activeAccountId,
+          'device_uri': dev,
+          'tasks': tasks,
+          'dry_run': dryRun,
+          'only_when_red_dot_present': onlyWhenRedDotPresent,
+          'allow_uncalibrated_live': allowUncalibratedLive,
+          'max_fast_battle_runs': 1,
+          'max_tower_sweeps': maxTowerSweeps,
+          'max_arena_battles': maxArenaBattles,
+          'step_delay_ms': stepDelayMs,
+        },
+        timeout: const Duration(minutes: 10),
+      ) as Map<String, dynamic>;
+      lastMmHarvest = MmDailyHarvestResultModel.fromJson(raw);
+      statusMessage =
+          'MementoMori 收菜(${dryRun ? 'Dry-Run' : '實機'})完成：${lastMmHarvest!.completedStages}/${lastMmHarvest!.totalStages} 階段 · 點擊 ${lastMmHarvest!.totalExecutedTaps}/${lastMmHarvest!.totalPlannedTaps} · 鑽石攔截 ${lastMmHarvest!.diamondGuardBlocks}';
+      await refreshGalleryAndAudit();
+      return lastMmHarvest;
+    } catch (e) {
+      lastError = 'MementoMori 收菜執行失敗：$e';
+      return null;
+    } finally {
+      mmBusy = false;
+      notifyListeners();
+    }
+  }
+
   /// Detaches GUI while leaving `ephemerisd` running in background (`preview.unsubscribe_all`).
   Future<void> detachGuiKeepDaemonRunning() async {
     try {

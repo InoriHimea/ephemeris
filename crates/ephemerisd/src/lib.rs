@@ -7,6 +7,7 @@ pub mod cron;
 pub mod fgo_planner;
 pub mod live_runner;
 pub mod lock_audit;
+pub mod mm_runner;
 pub mod notify;
 pub mod runtime_log;
 pub mod script_runner;

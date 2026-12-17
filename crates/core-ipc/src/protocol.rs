@@ -1365,3 +1365,165 @@ pub struct FgoPlanMaintenanceResult {
     pub newly_enqueued_high_tier_count: usize,
     pub seller_blocked_by_freshness_gate: bool,
 }
+
+// ============================================================================
+// FEAT-V2-03: MementoMori (Global / zh-TW / MuMu 12) Daily Harvest Trial Run (`mm.*`)
+// ============================================================================
+
+fn default_mm_account_id() -> AccountProfileId {
+    AccountProfileId::new("acc-main")
+}
+fn default_mm_one() -> u32 {
+    1
+}
+fn default_mm_three() -> u32 {
+    3
+}
+fn default_mm_five() -> u32 {
+    5
+}
+fn default_mm_delay_ms() -> u64 {
+    950
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MmInspectParams {
+    #[serde(default)]
+    pub device_uri: Option<String>,
+    #[serde(default)]
+    pub image_path: Option<String>,
+    #[serde(default)]
+    pub output_overlay_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MmAnchorProbeDto {
+    pub key: String,
+    pub label_zh_tw: String,
+    pub group: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub red_dot_present: bool,
+    pub red_dot_ratio: f32,
+    pub button_enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MmInspectResult {
+    pub source: String,
+    pub transport: String,
+    pub physical_width: u32,
+    pub physical_height: u32,
+    pub screen_state: String,
+    pub screen_label_zh_tw: String,
+    pub bottom_nav_visible: bool,
+    pub modal_backdrop_dark: bool,
+    pub anchors_calibrated: bool,
+    pub active_red_dot_keys: Vec<String>,
+    pub anchor_probes: Vec<MmAnchorProbeDto>,
+    pub overlays: Vec<RoiOverlayBox>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_image_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_output_path: Option<String>,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MmAnchorProfileResult {
+    pub config_path: String,
+    pub profile_json: serde_json::Value,
+    pub calibrated: bool,
+    pub server_region: String,
+    pub locale: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world_id: Option<u32>,
+    pub anchor_count: usize,
+    pub forbidden_zone_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MmAnchorProfileSaveParams {
+    /// Full `MmAnchorProfile` JSON object to validate & persist.
+    pub profile_json: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MmAnchorSetParams {
+    pub key: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub mark_calibrated: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MmDailyHarvestParams {
+    #[serde(default = "default_mm_account_id")]
+    pub account_profile_id: AccountProfileId,
+    pub device_uri: String,
+    /// Task IDs (e.g. `auto_battle_claim`, `free_fast_battle`, ...); empty = all 9 Tier-1 tasks.
+    #[serde(default)]
+    pub tasks: Vec<String>,
+    /// Default `true`: trial-run preview only, zero clicks sent.
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+    /// When `true`, skips tasks whose entry anchor has no detected red dot.
+    #[serde(default)]
+    pub only_when_red_dot_present: bool,
+    /// Explicit override to allow live taps even when `mm_anchors.json` is still marked uncalibrated.
+    #[serde(default)]
+    pub allow_uncalibrated_live: bool,
+    #[serde(default = "default_mm_one")]
+    pub max_fast_battle_runs: u32,
+    #[serde(default = "default_mm_three")]
+    pub max_tower_sweeps: u32,
+    #[serde(default = "default_mm_five")]
+    pub max_arena_battles: u32,
+    #[serde(default = "default_mm_delay_ms")]
+    pub step_delay_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MmStageOutcomeDto {
+    pub task_id: String,
+    pub title_zh_tw: String,
+    pub status: String,
+    pub planned_taps: usize,
+    pub executed_taps: usize,
+    pub skipped_disabled_taps: usize,
+    pub blocked_diamond_guard_taps: usize,
+    pub red_dot_seen: Option<bool>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MmDailyHarvestResult {
+    pub account_profile_id: AccountProfileId,
+    pub game_id: String,
+    pub device_uri: String,
+    pub server_region: String,
+    pub locale: String,
+    pub dry_run: bool,
+    pub anchors_calibrated: bool,
+    pub initial_screen_state: String,
+    pub initial_screen_label_zh_tw: String,
+    pub total_stages: usize,
+    pub completed_stages: usize,
+    pub skipped_stages: usize,
+    pub total_planned_taps: usize,
+    pub total_executed_taps: usize,
+    pub diamond_guard_blocks: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_overlay_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_screenshot_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_log_id: Option<i64>,
+    pub elapsed_ms: u64,
+    pub stages: Vec<MmStageOutcomeDto>,
+}

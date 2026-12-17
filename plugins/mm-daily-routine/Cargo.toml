@@ -1,0 +1,18 @@
+[package]
+name = "mm-daily-routine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "MIT OR Apache-2.0"
+description = "MementoMori Tier-1 daily harvest routine planner with Zero-Diamond-Spend & forbidden-zone safety guardrails"
+
+[lints]
+workspace = true
+
+[dependencies]
+ephemeris-plugin-sdk.workspace = true
+game-mementomori.workspace = true
+serde.workspace = true
+serde_json.workspace = true
