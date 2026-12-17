@@ -28,8 +28,11 @@ pub use protocol::{
     RuntimeLogEntry, ScriptIdParams, ScriptListResult, ScriptRunParams, ScriptRunResult,
     ScriptSaveParams, ScriptStepOutcomeDto, ScriptSummaryDto, ScriptValidateParams,
     ScriptValidateResult, ScriptValidationIssueDto, SessionIdParams, SessionStartParams,
-    SessionState, SessionSummary, VisionInspectParams, VisionInspectResult, JSONRPC_VERSION,
-    MAX_IPC_FRAME_BYTES, PROTOCOL_VERSION,
+    SessionState, SessionSummary, ToolkitActionParams, ToolkitActionResult, ToolkitAppStatusDto,
+    ToolkitDeviceParams, ToolkitEnvStatusResult, ToolkitInstallPackageParams,
+    ToolkitInstallPresetParams, ToolkitInstallResult, ToolkitPresetDto, ToolkitProxyParams,
+    VisionInspectParams, VisionInspectResult, JSONRPC_VERSION, MAX_IPC_FRAME_BYTES,
+    PROTOCOL_VERSION,
 };
 pub use shm_ring::{
     compute_ring_bytes, format_shm_name, SharedMemoryHeader, ShmRingInfo, ShmRingReader,

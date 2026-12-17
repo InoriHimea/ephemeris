@@ -15,8 +15,10 @@ use core_ipc::{
     PanicStopAllParams, PanicStopAllResult, PluginTaskSpec, ProcessListResult,
     ProcessStopAllParams, ProcessStopAllResult, RpcRequest, ScriptListResult, ScriptRunParams,
     ScriptRunResult, ScriptSaveParams, ScriptSummaryDto, ScriptValidateParams,
-    ScriptValidateResult, SessionIdParams, SessionStartParams, SessionSummary, VisionInspectParams,
-    VisionInspectResult,
+    ScriptValidateResult, SessionIdParams, SessionStartParams, SessionSummary, ToolkitActionParams,
+    ToolkitActionResult, ToolkitDeviceParams, ToolkitEnvStatusResult, ToolkitInstallPackageParams,
+    ToolkitInstallPresetParams, ToolkitInstallResult, ToolkitPresetDto, ToolkitProxyParams,
+    VisionInspectParams, VisionInspectResult,
 };
 use ephemeris_plugin_sdk::{AccountProfileId, SessionId};
 use serde_json::{json, Value};
@@ -248,6 +250,58 @@ enum Commands {
     Mm {
         #[command(subcommand)]
         action: MmAction,
+    },
+    /// Android / MuMu 12 environment toolkit: GMS check, one-click preset/APK/XAPK installer, proxy & app launcher.
+    Toolkit {
+        #[command(subcommand)]
+        action: ToolkitAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ToolkitAction {
+    /// Inspect Android version, GMS / Play Store / QooApp / game install status, proxy, and locale.
+    Status {
+        #[arg(long, default_value = "mumu12://0")]
+        device: String,
+    },
+    /// List official one-click presets (MuMu Google Installer, QooApp, APKPure, F-Droid, MementoMori).
+    Presets,
+    /// Install a local `.apk` / `.xapk` / `.apks` file or direct `https://` package URL onto a device.
+    Install {
+        /// Local `.apk` / `.xapk` / `.apks` path or `https://` download URL.
+        source: String,
+        #[arg(long, default_value = "mumu12://0")]
+        device: String,
+        #[arg(long)]
+        proxy: Option<String>,
+        #[arg(long)]
+        launch: Option<String>,
+    },
+    /// Execute one curated one-click preset (e.g. `mumu_google_installer`, `qooapp`, `fdroid`, `mementomori_play_store`).
+    InstallPreset {
+        preset_id: String,
+        #[arg(long, default_value = "mumu12://0")]
+        device: String,
+        #[arg(long)]
+        proxy: Option<String>,
+        #[arg(long, default_value_t = false)]
+        no_launch: bool,
+    },
+    /// Configure or clear Android global HTTP proxy on the emulator (e.g. `--set 192.168.1.10:7890` or `--clear`).
+    Proxy {
+        #[arg(long, default_value = "mumu12://0")]
+        device: String,
+        #[arg(long)]
+        set: Option<String>,
+        #[arg(long, default_value_t = false)]
+        clear: bool,
+    },
+    /// Run a quick device action (`launch_google_installer`, `open_play_mementomori`, `launch_mementomori`, `open_locale_settings`, `set_resolution_1080p`).
+    Action {
+        action: String,
+        #[arg(long, default_value = "mumu12://0")]
+        device: String,
     },
 }
 
@@ -1497,6 +1551,150 @@ async fn main() -> anyhow::Result<()> {
                 }
             },
         },
+        Commands::Toolkit { action } => match action {
+            ToolkitAction::Status { device } => {
+                let res: ToolkitEnvStatusResult = client
+                    .call(
+                        "toolkit.env_status",
+                        &ToolkitDeviceParams { device_uri: device },
+                    )
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!(
+                        "Device: {} (adb={}) | Android {} ({}) | {} | Locale={} | Proxy={}",
+                        res.device_uri,
+                        res.adb_serial,
+                        res.android_version,
+                        res.cpu_abi,
+                        res.display_size,
+                        res.system_locale,
+                        res.current_http_proxy
+                    );
+                    if let Some(ip) = &res.suggested_host_lan_ip {
+                        println!("Host LAN IP hint for emulator proxy: {ip}:<proxy_port>");
+                    }
+                    println!(
+                        "Summary: GMS={} | PlayStore={} | MementoMori={} | FGO_CN={}",
+                        res.gms_ready,
+                        res.play_store_installed,
+                        res.mementomori_installed,
+                        res.fgo_cn_installed
+                    );
+                    for app in &res.apps {
+                        println!(
+                            "  - [{}] {} ({}) {}",
+                            if app.installed {
+                                "INSTALLED"
+                            } else {
+                                "MISSING  "
+                            },
+                            app.name,
+                            app.package_name,
+                            app.version_name.as_deref().unwrap_or("")
+                        );
+                    }
+                }
+            }
+            ToolkitAction::Presets => {
+                let presets: Vec<ToolkitPresetDto> =
+                    client.call("toolkit.list_presets", &json!({})).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&presets)?);
+                } else {
+                    println!("Toolkit Presets ({}):", presets.len());
+                    for p in presets {
+                        println!(
+                            "  - {} [{} / {}] {} :: {}",
+                            p.id, p.category, p.action_kind, p.name, p.description
+                        );
+                    }
+                }
+            }
+            ToolkitAction::Install {
+                source,
+                device,
+                proxy,
+                launch,
+            } => {
+                let res: ToolkitInstallResult = client
+                    .call(
+                        "toolkit.install_package",
+                        &ToolkitInstallPackageParams {
+                            device_uri: device,
+                            source,
+                            proxy_url: proxy,
+                            auto_launch_package: launch,
+                        },
+                    )
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!("{} ({}ms)", res.message, res.elapsed_ms);
+                    if let Some(sha) = &res.sha256 {
+                        println!("SHA-256: {sha}");
+                    }
+                }
+            }
+            ToolkitAction::InstallPreset {
+                preset_id,
+                device,
+                proxy,
+                no_launch,
+            } => {
+                let res: ToolkitInstallResult = client
+                    .call(
+                        "toolkit.install_preset",
+                        &ToolkitInstallPresetParams {
+                            device_uri: device,
+                            preset_id,
+                            proxy_url: proxy,
+                            auto_launch: !no_launch,
+                        },
+                    )
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!("{} ({}ms)", res.message, res.elapsed_ms);
+                }
+            }
+            ToolkitAction::Proxy { device, set, clear } => {
+                let proxy_host_port = if clear { None } else { set };
+                let res: ToolkitActionResult = client
+                    .call(
+                        "toolkit.set_proxy",
+                        &ToolkitProxyParams {
+                            device_uri: device,
+                            proxy_host_port,
+                        },
+                    )
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!("{}", res.message);
+                }
+            }
+            ToolkitAction::Action { action, device } => {
+                let res: ToolkitActionResult = client
+                    .call(
+                        "toolkit.run_action",
+                        &ToolkitActionParams {
+                            device_uri: device,
+                            action,
+                        },
+                    )
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!("{}", res.message);
+                }
+            }
+        },
         Commands::PackInfo { .. } => unreachable!("handled before daemon connect"),
     }
 
@@ -1988,6 +2186,34 @@ mod tests {
         ])
         .is_ok());
         assert!(Cli::try_parse_from(["ephemeris-cli", "mm", "anchors", "show"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "ephemeris-cli",
+            "toolkit",
+            "status",
+            "--device",
+            "mumu12://0"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from(["ephemeris-cli", "toolkit", "presets"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "ephemeris-cli",
+            "toolkit",
+            "install-preset",
+            "qooapp",
+            "--device",
+            "mumu12://0"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "ephemeris-cli",
+            "toolkit",
+            "proxy",
+            "--device",
+            "mumu12://0",
+            "--set",
+            "192.168.1.10:7890"
+        ])
+        .is_ok());
         let qr = render_qr_for_dark_terminal(&build_adb_qr_payload("ADB_WIFI_test", "abc1234567"))
             .unwrap();
         // Top row is quiet zone -> must be white foreground blocks ('█') on dark terminals

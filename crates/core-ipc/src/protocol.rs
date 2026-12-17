@@ -1527,3 +1527,122 @@ pub struct MmDailyHarvestResult {
     pub elapsed_ms: u64,
     pub stages: Vec<MmStageOutcomeDto>,
 }
+
+// ============================================================================
+// Android / MuMu 12 Device Environment Toolkit (`toolkit.*`)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolkitDeviceParams {
+    pub device_uri: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolkitAppStatusDto {
+    pub id: String,
+    pub name: String,
+    pub package_name: String,
+    pub category: String,
+    pub installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolkitEnvStatusResult {
+    pub device_uri: String,
+    pub adb_serial: String,
+    pub android_version: String,
+    pub cpu_abi: String,
+    pub display_size: String,
+    pub system_locale: String,
+    pub current_http_proxy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_host_lan_ip: Option<String>,
+    pub gms_ready: bool,
+    pub play_store_installed: bool,
+    pub mementomori_installed: bool,
+    pub fgo_cn_installed: bool,
+    pub apps: Vec<ToolkitAppStatusDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolkitPresetDto {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub package_name: String,
+    pub description: String,
+    /// `download_install` (APK/XAPK download + install) or `device_action` (launch/open Play/store).
+    pub action_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub official_page_url: Option<String>,
+    pub requires_proxy_hint: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolkitInstallPackageParams {
+    pub device_uri: String,
+    /// Local `.apk` / `.xapk` / `.apks` / `.apkm` path OR `https://` direct download URL.
+    pub source: String,
+    /// Optional HTTP / SOCKS5 proxy URL (e.g. `http://127.0.0.1:7890`) used when `source` is a URL.
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    /// Optional package name to launch automatically after installation succeeds.
+    #[serde(default)]
+    pub auto_launch_package: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolkitInstallPresetParams {
+    pub device_uri: String,
+    pub preset_id: String,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_launch: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolkitInstallResult {
+    pub ok: bool,
+    pub device_uri: String,
+    pub adb_serial: String,
+    pub source_resolved: String,
+    pub package_format: String,
+    pub apk_count: usize,
+    pub obb_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    pub launched: bool,
+    pub message: String,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolkitProxyParams {
+    pub device_uri: String,
+    /// `host:port` (e.g. `192.168.1.10:7890` or `10.0.2.2:7890`), or `None` / empty to clear proxy.
+    #[serde(default)]
+    pub proxy_host_port: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolkitActionParams {
+    pub device_uri: String,
+    /// One of: `launch_mumu_store`, `launch_google_installer`, `open_play_mementomori`,
+    /// `launch_mementomori`, `launch_fgo_cn`, `launch_qooapp`, `launch_apkpure`,
+    /// `open_locale_settings`, `set_resolution_1080p`, `reset_resolution`.
+    pub action: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolkitActionResult {
+    pub ok: bool,
+    pub device_uri: String,
+    pub adb_serial: String,
+    pub action: String,
+    pub message: String,
+}

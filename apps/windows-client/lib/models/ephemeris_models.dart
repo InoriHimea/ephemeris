@@ -1381,3 +1381,167 @@ class MmDailyHarvestResultModel {
     );
   }
 }
+
+class ToolkitAppStatusModel {
+  final String id;
+  final String name;
+  final String packageName;
+  final String category;
+  final bool installed;
+  final String? versionName;
+
+  const ToolkitAppStatusModel({
+    required this.id,
+    required this.name,
+    required this.packageName,
+    required this.category,
+    required this.installed,
+    required this.versionName,
+  });
+
+  factory ToolkitAppStatusModel.fromJson(Map<String, dynamic> j) {
+    return ToolkitAppStatusModel(
+      id: (j['id'] as String?) ?? '',
+      name: (j['name'] as String?) ?? '',
+      packageName: (j['package_name'] as String?) ?? '',
+      category: (j['category'] as String?) ?? '',
+      installed: (j['installed'] as bool?) ?? false,
+      versionName: j['version_name'] as String?,
+    );
+  }
+}
+
+class ToolkitEnvStatusModel {
+  final String deviceUri;
+  final String adbSerial;
+  final String androidVersion;
+  final String cpuAbi;
+  final String displaySize;
+  final String systemLocale;
+  final String currentHttpProxy;
+  final String? suggestedHostLanIp;
+  final bool gmsReady;
+  final bool playStoreInstalled;
+  final bool mementomoriInstalled;
+  final bool fgoCnInstalled;
+  final List<ToolkitAppStatusModel> apps;
+
+  const ToolkitEnvStatusModel({
+    required this.deviceUri,
+    required this.adbSerial,
+    required this.androidVersion,
+    required this.cpuAbi,
+    required this.displaySize,
+    required this.systemLocale,
+    required this.currentHttpProxy,
+    required this.suggestedHostLanIp,
+    required this.gmsReady,
+    required this.playStoreInstalled,
+    required this.mementomoriInstalled,
+    required this.fgoCnInstalled,
+    required this.apps,
+  });
+
+  factory ToolkitEnvStatusModel.fromJson(Map<String, dynamic> j) {
+    return ToolkitEnvStatusModel(
+      deviceUri: (j['device_uri'] as String?) ?? '',
+      adbSerial: (j['adb_serial'] as String?) ?? '',
+      androidVersion: (j['android_version'] as String?) ?? '',
+      cpuAbi: (j['cpu_abi'] as String?) ?? '',
+      displaySize: (j['display_size'] as String?) ?? '',
+      systemLocale: (j['system_locale'] as String?) ?? '',
+      currentHttpProxy: (j['current_http_proxy'] as String?) ?? '未設定',
+      suggestedHostLanIp: j['suggested_host_lan_ip'] as String?,
+      gmsReady: (j['gms_ready'] as bool?) ?? false,
+      playStoreInstalled: (j['play_store_installed'] as bool?) ?? false,
+      mementomoriInstalled: (j['mementomori_installed'] as bool?) ?? false,
+      fgoCnInstalled: (j['fgo_cn_installed'] as bool?) ?? false,
+      apps: (j['apps'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(ToolkitAppStatusModel.fromJson)
+          .toList(),
+    );
+  }
+}
+
+class ToolkitPresetModel {
+  final String id;
+  final String name;
+  final String category;
+  final String packageName;
+  final String description;
+  final String actionKind;
+  final String? downloadUrl;
+  final String? officialPageUrl;
+  final bool requiresProxyHint;
+
+  const ToolkitPresetModel({
+    required this.id,
+    required this.name,
+    required this.category,
+    required this.packageName,
+    required this.description,
+    required this.actionKind,
+    required this.downloadUrl,
+    required this.officialPageUrl,
+    required this.requiresProxyHint,
+  });
+
+  factory ToolkitPresetModel.fromJson(Map<String, dynamic> j) {
+    return ToolkitPresetModel(
+      id: (j['id'] as String?) ?? '',
+      name: (j['name'] as String?) ?? '',
+      category: (j['category'] as String?) ?? '',
+      packageName: (j['package_name'] as String?) ?? '',
+      description: (j['description'] as String?) ?? '',
+      actionKind: (j['action_kind'] as String?) ?? '',
+      downloadUrl: j['download_url'] as String?,
+      officialPageUrl: j['official_page_url'] as String?,
+      requiresProxyHint: (j['requires_proxy_hint'] as bool?) ?? false,
+    );
+  }
+}
+
+class ToolkitInstallResultModel {
+  final bool ok;
+  final String deviceUri;
+  final String adbSerial;
+  final String sourceResolved;
+  final String packageFormat;
+  final int apkCount;
+  final int obbCount;
+  final String? sha256;
+  final bool launched;
+  final String message;
+  final int elapsedMs;
+
+  const ToolkitInstallResultModel({
+    required this.ok,
+    required this.deviceUri,
+    required this.adbSerial,
+    required this.sourceResolved,
+    required this.packageFormat,
+    required this.apkCount,
+    required this.obbCount,
+    required this.sha256,
+    required this.launched,
+    required this.message,
+    required this.elapsedMs,
+  });
+
+  factory ToolkitInstallResultModel.fromJson(Map<String, dynamic> j) {
+    return ToolkitInstallResultModel(
+      ok: (j['ok'] as bool?) ?? false,
+      deviceUri: (j['device_uri'] as String?) ?? '',
+      adbSerial: (j['adb_serial'] as String?) ?? '',
+      sourceResolved: (j['source_resolved'] as String?) ?? '',
+      packageFormat: (j['package_format'] as String?) ?? '',
+      apkCount: (j['apk_count'] as num?)?.toInt() ?? 0,
+      obbCount: (j['obb_count'] as num?)?.toInt() ?? 0,
+      sha256: j['sha256'] as String?,
+      launched: (j['launched'] as bool?) ?? false,
+      message: (j['message'] as String?) ?? '',
+      elapsedMs: (j['elapsed_ms'] as num?)?.toInt() ?? 0,
+    );
+  }
+}

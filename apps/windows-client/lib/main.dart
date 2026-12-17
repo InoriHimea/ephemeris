@@ -12,6 +12,7 @@ import 'pages/process_manager_page.dart';
 import 'pages/runtime_logs_page.dart';
 import 'pages/schema_form_page.dart';
 import 'pages/script_editor_page.dart';
+import 'pages/toolkit_page.dart';
 import 'services/daemon_service.dart';
 
 void main() {
@@ -95,6 +96,7 @@ class _EphemerisShellState extends State<EphemerisShell> {
               RuntimeLogsPage(daemon: _daemon),
               ProcessManagerPage(daemon: _daemon),
               MementoMoriPage(daemon: _daemon),
+              ToolkitPage(daemon: _daemon),
             ];
 
             final pendingCount = _daemon.pendingActions
@@ -267,6 +269,10 @@ class _EphemerisShellState extends State<EphemerisShell> {
                                       const NavigationRailDestination(
                                         icon: Icon(Icons.auto_fix_high_outlined),
                                         label: Text('MM 收菜'),
+                                      ),
+                                      const NavigationRailDestination(
+                                        icon: Icon(Icons.build_circle_outlined),
+                                        label: Text('工具箱'),
                                       ),
                                     ],
                                   ),

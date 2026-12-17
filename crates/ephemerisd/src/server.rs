@@ -27,6 +27,10 @@ use crate::script_runner::{
     validate_script_json,
 };
 use crate::session::{SessionError, SessionManager};
+use crate::toolkit::{
+    inspect_device_env, install_package, install_preset, list_toolkit_presets, run_device_action,
+    set_device_proxy,
+};
 use core_hal::{
     adb_connect_wireless, adb_disconnect_wireless, adb_enable_tcpip, adb_kill_server,
     adb_list_mdns_services, adb_mdns_check, adb_pair_wireless, adb_resolved_binary_path,
@@ -48,7 +52,8 @@ use core_ipc::{
     PreviewSubscribeParams, ProcessListResult, ProcessStopAllParams, ProcessStopAllResult,
     RpcNotification, RpcRequest, RpcResponse, ScriptIdParams, ScriptRunParams, ScriptSaveParams,
     ScriptValidateParams, SessionIdParams, SessionStartParams, SessionState, SessionSummary,
-    VisionInspectParams, PROTOCOL_VERSION,
+    ToolkitActionParams, ToolkitDeviceParams, ToolkitInstallPackageParams,
+    ToolkitInstallPresetParams, ToolkitProxyParams, VisionInspectParams, PROTOCOL_VERSION,
 };
 use core_ledger::{
     now_epoch_ms, AccountProfile, ActionPolicy, AuditEventType, CronSchedule, LedgerStore,
@@ -1748,6 +1753,67 @@ async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse 
         },
         "mm.daily_harvest" => match serde_json::from_value::<MmDailyHarvestParams>(req.params) {
             Ok(p) => match run_live_mm_daily_harvest(&p, &state.ledger, None, |_, _| {}).await {
+                Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null)),
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                }
+            },
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "toolkit.list_presets" => {
+            let presets = list_toolkit_presets();
+            RpcResponse::ok(id, serde_json::to_value(presets).unwrap_or(Value::Null))
+        }
+        "toolkit.env_status" => match serde_json::from_value::<ToolkitDeviceParams>(req.params) {
+            Ok(p) => match inspect_device_env(&p).await {
+                Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null)),
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                }
+            },
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "toolkit.install_package" => {
+            match serde_json::from_value::<ToolkitInstallPackageParams>(req.params) {
+                Ok(p) => match install_package(&p, state.ledger.data_root()).await {
+                    Ok(res) => {
+                        RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                    }
+                    Err(err) => {
+                        RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                    }
+                },
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None)
+                }
+            }
+        }
+        "toolkit.install_preset" => {
+            match serde_json::from_value::<ToolkitInstallPresetParams>(req.params) {
+                Ok(p) => match install_preset(&p, state.ledger.data_root()).await {
+                    Ok(res) => {
+                        RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                    }
+                    Err(err) => {
+                        RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                    }
+                },
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None)
+                }
+            }
+        }
+        "toolkit.set_proxy" => match serde_json::from_value::<ToolkitProxyParams>(req.params) {
+            Ok(p) => match set_device_proxy(&p).await {
+                Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null)),
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                }
+            },
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "toolkit.run_action" => match serde_json::from_value::<ToolkitActionParams>(req.params) {
+            Ok(p) => match run_device_action(&p).await {
                 Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null)),
                 Err(err) => {
                     RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)

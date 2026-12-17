@@ -2203,6 +2203,178 @@ class DaemonService extends ChangeNotifier {
     }
   }
 
+  // ============================================================================
+  // Android / MuMu 12 Environment One-Click Toolkit (`toolkit.*`)
+  // ============================================================================
+
+  ToolkitEnvStatusModel? toolkitEnv;
+  List<ToolkitPresetModel> toolkitPresets = [];
+  ToolkitInstallResultModel? lastToolkitInstall;
+  bool toolkitBusy = false;
+
+  Future<void> refreshToolkitPresets() async {
+    if (!connected) return;
+    try {
+      final raw =
+          await _call('toolkit.list_presets', const {}) as List<dynamic>;
+      toolkitPresets = raw
+          .whereType<Map<String, dynamic>>()
+          .map(ToolkitPresetModel.fromJson)
+          .toList();
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  Future<ToolkitEnvStatusModel?> refreshToolkitEnv({String? deviceUri}) async {
+    if (!connected) return null;
+    final dev = deviceUri ?? selectedDeviceUri ?? 'mumu12://0';
+    toolkitBusy = true;
+    lastError = null;
+    statusMessage = '正在檢測裝置 $dev 的谷歌框架、市場與遊戲安裝環境...';
+    notifyListeners();
+    try {
+      final raw = await _call(
+        'toolkit.env_status',
+        {'device_uri': dev},
+        timeout: const Duration(seconds: 40),
+      ) as Map<String, dynamic>;
+      toolkitEnv = ToolkitEnvStatusModel.fromJson(raw);
+      statusMessage =
+          '環境檢測完成 ($dev)：GMS=${toolkitEnv!.gmsReady ? "已就緒" : "未安裝"} · Play=${toolkitEnv!.playStoreInstalled ? "已裝" : "缺"} · MementoMori=${toolkitEnv!.mementomoriInstalled ? "已裝" : "未裝"}';
+      return toolkitEnv;
+    } catch (e) {
+      lastError = '環境檢測失敗：$e';
+      return null;
+    } finally {
+      toolkitBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<ToolkitInstallResultModel?> installToolkitPreset(
+    String presetId, {
+    String? deviceUri,
+    String? proxyUrl,
+    bool autoLaunch = true,
+  }) async {
+    if (!connected) return null;
+    final dev = deviceUri ?? selectedDeviceUri ?? 'mumu12://0';
+    toolkitBusy = true;
+    lastError = null;
+    statusMessage = '正在執行工具箱一鍵項目 `$presetId` ($dev)...';
+    notifyListeners();
+    try {
+      final raw = await _call(
+        'toolkit.install_preset',
+        {
+          'device_uri': dev,
+          'preset_id': presetId,
+          if (proxyUrl != null && proxyUrl.trim().isNotEmpty)
+            'proxy_url': proxyUrl.trim(),
+          'auto_launch': autoLaunch,
+        },
+        timeout: const Duration(minutes: 8),
+      ) as Map<String, dynamic>;
+      lastToolkitInstall = ToolkitInstallResultModel.fromJson(raw);
+      statusMessage = lastToolkitInstall!.message;
+      await refreshToolkitEnv(deviceUri: dev);
+      return lastToolkitInstall;
+    } catch (e) {
+      lastError = '一鍵安裝 `$presetId` 失敗：$e';
+      return null;
+    } finally {
+      toolkitBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<ToolkitInstallResultModel?> installToolkitPackage(
+    String source, {
+    String? deviceUri,
+    String? proxyUrl,
+    String? autoLaunchPackage,
+  }) async {
+    if (!connected) return null;
+    final dev = deviceUri ?? selectedDeviceUri ?? 'mumu12://0';
+    toolkitBusy = true;
+    lastError = null;
+    statusMessage = '正在向 $dev 安裝套件（自動支援 .apk / .xapk / .apks 拆包）...';
+    notifyListeners();
+    try {
+      final raw = await _call(
+        'toolkit.install_package',
+        {
+          'device_uri': dev,
+          'source': source.trim(),
+          if (proxyUrl != null && proxyUrl.trim().isNotEmpty)
+            'proxy_url': proxyUrl.trim(),
+          if (autoLaunchPackage != null && autoLaunchPackage.trim().isNotEmpty)
+            'auto_launch_package': autoLaunchPackage.trim(),
+        },
+        timeout: const Duration(minutes: 8),
+      ) as Map<String, dynamic>;
+      lastToolkitInstall = ToolkitInstallResultModel.fromJson(raw);
+      statusMessage = lastToolkitInstall!.message;
+      await refreshToolkitEnv(deviceUri: dev);
+      return lastToolkitInstall;
+    } catch (e) {
+      lastError = '安裝套件失敗：$e';
+      return null;
+    } finally {
+      toolkitBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<bool> setToolkitProxy({
+    String? deviceUri,
+    String? proxyHostPort,
+  }) async {
+    if (!connected) return false;
+    final dev = deviceUri ?? selectedDeviceUri ?? 'mumu12://0';
+    toolkitBusy = true;
+    lastError = null;
+    notifyListeners();
+    try {
+      final raw = await _call('toolkit.set_proxy', {
+        'device_uri': dev,
+        if (proxyHostPort != null && proxyHostPort.trim().isNotEmpty)
+          'proxy_host_port': proxyHostPort.trim(),
+      }) as Map<String, dynamic>;
+      statusMessage = (raw['message'] as String?) ?? '代理設定已更新';
+      await refreshToolkitEnv(deviceUri: dev);
+      return true;
+    } catch (e) {
+      lastError = '設定模擬器代理失敗：$e';
+      return false;
+    } finally {
+      toolkitBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<bool> runToolkitAction(String action, {String? deviceUri}) async {
+    if (!connected) return false;
+    final dev = deviceUri ?? selectedDeviceUri ?? 'mumu12://0';
+    toolkitBusy = true;
+    lastError = null;
+    notifyListeners();
+    try {
+      final raw = await _call('toolkit.run_action', {
+        'device_uri': dev,
+        'action': action,
+      }) as Map<String, dynamic>;
+      statusMessage = (raw['message'] as String?) ?? '操作完成';
+      return true;
+    } catch (e) {
+      lastError = '執行工具箱動作 `$action` 失敗：$e';
+      return false;
+    } finally {
+      toolkitBusy = false;
+      notifyListeners();
+    }
+  }
+
   /// Detaches GUI while leaving `ephemerisd` running in background (`preview.unsubscribe_all`).
   Future<void> detachGuiKeepDaemonRunning() async {
     try {
