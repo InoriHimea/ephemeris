@@ -20,11 +20,12 @@ use core_hal::{open_live_driver, DeviceDriver, RgbaFrame, SwipeOptions, Viewport
 use core_ipc::{InventoryLockAuditParams, InventoryLockAuditResult, LockAuditItemDto};
 use core_ledger::LedgerStore;
 use core_vision::{
-    compute_center_dhash64, crop_and_resize_rgba, detect_fgo_screen_state,
-    detect_return_shop_padlock, estimate_scrollbar_thumb_y_at_x, estimate_vertical_shift,
-    extract_center_embedding_128, layout_return_shop_cards, return_shop_active_tab,
-    return_shop_card_index, FgoUiScreenState, ReturnShopTab, CARD_NORM_HEIGHT, CARD_NORM_WIDTH,
-    MIN_SIMILARITY_MARGIN, MIN_SIMILARITY_THRESHOLD, RETURN_SHOP_COLS, RETURN_SHOP_SCROLLBAR_X,
+    check_card_frame_presence, compute_center_dhash64, crop_and_resize_rgba,
+    detect_fgo_screen_state, detect_return_shop_padlock, estimate_scrollbar_thumb_y_at_x,
+    estimate_vertical_shift, extract_center_embedding_128, layout_return_shop_cards,
+    return_shop_active_tab, return_shop_card_index, FgoUiScreenState, ReturnShopTab,
+    CARD_NORM_HEIGHT, CARD_NORM_WIDTH, MIN_SIMILARITY_MARGIN, MIN_SIMILARITY_THRESHOLD,
+    RETURN_SHOP_COLS, RETURN_SHOP_SCROLLBAR_X, RETURN_SHOP_THUMB_AT_END_MIN_Y,
     RETURN_SHOP_THUMB_AT_TOP_MAX_Y, SCROLL_END_HOLD_MS,
 };
 use ephemeris_plugin_sdk::{AssetRecord, LogicalPoint, LogicalRect};
@@ -43,6 +44,8 @@ const MAX_SHIFT_PX: u32 = 620;
 const MAX_ALIGN_DIFF: f32 = 14.0;
 /// A drag that moved the list less than this means the end of the list was reached.
 const MIN_MOVE_PX: u32 = 60;
+/// Consecutive drags that may leave the list unmoved (away from its end) before the run is aborted.
+const MAX_STALLED_DRAGS: u32 = 3;
 /// Hard cap on drag steps regardless of `params.max_steps`.
 const MAX_STEPS_CAP: u32 = 200;
 /// Row-phase correction search window (logical px) used to stop per-step rounding from drifting.
@@ -53,7 +56,34 @@ const PHASE_SEARCH_PX: i32 = 8;
 struct SeenCard {
     index: usize,
     locked: bool,
+    /// Empty grid slot after the last card of the list (neither locked nor unlocked).
+    empty: bool,
     asset_id: Option<String>,
+}
+
+/// Outcome of looking at one card without a padlock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Identified {
+    /// Background of an unused grid slot (the last row is rarely full).
+    Empty,
+    /// A real card that did not pass the recognition gates.
+    Unknown,
+    Card(String),
+}
+
+/// Index of the first row whose five cards are all padlocked, if one has been seen.
+///
+/// The boundary between unlocked and locked cards usually falls in the middle of a row, so this
+/// looks for any fully padlocked row rather than the first row that holds a padlock.
+fn first_fully_locked_row(seen: &BTreeMap<usize, SeenCard>) -> Option<usize> {
+    let rows: std::collections::BTreeSet<usize> =
+        seen.keys().map(|i| i / RETURN_SHOP_COLS).collect();
+    rows.into_iter().find(|&row| {
+        (0..RETURN_SHOP_COLS).all(|c| {
+            seen.get(&(row * RETURN_SHOP_COLS + c))
+                .is_some_and(|card| card.locked)
+        })
+    })
 }
 
 /// Opens the device and runs the lock audit. See [`run_lock_audit_with_driver`].
@@ -148,6 +178,11 @@ fn thumb_at_top(norm: &RgbaFrame) -> bool {
         .is_none_or(|y| y <= RETURN_SHOP_THUMB_AT_TOP_MAX_Y)
 }
 
+fn thumb_at_end(norm: &RgbaFrame) -> bool {
+    estimate_scrollbar_thumb_y_at_x(&norm.data, norm.width, norm.height, RETURN_SHOP_SCROLLBAR_X)
+        .is_some_and(|y| y >= RETURN_SHOP_THUMB_AT_END_MIN_Y)
+}
+
 /// Sum of vertical gradient strength along the top edge of every visible card row, used to snap the
 /// measured scroll offset to the real card edges.
 fn row_edge_energy(norm: &RgbaFrame, shift: i32) -> f64 {
@@ -194,14 +229,14 @@ fn refine_shift(norm: &RgbaFrame, shift: u32) -> u32 {
     best.0 as u32
 }
 
-/// Identifies an unlocked sell-page card, or returns `None` when it does not pass the standard
-/// recognition gates.
+/// Looks at a card without a padlock: empty slot, unrecognised card, or the identified asset. The
+/// recognition gates are the same as the warehouse scan's.
 fn identify(
     norm: &RgbaFrame,
     bounds: LogicalRect,
     pack: &LoadedFeaturePack,
     allowed_prefixes: &[&str],
-) -> Option<String> {
+) -> Identified {
     let patch = crop_and_resize_rgba(
         &norm.data,
         norm.width,
@@ -210,8 +245,15 @@ fn identify(
         CARD_NORM_WIDTH,
         CARD_NORM_HEIGHT,
     );
-    let phash = compute_center_dhash64(&patch, CARD_NORM_WIDTH, CARD_NORM_HEIGHT).ok()?;
-    let emb = extract_center_embedding_128(&patch, CARD_NORM_WIDTH, CARD_NORM_HEIGHT).ok()?;
+    if check_card_frame_presence(&patch).is_ok_and(|p| p.is_empty_background) {
+        return Identified::Empty;
+    }
+    let (Ok(phash), Ok(emb)) = (
+        compute_center_dhash64(&patch, CARD_NORM_WIDTH, CARD_NORM_HEIGHT),
+        extract_center_embedding_128(&patch, CARD_NORM_WIDTH, CARD_NORM_HEIGHT),
+    ) else {
+        return Identified::Unknown;
+    };
     let decision = pack
         .feature_index
         .search_with_prefixes(phash, &emb, allowed_prefixes);
@@ -219,9 +261,9 @@ fn identify(
         || decision.top1_similarity < MIN_SIMILARITY_THRESHOLD
         || decision.margin < MIN_SIMILARITY_MARGIN
     {
-        return None;
+        return Identified::Unknown;
     }
-    Some(decision.asset_id)
+    Identified::Card(decision.asset_id)
 }
 
 /// Core audit loop. Works identically on real devices and replay/mock drivers.
@@ -297,6 +339,7 @@ where
     let mut truncated = true;
     let mut locked_seen = 0u32;
     let mut unknown = 0u32;
+    let mut stalled = 0u32;
 
     on_progress("lock_audit:reading".to_owned(), 20);
     loop {
@@ -310,41 +353,38 @@ where
             }
             let locked =
                 detect_return_shop_padlock(&prev.data, prev.width, prev.height, card.bounds);
+            let mut empty = false;
             let asset_id = if locked {
                 locked_seen += 1;
                 None
             } else {
-                let id = identify(&prev, card.bounds, pack, allowed_prefixes);
-                if id.is_none() {
-                    unknown += 1;
+                match identify(&prev, card.bounds, pack, allowed_prefixes) {
+                    Identified::Card(id) => Some(id),
+                    Identified::Empty => {
+                        empty = true;
+                        None
+                    }
+                    Identified::Unknown => {
+                        unknown += 1;
+                        None
+                    }
                 }
-                id
             };
             seen.insert(
                 index,
                 SeenCard {
                     index,
                     locked,
+                    empty,
                     asset_id,
                 },
             );
         }
-        // The unlocked block ends at the first row whose five cards are all padlocked.
-        let first_locked_row = seen
-            .values()
-            .filter(|c| c.locked)
-            .map(|c| c.index / RETURN_SHOP_COLS)
-            .min();
-        if let Some(row) = first_locked_row {
-            let full_row_locked = (0..RETURN_SHOP_COLS).all(|c| {
-                seen.get(&(row * RETURN_SHOP_COLS + c))
-                    .is_some_and(|card| card.locked)
-            });
-            if full_row_locked {
-                reached_locked_block = true;
-                truncated = false;
-                break;
-            }
+        // Everything below the first fully padlocked row is locked too.
+        if first_fully_locked_row(&seen).is_some() {
+            reached_locked_block = true;
+            truncated = false;
+            break;
         }
         if steps >= max_steps {
             log_error(
@@ -370,10 +410,21 @@ where
         }
         steps += 1;
         if moved < MIN_MOVE_PX {
-            // The list did not move: its end was reached.
-            truncated = false;
-            break;
+            if thumb_at_end(&cur) {
+                // The list cannot scroll further: its end was reached.
+                truncated = false;
+                break;
+            }
+            // A drag that did nothing in the middle of the list (for example right after the page
+            // opened) must not be mistaken for the end of the list: try again, then give up.
+            stalled += 1;
+            if stalled >= MAX_STALLED_DRAGS {
+                bail!("the sell page list stopped responding to drags before reaching its end");
+            }
+            prev = cur;
+            continue;
         }
+        stalled = 0;
         shift = refine_shift(&cur, shift + moved);
         prev = cur;
         on_progress(
@@ -433,7 +484,7 @@ fn build_result(
     let mut shop_unlocked_total = 0u32;
     let mut first_locked: Option<usize> = None;
     let mut last_unlocked: Option<usize> = None;
-    for card in seen.values() {
+    for card in seen.values().filter(|c| !c.empty) {
         if card.locked {
             first_locked = first_locked.or(Some(card.index));
         } else {
@@ -516,10 +567,53 @@ fn build_result(
 mod tests {
     use super::*;
 
+    fn card(index: usize, locked: bool) -> (usize, SeenCard) {
+        (
+            index,
+            SeenCard {
+                index,
+                locked,
+                empty: false,
+                asset_id: (!locked).then(|| format!("ce:{index}")),
+            },
+        )
+    }
+
+    #[test]
+    fn locked_block_is_found_even_when_the_boundary_is_mid_row() {
+        // Row 0 is unlocked, row 1 holds 2 unlocked + 3 locked cards (the boundary), row 2 is
+        // fully locked. The first row that merely contains a padlock (row 1) is not fully locked,
+        // so the audit must look at row 2 instead of scanning on forever.
+        let mut seen = BTreeMap::new();
+        for i in 0..5 {
+            seen.extend([card(i, false)]);
+        }
+        for i in 5..7 {
+            seen.extend([card(i, false)]);
+        }
+        for i in 7..10 {
+            seen.extend([card(i, true)]);
+        }
+        assert_eq!(first_fully_locked_row(&seen), None);
+        for i in 10..15 {
+            seen.extend([card(i, true)]);
+        }
+        assert_eq!(first_fully_locked_row(&seen), Some(2));
+    }
+
+    #[test]
+    fn partial_rows_never_count_as_fully_locked() {
+        let mut seen = BTreeMap::new();
+        for i in 0..4 {
+            seen.extend([card(i, true)]);
+        }
+        assert_eq!(first_fully_locked_row(&seen), None);
+    }
+
     #[test]
     fn drag_starts_in_the_gutter_between_card_columns() {
-        // Card columns occupy x = 118 + 281k .. +246: the gutter between column 1 and 2 is
-        // 399+246-... verify the drag x is outside every card.
+        // Card columns occupy x = 118 + 281k .. +246, leaving 35 px gutters; the drag x must fall
+        // outside every card.
         for col in 0..RETURN_SHOP_COLS {
             let x0 = 118.0 + 281.0 * col as f32;
             assert!(
