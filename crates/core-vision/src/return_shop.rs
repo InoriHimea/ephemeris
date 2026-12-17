@@ -303,7 +303,7 @@ mod tests {
     fn active_tab_is_the_orange_one() {
         let (w, h) = (1920u32, 1080u32);
         let mut rgba = vec![20u8; (w * h * 4) as usize];
-        for p in rgba.chunks_exact_mut(4) {
+        for p in rgba.as_chunks_mut::<4>().0 {
             p[3] = 255;
         }
         assert_eq!(return_shop_active_tab(&rgba, w, h), None);
