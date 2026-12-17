@@ -16,18 +16,46 @@ use ephemeris_plugin_sdk::LogicalRect;
 
 /// Grid area of the sell screen's card list (5 columns, right of the left sidebar and left of the
 /// reward panel). Cards may be clipped at its top and bottom edges.
-pub const FGO_RETURN_SHOP_VIEWPORT: LogicalRect = LogicalRect::new(110.0, 258.0, 1440.0, 822.0);
+pub const FGO_RETURN_SHOP_VIEWPORT: LogicalRect = LogicalRect::new(110.0, 238.0, 1440.0, 842.0);
 
 /// Card columns: `x = 118 + 281 * col` (card width `246`).
 const CARD_X0: f32 = 118.0;
 const CARD_PITCH_X: f32 = 281.0;
 const CARD_WIDTH: f32 = 246.0;
-/// Card rows: `y = 284 + 300 * row - shift` (card height `268`).
-const CARD_Y0: f32 = 284.0;
+/// Rows are `300` px apart on every tab.
 const CARD_PITCH_Y: f32 = 300.0;
-const CARD_HEIGHT: f32 = 268.0;
 /// Number of card columns on the sell screen.
 pub const RETURN_SHOP_COLS: usize = 5;
+
+/// Card geometry of one sell-screen tab. Craft essences are tall cards (`268` px) and command codes
+/// short ones (`198` px) in the same `300` px row pitch, so the first row starts at a different `y`
+/// on each tab. Measured on live frames with the list at its top (1920x1080 canonical space).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReturnShopGeometry {
+    /// Top edge of the first row's cards when the list is scrolled to its top.
+    pub card_top: f32,
+    pub card_height: f32,
+    /// Padlock strip, as offsets from a card's top edge, outside the card's left frame edge.
+    pub padlock_y0: f32,
+    pub padlock_y1: f32,
+}
+
+/// Craft essences: card top `284`, height `268`; the padlock sits `+115..+149` below the card top
+/// (live: 846 cards, locked `0.42-0.47` bright ratio in the strip, unlocked `0.00`).
+pub const RETURN_SHOP_GEOMETRY_CRAFT_ESSENCE: ReturnShopGeometry = ReturnShopGeometry {
+    card_top: 284.0,
+    card_height: 268.0,
+    padlock_y0: 102.0,
+    padlock_y1: 172.0,
+};
+
+/// Command codes: card top `239`, height `198`; the padlock sits `+42..+72` below the card top.
+pub const RETURN_SHOP_GEOMETRY_COMMAND_CODE: ReturnShopGeometry = ReturnShopGeometry {
+    card_top: 239.0,
+    card_height: 198.0,
+    padlock_y0: 30.0,
+    padlock_y1: 84.0,
+};
 
 /// One card slot of the sell screen, positioned by its absolute list index.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -51,20 +79,24 @@ pub fn return_shop_card_index(card: &ReturnShopCard) -> usize {
 ///
 /// Partially clipped rows at the top or bottom edge are dropped, so every returned card can be
 /// matched against the feature pack with the same crop the warehouse scan uses.
-pub fn layout_return_shop_cards(shift_px: u32) -> Vec<ReturnShopCard> {
+pub fn layout_return_shop_cards(
+    shift_px: u32,
+    geometry: ReturnShopGeometry,
+) -> Vec<ReturnShopCard> {
     let shift = shift_px as f32;
-    // Row r's top edge in the frame is CARD_Y0 + PITCH * r - shift. Keep only rows whose top edge
+    // Row r's top edge in the frame is card_top + PITCH * r - shift. Keep only rows whose top edge
     // is at or below the viewport top and whose bottom edge is inside the viewport.
-    let r_min = ((shift + FGO_RETURN_SHOP_VIEWPORT.y - CARD_Y0) / CARD_PITCH_Y).ceil() as usize;
+    let r_min =
+        ((shift + FGO_RETURN_SHOP_VIEWPORT.y - geometry.card_top) / CARD_PITCH_Y).ceil() as usize;
     let r_max = (((shift + FGO_RETURN_SHOP_VIEWPORT.y + FGO_RETURN_SHOP_VIEWPORT.height
-        - CARD_Y0
-        - CARD_HEIGHT)
+        - geometry.card_top
+        - geometry.card_height)
         / CARD_PITCH_Y)
         .floor() as usize)
         .max(r_min);
     let mut cards = Vec::with_capacity((r_max - r_min + 1) * RETURN_SHOP_COLS);
     for row in r_min..=r_max {
-        let y = CARD_Y0 + CARD_PITCH_Y * row as f32 - shift;
+        let y = geometry.card_top + CARD_PITCH_Y * row as f32 - shift;
         for col in 0..RETURN_SHOP_COLS {
             cards.push(ReturnShopCard {
                 row,
@@ -73,7 +105,7 @@ pub fn layout_return_shop_cards(shift_px: u32) -> Vec<ReturnShopCard> {
                     CARD_X0 + CARD_PITCH_X * col as f32,
                     y,
                     CARD_WIDTH,
-                    CARD_HEIGHT,
+                    geometry.card_height,
                 ),
             });
         }
@@ -156,10 +188,11 @@ pub fn estimate_vertical_shift(
 
 /// Scrollbar track of the sell-screen list (thumb centre column, measured on live frames).
 pub const RETURN_SHOP_SCROLLBAR_X: u32 = 1531;
-/// Thumb centre `y` when the list is at its very top (live: `280`).
-pub const RETURN_SHOP_THUMB_AT_TOP_MAX_Y: f32 = 300.0;
-/// Thumb centre `y` when the list is at its very end (live: `987`).
-pub const RETURN_SHOP_THUMB_AT_END_MIN_Y: f32 = 960.0;
+/// Thumb centre `y` when the list is at its very top (live: `280` craft essences, `297` command
+/// codes, whose shorter list gives a longer thumb).
+pub const RETURN_SHOP_THUMB_AT_TOP_MAX_Y: f32 = 330.0;
+/// Thumb centre `y` when the list is at its very end (live: `987`; shorter lists end higher).
+pub const RETURN_SHOP_THUMB_AT_END_MIN_Y: f32 = 930.0;
 
 /// Which tab of the sell screen is active. The active tab is orange; inactive tabs are blue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,14 +231,21 @@ pub fn return_shop_active_tab(rgba: &[u8], width: u32, height: u32) -> Option<Re
 
 /// Detects the padlock FGO CN draws outside the left frame edge of a locked card on the sell screen.
 ///
-/// Same strip and threshold as the warehouse scan (`x ∈ [card.x − 7.5%w .. card.x − 1.2%w]`,
-/// `y ∈ [card.y + 38%h .. card.y + 64%h]`): over 846 live sell-screen cards every padlocked card
-/// scored `0.42–0.47` and every unlocked card `0.00`.
-pub fn detect_return_shop_padlock(rgba: &[u8], width: u32, height: u32, card: LogicalRect) -> bool {
+/// Samples the strip `x ∈ [card.x − 7.5%w .. card.x − 1.2%w]` at the tab's padlock offsets below the
+/// card top. Only the part outside the frame is read, where an unlocked card has nothing but the dark
+/// backdrop: over 846 live craft essences every padlocked card scored `0.42–0.47` and every unlocked
+/// card `0.00`.
+pub fn detect_return_shop_padlock(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    card: LogicalRect,
+    geometry: ReturnShopGeometry,
+) -> bool {
     let x0 = (card.x - card.width * 0.075).max(0.0).round() as u32;
     let x1 = ((card.x - card.width * 0.012).max(0.0).round() as u32).min(width);
-    let y0 = (card.y + card.height * 0.38).max(0.0).round() as u32;
-    let y1 = ((card.y + card.height * 0.64).round() as u32).min(height);
+    let y0 = (card.y + geometry.padlock_y0).max(0.0).round() as u32;
+    let y1 = ((card.y + geometry.padlock_y1).round() as u32).min(height);
     if x1 <= x0 || y1 <= y0 {
         return false;
     }
@@ -234,26 +274,37 @@ mod tests {
 
     #[test]
     fn layout_follows_measured_geometry() {
-        let top = layout_return_shop_cards(0);
+        let ce = RETURN_SHOP_GEOMETRY_CRAFT_ESSENCE;
+        let top = layout_return_shop_cards(0, ce);
         assert_eq!(top.len(), 2 * RETURN_SHOP_COLS);
         assert_eq!(top[0].row, 0);
-        assert_eq!(top[0].bounds.y, CARD_Y0);
+        assert_eq!(top[0].bounds.y, ce.card_top);
         assert_eq!(top[0].bounds.x, CARD_X0);
         assert_eq!(top[4].bounds.x, CARD_X0 + 4.0 * CARD_PITCH_X);
         // Scrolled exactly one row: row 1 is now at the top. Only two rows fit fully on screen
         // (284..552 and 584..852); the third starts at 884 and is clipped by the 1080 px frame.
-        let one = layout_return_shop_cards(CARD_PITCH_Y as u32);
+        let one = layout_return_shop_cards(CARD_PITCH_Y as u32, ce);
         assert_eq!(one[0].row, 1);
         assert_eq!(one.len(), 2 * RETURN_SHOP_COLS);
         // A drag of 385..459 px never skips a row: the next frame's first row is at most one past
         // the previous frame's last row.
-        for shift in 0..4000u32 {
-            let last = layout_return_shop_cards(shift).last().unwrap().row;
-            for moved in 385..=459u32 {
-                let next_first = layout_return_shop_cards(shift + moved)[0].row;
-                assert!(next_first <= last + 1, "row skipped at {shift}+{moved}");
+        for geometry in [ce, RETURN_SHOP_GEOMETRY_COMMAND_CODE] {
+            for shift in 0..4000u32 {
+                let last = layout_return_shop_cards(shift, geometry)
+                    .last()
+                    .unwrap()
+                    .row;
+                for moved in 385..=459u32 {
+                    let next_first = layout_return_shop_cards(shift + moved, geometry)[0].row;
+                    assert!(next_first <= last + 1, "row skipped at {shift}+{moved}");
+                }
             }
         }
+        // Command codes start higher (239) than craft essences (284) and their first row is fully
+        // visible at the top of the list.
+        let cc = layout_return_shop_cards(0, RETURN_SHOP_GEOMETRY_COMMAND_CODE);
+        assert_eq!(cc[0].row, 0);
+        assert_eq!(cc[0].bounds.y, RETURN_SHOP_GEOMETRY_COMMAND_CODE.card_top);
     }
 
     #[test]
@@ -264,7 +315,8 @@ mod tests {
         for row in 0..3 {
             for col in 0..RETURN_SHOP_COLS {
                 let x = (CARD_X0 + CARD_PITCH_X * col as f32) as u32;
-                let y = (CARD_Y0 + CARD_PITCH_Y * row as f32) as u32;
+                let y = (RETURN_SHOP_GEOMETRY_CRAFT_ESSENCE.card_top + CARD_PITCH_Y * row as f32)
+                    as u32;
                 for dy in 0..40 {
                     for dx in 0..200 {
                         let p = (((y + dy) * w + x + dx) * 4) as usize;
@@ -331,14 +383,21 @@ mod tests {
     #[test]
     fn padlock_strip_separates_locked_from_unlocked_cards() {
         let (w, h) = (1920u32, 1080u32);
-        let card = layout_return_shop_cards(0).remove(0);
+        let geometry = RETURN_SHOP_GEOMETRY_CRAFT_ESSENCE;
+        let card = layout_return_shop_cards(0, geometry).remove(0);
         let mut rgba = vec![30u8; (w * h * 4) as usize];
-        assert!(!detect_return_shop_padlock(&rgba, w, h, card.bounds));
+        assert!(!detect_return_shop_padlock(
+            &rgba,
+            w,
+            h,
+            card.bounds,
+            geometry
+        ));
         // Padlock: bright pixels filling about 45% of the outside-left strip.
         let x0 = (card.bounds.x - card.bounds.width * 0.075).round() as u32;
         let x1 = (card.bounds.x - card.bounds.width * 0.012).round() as u32;
-        let y0 = (card.bounds.y + card.bounds.height * 0.38).round() as u32;
-        let y1 = (card.bounds.y + card.bounds.height * 0.64).round() as u32;
+        let y0 = (card.bounds.y + geometry.padlock_y0).round() as u32;
+        let y1 = (card.bounds.y + geometry.padlock_y1).round() as u32;
         for y in y0..y1 {
             for x in x0..x1 {
                 if x < x0 + (x1 - x0) / 2 {
@@ -347,7 +406,13 @@ mod tests {
                 }
             }
         }
-        assert!(detect_return_shop_padlock(&rgba, w, h, card.bounds));
+        assert!(detect_return_shop_padlock(
+            &rgba,
+            w,
+            h,
+            card.bounds,
+            geometry
+        ));
         // Bright pixels inside the frame (silver border, pale artwork) must not count.
         let mut inside = vec![30u8; (w * h * 4) as usize];
         for y in y0..y1 {
@@ -356,6 +421,12 @@ mod tests {
                 inside[p..p + 3].copy_from_slice(&[250, 250, 250]);
             }
         }
-        assert!(!detect_return_shop_padlock(&inside, w, h, card.bounds));
+        assert!(!detect_return_shop_padlock(
+            &inside,
+            w,
+            h,
+            card.bounds,
+            geometry
+        ));
     }
 }

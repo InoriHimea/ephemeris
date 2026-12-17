@@ -23,9 +23,10 @@ use core_vision::{
     check_card_frame_presence, compute_center_dhash64, crop_and_resize_rgba,
     detect_fgo_screen_state, detect_return_shop_padlock, estimate_scrollbar_thumb_y_at_x,
     estimate_vertical_shift, extract_center_embedding_128, layout_return_shop_cards,
-    return_shop_active_tab, return_shop_card_index, FgoUiScreenState, ReturnShopTab,
-    CARD_NORM_HEIGHT, CARD_NORM_WIDTH, MIN_SIMILARITY_MARGIN, MIN_SIMILARITY_THRESHOLD,
-    RETURN_SHOP_COLS, RETURN_SHOP_SCROLLBAR_X, RETURN_SHOP_THUMB_AT_END_MIN_Y,
+    return_shop_active_tab, return_shop_card_index, FgoUiScreenState, ReturnShopGeometry,
+    ReturnShopTab, CARD_NORM_HEIGHT, CARD_NORM_WIDTH, MIN_SIMILARITY_MARGIN,
+    MIN_SIMILARITY_THRESHOLD, RETURN_SHOP_COLS, RETURN_SHOP_GEOMETRY_COMMAND_CODE,
+    RETURN_SHOP_GEOMETRY_CRAFT_ESSENCE, RETURN_SHOP_SCROLLBAR_X, RETURN_SHOP_THUMB_AT_END_MIN_Y,
     RETURN_SHOP_THUMB_AT_TOP_MAX_Y, SCROLL_END_HOLD_MS,
 };
 use ephemeris_plugin_sdk::{AssetRecord, LogicalPoint, LogicalRect};
@@ -42,8 +43,11 @@ const MAX_SHIFT_PX: u32 = 620;
 /// A frame pair whose best alignment is no better than this is not trusted (list still moving or an
 /// unexpected screen change). Live steps measured `3–9`.
 const MAX_ALIGN_DIFF: f32 = 14.0;
-/// A drag that moved the list less than this means the end of the list was reached.
-const MIN_MOVE_PX: u32 = 60;
+/// A drag that moved the list less than this did not move it (frame noise and elastic overscroll
+/// settle within a few pixels; a real drag moves 385-459).
+const STILL_PX: u32 = 8;
+/// Downward drags allowed while bringing the list back to its first row (about 560 px each).
+const MAX_RESET_DRAGS: u32 = 80;
 /// Consecutive drags that may leave the list unmoved (away from its end) before the run is aborted.
 const MAX_STALLED_DRAGS: u32 = 3;
 /// Hard cap on drag steps regardless of `params.max_steps`.
@@ -183,9 +187,15 @@ fn thumb_at_end(norm: &RgbaFrame) -> bool {
         .is_some_and(|y| y >= RETURN_SHOP_THUMB_AT_END_MIN_Y)
 }
 
-/// Sum of vertical gradient strength along the top edge of every visible card row, used to snap the
-/// measured scroll offset to the real card edges.
-fn row_edge_energy(norm: &RgbaFrame, shift: i32) -> f64 {
+/// Sum of vertical gradient strength along the top edge of the rows laid out for `base_shift`, with
+/// the edges assumed `delta` px lower than predicted. The row set is fixed by `base_shift` so the
+/// energies of different `delta` values are comparable.
+fn row_edge_energy(
+    norm: &RgbaFrame,
+    base_shift: u32,
+    delta: i32,
+    geometry: ReturnShopGeometry,
+) -> f64 {
     let luma = |x: u32, y: u32| -> f64 {
         let p = ((y * norm.width + x) * 4) as usize;
         0.299 * norm.data[p] as f64
@@ -193,11 +203,11 @@ fn row_edge_energy(norm: &RgbaFrame, shift: i32) -> f64 {
             + 0.114 * norm.data[p + 2] as f64
     };
     let mut energy = 0.0;
-    for card in layout_return_shop_cards(shift.max(0) as u32) {
+    for card in layout_return_shop_cards(base_shift, geometry) {
         if card.col != 0 && card.col != RETURN_SHOP_COLS - 1 {
             continue;
         }
-        let y = card.bounds.y.round() as i32;
+        let y = card.bounds.y.round() as i32 + delta;
         if y < 3 || y + 3 >= norm.height as i32 {
             continue;
         }
@@ -211,22 +221,21 @@ fn row_edge_energy(norm: &RgbaFrame, shift: i32) -> f64 {
 }
 
 /// Corrects `shift` by up to ±[`PHASE_SEARCH_PX`] so the predicted row edges sit on the real ones.
-fn refine_shift(norm: &RgbaFrame, shift: u32) -> u32 {
+///
+/// The row edges sit `delta` px lower than predicted when the list is scrolled `delta` px less than
+/// measured, so the corrected shift is `shift - delta`.
+fn refine_shift(norm: &RgbaFrame, shift: u32, geometry: ReturnShopGeometry) -> u32 {
     if shift == 0 {
         return 0;
     }
-    let mut best = (shift as i32, row_edge_energy(norm, shift as i32));
-    for d in -PHASE_SEARCH_PX..=PHASE_SEARCH_PX {
-        let cand = shift as i32 + d;
-        if cand < 0 {
-            continue;
-        }
-        let e = row_edge_energy(norm, cand);
+    let mut best = (0i32, row_edge_energy(norm, shift, 0, geometry));
+    for delta in -PHASE_SEARCH_PX..=PHASE_SEARCH_PX {
+        let e = row_edge_energy(norm, shift, delta, geometry);
         if e > best.1 * 1.02 {
-            best = (cand, e);
+            best = (delta, e);
         }
     }
-    best.0 as u32
+    (shift as i32 - best.0).max(0) as u32
 }
 
 /// Looks at a card without a padlock: empty slot, unrecognised card, or the identified asset. The
@@ -281,10 +290,18 @@ where
     let t0 = Instant::now();
     let is_cancelled = || cancel_rx.is_some_and(|rx| *rx.borrow());
     let max_steps = params.max_steps.clamp(1, MAX_STEPS_CAP);
-    let (allowed_prefixes, expected_tab): (&[&str], ReturnShopTab) =
+    let (allowed_prefixes, expected_tab, geometry): (&[&str], ReturnShopTab, ReturnShopGeometry) =
         match params.asset_category.as_str() {
-            "craft_essence" => (&["ce:"], ReturnShopTab::CraftEssence),
-            "command_code" => (&["cc:"], ReturnShopTab::CommandCode),
+            "craft_essence" => (
+                &["ce:"],
+                ReturnShopTab::CraftEssence,
+                RETURN_SHOP_GEOMETRY_CRAFT_ESSENCE,
+            ),
+            "command_code" => (
+                &["cc:"],
+                ReturnShopTab::CommandCode,
+                RETURN_SHOP_GEOMETRY_COMMAND_CODE,
+            ),
             other => bail!("lock audit does not support asset category `{other}`"),
         };
     let ledger_rows = ledger.query_latest_assets(
@@ -301,10 +318,12 @@ where
         );
     };
 
-    // The list must start at its top so the first unlocked card is list index 0.
+    // The list must start at its top so the first unlocked card is list index 0. The scrollbar thumb
+    // only says "near the top" (one thumb pixel is ~70 list pixels), so once it is there one more
+    // downward drag must leave the frame unchanged before the list is accepted as being at its top.
     on_progress("lock_audit:resetting_top".to_owned(), 4);
     let mut at_top = false;
-    for _ in 0..12 {
+    for _ in 0..MAX_RESET_DRAGS {
         if is_cancelled() {
             bail!("lock audit cancelled by stop/panic-stop");
         }
@@ -316,16 +335,32 @@ where
                 params.asset_category
             );
         }
-        if thumb_at_top(&norm) {
-            at_top = true;
-            break;
-        }
+        let near_top = thumb_at_top(&norm);
         drag_down(driver).await?;
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        if near_top {
+            let after = capture_norm(driver).await?;
+            require_return_shop(&after)?;
+            // `after` is `norm` scrolled towards the top: aligning `after` onto `norm` measures it.
+            let moved = estimate_vertical_shift(
+                &after.data,
+                &norm.data,
+                norm.width,
+                norm.height,
+                MAX_SHIFT_PX,
+            )?
+            .map_or(u32::MAX, |(m, _)| m);
+            if moved < STILL_PX {
+                at_top = true;
+                break;
+            }
+        }
     }
     if !at_top {
         bail!("could not bring the sell page list back to its first row");
     }
+    // Let the elastic overscroll of the last downward drag settle before the baseline frame.
+    tokio::time::sleep(Duration::from_millis(500)).await;
 
     let mut seen: BTreeMap<usize, SeenCard> = BTreeMap::new();
     let mut prev = capture_norm(driver).await?;
@@ -346,13 +381,18 @@ where
         if is_cancelled() {
             bail!("lock audit cancelled by stop/panic-stop");
         }
-        for card in layout_return_shop_cards(shift) {
+        for card in layout_return_shop_cards(shift, geometry) {
             let index = return_shop_card_index(&card);
             if seen.contains_key(&index) {
                 continue;
             }
-            let locked =
-                detect_return_shop_padlock(&prev.data, prev.width, prev.height, card.bounds);
+            let locked = detect_return_shop_padlock(
+                &prev.data,
+                prev.width,
+                prev.height,
+                card.bounds,
+                geometry,
+            );
             let mut empty = false;
             let asset_id = if locked {
                 locked_seen += 1;
@@ -409,7 +449,7 @@ where
             );
         }
         steps += 1;
-        if moved < MIN_MOVE_PX {
+        if moved < STILL_PX {
             if thumb_at_end(&cur) {
                 // The list cannot scroll further: its end was reached.
                 truncated = false;
@@ -424,8 +464,9 @@ where
             prev = cur;
             continue;
         }
+        // Any real movement is integrated, including a last short one near the end of the list.
         stalled = 0;
-        shift = refine_shift(&cur, shift + moved);
+        shift = refine_shift(&cur, shift + moved, geometry);
         prev = cur;
         on_progress(
             format!("lock_audit:step:{steps}"),
