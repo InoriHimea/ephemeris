@@ -2512,6 +2512,11 @@ class DaemonService extends ChangeNotifier {
         'action': action,
       }) as Map<String, dynamic>;
       statusMessage = (raw['message'] as String?) ?? '操作完成';
+      if (action == 'uninstall_go_google_installer' ||
+          action == 'set_resolution_1080p' ||
+          action == 'reset_resolution') {
+        await refreshToolkitEnv(deviceUri: dev);
+      }
       return true;
     } catch (e) {
       lastError = '執行工具箱動作 `$action` 失敗：$e';

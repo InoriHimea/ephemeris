@@ -239,6 +239,27 @@ class _ToolkitPageState extends State<ToolkitPage> {
                                         deviceUri: activeDevice,
                                       ),
                             ),
+                            if (installedPkgMap['com.goplaycn.googleinstall']
+                                    ?.installed ==
+                                true)
+                              ActionChip(
+                                avatar: Icon(
+                                  Icons.delete_sweep_outlined,
+                                  size: 16,
+                                  color: Colors.red.shade700,
+                                ),
+                                backgroundColor: Colors.red.shade50,
+                                label: Text(
+                                  '清理衝突的 Go 谷歌安裝器',
+                                  style: TextStyle(color: Colors.red.shade900),
+                                ),
+                                onPressed: d.toolkitBusy
+                                    ? null
+                                    : () => d.runToolkitAction(
+                                          'uninstall_go_google_installer',
+                                          deviceUri: activeDevice,
+                                        ),
+                              ),
                           ],
                         ),
                       ],

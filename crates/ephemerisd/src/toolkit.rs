@@ -166,12 +166,28 @@ impl<'a> ToolkitProgressReporter<'a> {
 fn preset_post_install_hint(preset_id: &str) -> &'static str {
     match preset_id {
         "qooapp" => "QooApp 已安裝就緒！請在模擬器開啟 QooApp，搜尋「MementoMori」並點安裝（會自動處理拆分包）。",
-        "go_google_installer_apk" => "Go 谷歌安裝器已安裝就緒！請點擊模擬器畫面內的「一鍵安裝」補齊三件套，完成後重啟模擬器。",
         "apkpure" => "APKPure 已安裝就緒！可在模擬器內打開搜尋並安裝 MementoMori。",
         "fdroid" => "F-Droid 已安裝就緒！可於 F-Droid 內搜尋安裝 Aurora Store 以免登入下載 Play 商店正版包。",
         "mementomori_xapk" => "《MementoMori》已安裝就緒！建議先點擊上方「打開語言設定」切換繁體中文並確認為 1920x1080 橫屏。",
         _ => "操作已完成！請查看模擬器畫面並依指引繼續。",
     }
+}
+
+/// Finds a compatible built-in/official Google installer package (e.g. MuMu/NetEase/KK),
+/// explicitly excluding legacy `com.goplaycn.googleinstall` which crashes on MuMu 12 Android 12.
+pub fn find_official_google_installer_pkg(installed: &HashSet<String>) -> Option<String> {
+    let mut candidates: Vec<&String> = installed
+        .iter()
+        .filter(|pkg| {
+            let lower = pkg.to_ascii_lowercase();
+            lower != "com.goplaycn.googleinstall"
+                && lower.contains("google")
+                && (lower.contains("install") || lower.contains("helper") || lower.contains("gms"))
+                && (lower.contains("mumu") || lower.contains("netease") || lower.contains("kk"))
+        })
+        .collect();
+    candidates.sort();
+    candidates.first().map(|s| (*s).clone())
 }
 
 struct TrackedAppMeta {
@@ -208,7 +224,7 @@ const TRACKED_APPS: &[TrackedAppMeta] = &[
     },
     TrackedAppMeta {
         id: "go_google_installer",
-        name: "Go 谷歌安裝器",
+        name: "Go 谷歌安裝器（舊版不建議，Android 12 易閃退）",
         package_name: "com.goplaycn.googleinstall",
         category: "installer",
     },
@@ -249,33 +265,16 @@ pub fn list_toolkit_presets() -> Vec<ToolkitPresetDto> {
     vec![
         ToolkitPresetDto {
             id: "mumu_google_installer".into(),
-            name: "喚起 MuMu 谷歌安裝器 / 應用中心".into(),
+            name: "安裝谷歌三件套（MuMu 官方安全引導）".into(),
             category: "gms".into(),
-            package_name: "com.goplaycn.googleinstall".into(),
+            package_name: "com.google.android.gms".into(),
             description:
-                "優先喚起已安裝的 Go 谷歌安裝器；若尚未安裝則自動打開 MuMu 遊戲中心（內建搜「谷歌安裝器」一鍵裝三件套）。"
+                "檢測谷歌框架狀態；若尚未安裝則優先喚起 MuMu 官方谷歌安裝器或直接打開「MuMu 遊戲中心」（頂部搜「谷歌安裝器」一鍵裝三件套並重啟桌面，不裝會閃退的第三方舊包）。"
                     .into(),
             action_kind: "device_action".into(),
             download_url: None,
             official_page_url: Some("https://mumu.163.com".into()),
             requires_proxy_hint: false,
-        },
-        ToolkitPresetDto {
-            id: "go_google_installer_apk".into(),
-            name: "一鍵下載並安裝 Go 谷歌安裝器 APK".into(),
-            category: "gms".into(),
-            package_name: "com.goplaycn.googleinstall".into(),
-            description:
-                "下載並推送 Go 谷歌安裝器至模擬器並自動啟動，用於一鍵補齊 Google 框架 / Play 服務 / Play 商店。"
-                    .into(),
-            action_kind: "download_install".into(),
-            download_url: Some(
-                "https://d.apkpure.com/b/APK/com.goplaycn.googleinstall?version=latest".into(),
-            ),
-            official_page_url: Some(
-                "https://apkpure.com/cn/go-google-installer/com.goplaycn.googleinstall".into(),
-            ),
-            requires_proxy_hint: true,
         },
         ToolkitPresetDto {
             id: "qooapp".into(),
@@ -1395,19 +1394,39 @@ pub async fn run_device_action(params: &ToolkitActionParams) -> Result<ToolkitAc
             .await
             .unwrap_or_default();
             let installed = parse_installed_packages(&pkgs_raw);
-            if installed.contains("com.goplaycn.googleinstall") {
-                launch_package_by_monkey(&serial, "com.goplaycn.googleinstall").await?;
-                "已在模擬器啟動「Go 谷歌安裝器」，請點擊畫面中的一鍵安裝並重啟桌面。".to_owned()
+            let gms_all_ready = installed.contains("com.google.android.gsf")
+                && installed.contains("com.google.android.gms")
+                && installed.contains("com.android.vending");
+            if gms_all_ready {
+                "谷歌三件套（GSF / GMS / Google Play 商店）已完整就緒，無需重複安裝！".to_owned()
+            } else if let Some(official_pkg) = find_official_google_installer_pkg(&installed) {
+                launch_package_by_monkey(&serial, &official_pkg).await?;
+                format!(
+                    "已啟動模擬器官方谷歌安裝器 ({official_pkg})，請依畫面點擊一鍵安裝並在完成後重啟桌面。"
+                )
             } else if installed.contains("com.mumu.store") {
                 launch_package_by_monkey(&serial, "com.mumu.store").await?;
-                "尚未安裝 Go 谷歌安裝器，已為您直接打開「MuMu 遊戲中心」，在搜尋欄輸入「谷歌安裝器」即可一鍵安裝谷歌三件套。".to_owned()
+                "已為您打開「MuMu 遊戲中心」！請在頂部搜尋「谷歌安裝器」→ 安裝官方版 → 點一鍵安裝並重啟桌面（勿裝舊版第三方 Go 安裝器）。".to_owned()
             } else {
                 log_warn(
                     "toolkit",
-                    "模擬器未發現 com.goplaycn.googleinstall 或 com.mumu.store",
+                    "模擬器未發現 MuMu 遊戲中心或官方谷歌安裝器，已改提供系統引導",
                 );
-                "未偵測到 MuMu 遊戲中心或 Go 谷歌安裝器，請改用下方「一鍵下載並安裝 Go 谷歌安裝器 APK」或先安裝 QooApp。".to_owned()
+                "未偵測到 MuMu 遊戲中心：若為雷電模擬器請於模擬器「設定 → 其他設定」開啟谷歌框架；若為實體手機請於系統設定開啟 Google 基礎服務，或直接安裝 QooApp。".to_owned()
             }
+        }
+        "uninstall_go_google_installer" => {
+            let out = run_adb_command(
+                None,
+                &["-s", &serial, "uninstall", "com.goplaycn.googleinstall"],
+                timeout,
+            )
+            .await
+            .with_context(|| "卸載 Go 谷歌安裝器失敗（可能已卸載或無權限）")?;
+            format!(
+                "已清理衝突的舊版 Go 谷歌安裝器 (com.goplaycn.googleinstall)：{}",
+                out.trim()
+            )
         }
         "launch_mumu_store" => {
             launch_package_by_monkey(&serial, "com.mumu.store").await?;
@@ -1595,6 +1614,22 @@ mod tests {
         assert_eq!(
             qoo.official_page_url.as_deref(),
             Some("https://apps.qoo-app.com/dl")
+        );
+        // Legacy Go Google Installer crashes on MuMu 12 Android 12 and must not be offered.
+        assert!(presets.iter().all(|p| p.id != "go_google_installer_apk"));
+        assert!(presets.iter().any(|p| p.id == "mumu_google_installer"));
+    }
+
+    #[test]
+    fn official_google_installer_finder_excludes_legacy_go_installer() {
+        let mut pkgs = HashSet::new();
+        pkgs.insert("com.goplaycn.googleinstall".to_owned());
+        assert_eq!(find_official_google_installer_pkg(&pkgs), None);
+
+        pkgs.insert("com.netease.mumu.googleinstaller".to_owned());
+        assert_eq!(
+            find_official_google_installer_pkg(&pkgs).as_deref(),
+            Some("com.netease.mumu.googleinstaller")
         );
     }
 
