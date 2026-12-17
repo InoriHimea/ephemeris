@@ -62,11 +62,21 @@ class _ToolkitPageState extends State<ToolkitPage> {
         for (final app in env.apps) app.packageName: app,
     };
 
-    return SingleChildScrollView(
-      padding: const EdgeInsets.all(16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
+    final prog = d.toolkitProgress;
+
+    return Column(
+      children: [
+        if (prog != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+            child: _buildProgressCard(context, d, prog),
+          ),
+        Expanded(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
           Wrap(
             spacing: 12,
             runSpacing: 8,
@@ -495,6 +505,248 @@ class _ToolkitPageState extends State<ToolkitPage> {
                   ],
                 ],
               ),
+            ),
+          ),
+        ],
+      ),
+    ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildProgressCard(
+    BuildContext context,
+    DaemonService d,
+    ToolkitProgressModel prog,
+  ) {
+    final pct = (prog.overallProgress * 100).clamp(0, 100).round();
+    final Color accentColor = prog.isFailed
+        ? Colors.red.shade700
+        : prog.isDone
+            ? Colors.green.shade700
+            : Theme.of(context).colorScheme.primary;
+    final Color bgTint = prog.isFailed
+        ? Colors.red.shade50
+        : prog.isDone
+            ? Colors.green.shade50
+            : Colors.indigo.shade50;
+
+    String? transferLabel;
+    if (prog.bytesDownloaded != null) {
+      final dlMb = prog.bytesDownloaded! / (1024.0 * 1024.0);
+      if (prog.bytesTotal != null && prog.bytesTotal! > 0) {
+        final totalMb = prog.bytesTotal! / (1024.0 * 1024.0);
+        final dlPct =
+            ((prog.bytesDownloaded! * 100.0) / prog.bytesTotal!).clamp(0, 100);
+        transferLabel =
+            '${dlMb.toStringAsFixed(1)} / ${totalMb.toStringAsFixed(1)} MB (${dlPct.toStringAsFixed(0)}%)';
+      } else {
+        transferLabel = '已下載 ${dlMb.toStringAsFixed(1)} MB';
+      }
+    }
+
+    return Card(
+      elevation: 2,
+      color: bgTint,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(10),
+        side: BorderSide(color: accentColor.withValues(alpha: 0.35)),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                if (prog.isRunning)
+                  SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2.2,
+                      color: accentColor,
+                    ),
+                  )
+                else
+                  Icon(
+                    prog.isDone ? Icons.check_circle : Icons.error,
+                    size: 20,
+                    color: accentColor,
+                  ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '${prog.taskLabel}  ·  ${prog.stageTitle}',
+                    style: TextStyle(
+                      fontWeight: FontWeight.w600,
+                      fontSize: 13.5,
+                      color: accentColor,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                if (transferLabel != null) ...[
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.8),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      transferLabel,
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                ],
+                Text(
+                  '$pct%',
+                  style: TextStyle(
+                    fontWeight: FontWeight.bold,
+                    fontSize: 13,
+                    color: accentColor,
+                  ),
+                ),
+                if (!prog.isRunning) ...[
+                  const SizedBox(width: 6),
+                  IconButton(
+                    icon: const Icon(Icons.close, size: 16),
+                    tooltip: '收起進度條',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: d.clearToolkitProgress,
+                  ),
+                ],
+              ],
+            ),
+            const SizedBox(height: 8),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: LinearProgressIndicator(
+                value: prog.overallProgress.clamp(0.0, 1.0),
+                minHeight: 7,
+                backgroundColor: Colors.white.withValues(alpha: 0.8),
+                valueColor: AlwaysStoppedAnimation<Color>(accentColor),
+              ),
+            ),
+            if (prog.steps.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  for (int i = 0; i < prog.steps.length; i++) ...[
+                    _stepChip(i + 1, prog.steps[i], accentColor),
+                    if (i < prog.steps.length - 1)
+                      Icon(
+                        Icons.chevron_right,
+                        size: 14,
+                        color: Colors.black38,
+                      ),
+                  ],
+                ],
+              ),
+            ],
+            const SizedBox(height: 8),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              decoration: BoxDecoration(
+                color: Colors.white.withValues(alpha: 0.85),
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(
+                    prog.isFailed
+                        ? Icons.warning_amber_rounded
+                        : prog.isDone
+                            ? Icons.tips_and_updates_outlined
+                            : Icons.info_outline,
+                    size: 16,
+                    color: accentColor,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      prog.detail,
+                      style: const TextStyle(fontSize: 12, height: 1.35),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _stepChip(int numIdx, ToolkitStageStepModel step, Color accent) {
+    final isDone = step.state == 'done';
+    final isActive = step.state == 'active';
+    final isFailed = step.state == 'failed';
+
+    final Color bg = isFailed
+        ? Colors.red.shade100
+        : isDone
+            ? Colors.green.shade100
+            : isActive
+                ? accent
+                : Colors.white.withValues(alpha: 0.7);
+    final Color fg = isFailed
+        ? Colors.red.shade900
+        : isDone
+            ? Colors.green.shade900
+            : isActive
+                ? Colors.white
+                : Colors.black54;
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: isActive
+              ? accent
+              : isDone
+                  ? Colors.green.shade300
+                  : isFailed
+                      ? Colors.red.shade300
+                      : Colors.black12,
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (isDone)
+            Icon(Icons.check, size: 12, color: fg)
+          else if (isFailed)
+            Icon(Icons.close, size: 12, color: fg)
+          else
+            Text(
+              '$numIdx',
+              style: TextStyle(
+                fontSize: 10.5,
+                fontWeight: FontWeight.bold,
+                color: fg,
+              ),
+            ),
+          const SizedBox(width: 4),
+          Text(
+            step.label,
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: isActive ? FontWeight.w600 : FontWeight.w500,
+              color: fg,
             ),
           ),
         ],

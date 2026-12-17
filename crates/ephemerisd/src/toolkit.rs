@@ -11,9 +11,10 @@ use crate::runtime_log::{log_info, log_warn};
 use anyhow::{Context, Result};
 use core_hal::{resolve_device_adb_serial, run_adb_command};
 use core_ipc::{
-    ToolkitActionParams, ToolkitActionResult, ToolkitAppStatusDto, ToolkitDeviceParams,
-    ToolkitEnvStatusResult, ToolkitInstallPackageParams, ToolkitInstallPresetParams,
-    ToolkitInstallResult, ToolkitPresetDto, ToolkitProxyParams,
+    RpcNotification, ToolkitActionParams, ToolkitActionResult, ToolkitAppStatusDto,
+    ToolkitDeviceParams, ToolkitEnvStatusResult, ToolkitInstallPackageParams,
+    ToolkitInstallPresetParams, ToolkitInstallResult, ToolkitPresetDto, ToolkitProgressEvent,
+    ToolkitProxyParams, ToolkitStageStepDto,
 };
 use core_ledger::now_epoch_ms;
 use sha2::{Digest, Sha256};
@@ -22,8 +23,156 @@ use std::io::Read;
 use std::net::UdpSocket;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
 
 const ZIP_MAGIC: &[u8; 4] = b"PK\x03\x04";
+
+/// Emits real-time `event.toolkit_progress` notifications over the daemon broadcast channel.
+pub struct ToolkitProgressReporter<'a> {
+    events_tx: Option<&'a broadcast::Sender<RpcNotification>>,
+    task_label: String,
+    device_uri: String,
+    steps: Vec<(&'static str, &'static str)>,
+    current_idx: usize,
+}
+
+impl<'a> ToolkitProgressReporter<'a> {
+    pub fn new(
+        events_tx: Option<&'a broadcast::Sender<RpcNotification>>,
+        task_label: impl Into<String>,
+        device_uri: impl Into<String>,
+        steps: Vec<(&'static str, &'static str)>,
+    ) -> Self {
+        Self {
+            events_tx,
+            task_label: task_label.into(),
+            device_uri: device_uri.into(),
+            steps,
+            current_idx: 0,
+        }
+    }
+
+    fn build_steps(&self, active_idx: usize, status: &str) -> Vec<ToolkitStageStepDto> {
+        self.steps
+            .iter()
+            .enumerate()
+            .map(|(i, (key, label))| {
+                let state = if status == "done" {
+                    "done"
+                } else if status == "failed" {
+                    if i < active_idx {
+                        "done"
+                    } else if i == active_idx {
+                        "failed"
+                    } else {
+                        "pending"
+                    }
+                } else if i < active_idx {
+                    "done"
+                } else if i == active_idx {
+                    "active"
+                } else {
+                    "pending"
+                };
+                ToolkitStageStepDto {
+                    key: (*key).to_owned(),
+                    label: (*label).to_owned(),
+                    state: state.to_owned(),
+                }
+            })
+            .collect()
+    }
+
+    fn emit_raw(
+        &mut self,
+        idx: usize,
+        overall_progress: f32,
+        stage_progress: Option<f32>,
+        detail: impl Into<String>,
+        bytes: Option<(u64, Option<u64>)>,
+        status: &str,
+    ) {
+        let clamped_idx = idx.min(self.steps.len().saturating_sub(1));
+        self.current_idx = clamped_idx;
+        let (stage_key, stage_label) = self
+            .steps
+            .get(clamped_idx)
+            .copied()
+            .unwrap_or(("working", "執行中"));
+        let total = self.steps.len().max(1) as u32;
+        let stage_index = (clamped_idx + 1).min(total as usize) as u32;
+        let stage_title = format!("{stage_index}/{total} {stage_label}");
+
+        let event = ToolkitProgressEvent {
+            task_label: self.task_label.clone(),
+            device_uri: self.device_uri.clone(),
+            stage: stage_key.to_owned(),
+            stage_title,
+            stage_index,
+            total_stages: total,
+            overall_progress: overall_progress.clamp(0.0, 1.0),
+            stage_progress: stage_progress.map(|p| p.clamp(0.0, 1.0)),
+            detail: detail.into(),
+            bytes_downloaded: bytes.map(|(d, _)| d),
+            bytes_total: bytes.and_then(|(_, t)| t),
+            status: status.to_owned(),
+            steps: self.build_steps(clamped_idx, status),
+            updated_at_ms: now_epoch_ms(),
+        };
+
+        if let Some(tx) = self.events_tx {
+            if let Ok(val) = serde_json::to_value(&event) {
+                let _ = tx.send(RpcNotification::new("event.toolkit_progress", val));
+            }
+        }
+    }
+
+    pub fn stage(
+        &mut self,
+        stage_key: &str,
+        overall_progress: f32,
+        stage_progress: Option<f32>,
+        detail: impl Into<String>,
+        bytes: Option<(u64, Option<u64>)>,
+    ) {
+        let idx = self
+            .steps
+            .iter()
+            .position(|(k, _)| *k == stage_key)
+            .unwrap_or(self.current_idx);
+        self.emit_raw(
+            idx,
+            overall_progress,
+            stage_progress,
+            detail,
+            bytes,
+            "running",
+        );
+    }
+
+    pub fn done(&mut self, detail: impl Into<String>) {
+        let last = self.steps.len().saturating_sub(1);
+        self.emit_raw(last, 1.0, Some(1.0), detail, None, "done");
+    }
+
+    pub fn failed(&mut self, detail: impl Into<String>) {
+        let idx = self.current_idx;
+        let total = self.steps.len().max(1) as f32;
+        let approx = ((idx as f32) / total).clamp(0.05, 0.95);
+        self.emit_raw(idx, approx, None, detail, None, "failed");
+    }
+}
+
+fn preset_post_install_hint(preset_id: &str) -> &'static str {
+    match preset_id {
+        "qooapp" => "QooApp 已安裝就緒！請在模擬器開啟 QooApp，搜尋「MementoMori」並點安裝（會自動處理拆分包）。",
+        "go_google_installer_apk" => "Go 谷歌安裝器已安裝就緒！請點擊模擬器畫面內的「一鍵安裝」補齊三件套，完成後重啟模擬器。",
+        "apkpure" => "APKPure 已安裝就緒！可在模擬器內打開搜尋並安裝 MementoMori。",
+        "fdroid" => "F-Droid 已安裝就緒！可於 F-Droid 內搜尋安裝 Aurora Store 以免登入下載 Play 商店正版包。",
+        "mementomori_xapk" => "《MementoMori》已安裝就緒！建議先點擊上方「打開語言設定」切換繁體中文並確認為 1920x1080 橫屏。",
+        _ => "操作已完成！請查看模擬器畫面並依指引繼續。",
+    }
+}
 
 struct TrackedAppMeta {
     id: &'static str,
@@ -550,6 +699,7 @@ async fn download_package_to_cache(
     proxy_url: Option<&str>,
     downloads_dir: &Path,
     filename_hint: &str,
+    reporter: &mut ToolkitProgressReporter<'_>,
 ) -> Result<PathBuf> {
     use std::io::Write;
 
@@ -570,6 +720,13 @@ async fn download_package_to_cache(
     }
     let client = client_builder.build()?;
 
+    reporter.stage(
+        "download",
+        0.10,
+        Some(0.0),
+        format!("正在連線遠端下載來源：{url}（若長時間卡住請確認本機下載代理設定）"),
+        None,
+    );
     log_info("toolkit", format!("開始下載安裝包：{url}"));
     let mut resp = client.get(url).send().await.with_context(|| {
         format!("連線下載失敗：{url}（如在牆內請填入代理地址如 http://127.0.0.1:7890）")
@@ -601,17 +758,23 @@ async fn download_package_to_cache(
 
     let total_len = resp.content_length();
     if let Some(total) = total_len {
+        let total_mb = total as f64 / (1024.0 * 1024.0);
         log_info(
             "toolkit",
-            format!(
-                "遠端檔案大小：{:.2} MB，開始串流寫入磁碟...",
-                total as f64 / (1024.0 * 1024.0)
-            ),
+            format!("遠端檔案大小：{total_mb:.2} MB，開始串流寫入磁碟..."),
+        );
+        reporter.stage(
+            "download",
+            0.12,
+            Some(0.0),
+            format!("已連線，檔案大小 {total_mb:.1} MB，正在串流下載至本機快取..."),
+            Some((0, Some(total))),
         );
     }
 
     let out_path = downloads_dir.join(filename_hint);
     let part_path = downloads_dir.join(format!("{filename_hint}.part"));
+    let dl_started = Instant::now();
     let write_res: Result<u64> = async {
         let file = std::fs::File::create(&part_path)?;
         let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
@@ -620,6 +783,7 @@ async fn download_package_to_cache(
         let mut downloaded: u64 = 0;
         let mut next_log_pct: u64 = 20;
         let mut next_log_bytes: u64 = 25 * 1024 * 1024;
+        let mut last_emit = Instant::now() - Duration::from_secs(1);
 
         while let Some(chunk) = resp.chunk().await? {
             if !magic_checked {
@@ -637,6 +801,36 @@ async fn download_package_to_cache(
             }
             writer.write_all(&chunk)?;
             downloaded += chunk.len() as u64;
+
+            if last_emit.elapsed() >= Duration::from_millis(250) {
+                last_emit = Instant::now();
+                let elapsed_s = dl_started.elapsed().as_secs_f64().max(0.05);
+                let speed_mb_s = (downloaded as f64 / (1024.0 * 1024.0)) / elapsed_s;
+                let dl_mb = downloaded as f64 / (1024.0 * 1024.0);
+                if let Some(total) = total_len.filter(|&t| t > 0) {
+                    let frac = (downloaded as f32 / total as f32).clamp(0.0, 1.0);
+                    let total_mb = total as f64 / (1024.0 * 1024.0);
+                    let overall = 0.10 + frac * 0.52;
+                    reporter.stage(
+                        "download",
+                        overall,
+                        Some(frac),
+                        format!(
+                            "正在下載安裝包：{dl_mb:.1} / {total_mb:.1} MB ({:.0}%) · {speed_mb_s:.1} MB/s，下載完會自動校驗並安裝",
+                            frac * 100.0
+                        ),
+                        Some((downloaded, Some(total))),
+                    );
+                } else {
+                    reporter.stage(
+                        "download",
+                        0.36,
+                        None,
+                        format!("正在下載安裝包：已接收 {dl_mb:.1} MB · {speed_mb_s:.1} MB/s..."),
+                        Some((downloaded, None)),
+                    );
+                }
+            }
 
             if let Some(total) = total_len.filter(|&t| t > 0) {
                 let pct = downloaded.saturating_mul(100) / total;
@@ -680,13 +874,17 @@ async fn download_package_to_cache(
     };
 
     std::fs::rename(&part_path, &out_path)?;
+    let dl_mb = downloaded as f64 / (1024.0 * 1024.0);
+    reporter.stage(
+        "download",
+        0.62,
+        Some(1.0),
+        format!("下載完成 ({dl_mb:.1} MB)，準備進行安全校驗..."),
+        Some((downloaded, Some(downloaded))),
+    );
     log_info(
         "toolkit",
-        format!(
-            "已下載安裝包 ({:.2} MB) -> {}",
-            downloaded as f64 / (1024.0 * 1024.0),
-            out_path.display()
-        ),
+        format!("已下載安裝包 ({dl_mb:.2} MB) -> {}", out_path.display()),
     );
     Ok(out_path)
 }
@@ -731,17 +929,91 @@ pub async fn install_package(
     params: &ToolkitInstallPackageParams,
     data_root: &Path,
 ) -> Result<ToolkitInstallResult> {
+    install_package_with_progress(params, data_root, None, None, None).await
+}
+
+/// Same as [`install_package`] but emits live staged progress via `events_tx`.
+pub async fn install_package_with_progress(
+    params: &ToolkitInstallPackageParams,
+    data_root: &Path,
+    events_tx: Option<&broadcast::Sender<RpcNotification>>,
+    task_label_override: Option<&str>,
+    post_install_hint: Option<&str>,
+) -> Result<ToolkitInstallResult> {
     let t0 = Instant::now();
+    let src = params.source.trim().trim_matches('"');
+    let is_remote = src.starts_with("https://") || src.starts_with("http://");
+    let task_label = task_label_override
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            if is_remote {
+                "遠端直鏈下載並安裝套件".to_owned()
+            } else {
+                "本地 APK / XAPK 拆包安裝".to_owned()
+            }
+        });
+    let steps = if is_remote {
+        vec![
+            ("connect", "連接模擬器"),
+            ("download", "下載安裝包"),
+            ("verify", "安全校驗"),
+            ("extract", "解析與拆包"),
+            ("install", "寫入模擬器"),
+            ("launch", "啟動並完成"),
+        ]
+    } else {
+        vec![
+            ("connect", "連接模擬器"),
+            ("verify", "安全校驗"),
+            ("extract", "解析與拆包"),
+            ("install", "寫入模擬器"),
+            ("launch", "啟動並完成"),
+        ]
+    };
+    let mut reporter =
+        ToolkitProgressReporter::new(events_tx, task_label, &params.device_uri, steps);
+
+    let res = install_package_inner(
+        params,
+        data_root,
+        src,
+        is_remote,
+        t0,
+        post_install_hint,
+        &mut reporter,
+    )
+    .await;
+    if let Err(ref err) = res {
+        reporter.failed(format!("執行失敗：{err}"));
+    }
+    res
+}
+
+async fn install_package_inner(
+    params: &ToolkitInstallPackageParams,
+    data_root: &Path,
+    src: &str,
+    is_remote: bool,
+    t0: Instant,
+    post_install_hint: Option<&str>,
+    reporter: &mut ToolkitProgressReporter<'_>,
+) -> Result<ToolkitInstallResult> {
+    reporter.stage(
+        "connect",
+        0.04,
+        None,
+        format!("正在連接目標裝置 {} 並解析 ADB 通道...", params.device_uri),
+        None,
+    );
     let serial = resolve_device_adb_serial(&params.device_uri)
         .await
         .with_context(|| format!("無法解析裝置 ADB 序號: {}", params.device_uri))?;
 
-    let src = params.source.trim().trim_matches('"');
     if src.is_empty() {
         anyhow::bail!("請提供本地 .apk / .xapk 路徑或 https:// 下載連結");
     }
 
-    let local_path = if src.starts_with("https://") || src.starts_with("http://") {
+    let local_path = if is_remote {
         let downloads_dir = data_root.join("downloads");
         let ext = if src.to_ascii_lowercase().contains("xapk") {
             "xapk"
@@ -751,7 +1023,14 @@ pub async fn install_package(
             "apk"
         };
         let fname = format!("toolkit_pkg_{}.{ext}", now_epoch_ms());
-        download_package_to_cache(src, params.proxy_url.as_deref(), &downloads_dir, &fname).await?
+        download_package_to_cache(
+            src,
+            params.proxy_url.as_deref(),
+            &downloads_dir,
+            &fname,
+            reporter,
+        )
+        .await?
     } else {
         let p = PathBuf::from(src);
         if !p.is_file() {
@@ -760,7 +1039,22 @@ pub async fn install_package(
         p
     };
 
+    reporter.stage(
+        "verify",
+        if is_remote { 0.66 } else { 0.25 },
+        None,
+        "正在驗證 APK/XAPK 壓縮魔數標頭並計算 SHA-256 完整性校驗碼...",
+        None,
+    );
     let sha256 = verify_zip_magic_and_sha256(&local_path)?;
+
+    reporter.stage(
+        "extract",
+        if is_remote { 0.72 } else { 0.42 },
+        None,
+        "正在分析安裝包格式（自動識別單檔 APK 或 XAPK/APKS 拆分包）...",
+        None,
+    );
     let is_split = looks_like_split_bundle(&local_path);
 
     let (package_format, apk_count, obb_count, install_stdout) = if is_split {
@@ -769,6 +1063,13 @@ pub async fn install_package(
             std::process::id(),
             now_epoch_ms()
         ));
+        reporter.stage(
+            "extract",
+            if is_remote { 0.75 } else { 0.50 },
+            None,
+            "偵測到拆分安裝包（XAPK/APKS），正在解壓內含分包與 OBB 資源檔...",
+            None,
+        );
         let bundle = extract_split_apk_bundle(&local_path, &temp_dir)?;
         let apk_strs: Vec<String> = bundle
             .apk_paths
@@ -779,6 +1080,16 @@ pub async fn install_package(
         for s in &apk_strs {
             args.push(s.as_str());
         }
+        reporter.stage(
+            "install",
+            if is_remote { 0.82 } else { 0.68 },
+            None,
+            format!(
+                "正在透過 ADB 寫入 {} 個分包至模擬器（大遊戲約需 15~60 秒，模擬器若出現安裝確認彈窗請點允許）...",
+                bundle.apk_paths.len()
+            ),
+            None,
+        );
         log_info(
             "toolkit",
             format!(
@@ -791,7 +1102,18 @@ pub async fn install_package(
 
         let mut pushed_obbs = 0usize;
         if install_res.is_ok() {
-            for (local_obb, remote_dir) in &bundle.obb_files {
+            let total_obbs = bundle.obb_files.len();
+            for (idx, (local_obb, remote_dir)) in bundle.obb_files.iter().enumerate() {
+                reporter.stage(
+                    "install",
+                    if is_remote { 0.89 } else { 0.82 },
+                    Some(((idx + 1) as f32) / (total_obbs.max(1) as f32)),
+                    format!(
+                        "APK 主程式安裝完成，正在推送大型 OBB 資料檔 ({}/{total_obbs}) 至模擬器...",
+                        idx + 1
+                    ),
+                    None,
+                );
                 let _ = run_adb_command(
                     None,
                     &["-s", &serial, "shell", "mkdir", "-p", remote_dir],
@@ -819,6 +1141,13 @@ pub async fn install_package(
         )
     } else {
         let path_str = local_path.to_string_lossy().into_owned();
+        reporter.stage(
+            "install",
+            if is_remote { 0.84 } else { 0.72 },
+            None,
+            format!("單檔 APK 校驗通過，正在執行 adb install 安裝至 {serial}（約 5~20 秒）..."),
+            None,
+        );
         log_info("toolkit", format!("正在向 {serial} 安裝 APK：{path_str}"));
         let out = run_adb_command(
             None,
@@ -837,6 +1166,13 @@ pub async fn install_package(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        reporter.stage(
+            "launch",
+            0.96,
+            None,
+            format!("安裝成功！正在模擬器內自動啟動 `{pkg}`..."),
+            None,
+        );
         launched = launch_package_by_monkey(&serial, pkg).await.is_ok();
     }
 
@@ -845,6 +1181,9 @@ pub async fn install_package(
         install_stdout.trim()
     );
     log_info("toolkit", &msg);
+    let done_hint = post_install_hint
+        .unwrap_or("安裝已完成！上方環境狀態會自動重新整理，請切換到模擬器視窗繼續後續步驟。");
+    reporter.done(done_hint);
 
     Ok(ToolkitInstallResult {
         ok: true,
@@ -886,6 +1225,15 @@ pub async fn install_preset(
     params: &ToolkitInstallPresetParams,
     data_root: &Path,
 ) -> Result<ToolkitInstallResult> {
+    install_preset_with_progress(params, data_root, None).await
+}
+
+/// Same as [`install_preset`] but pushes live staged progress via `events_tx`.
+pub async fn install_preset_with_progress(
+    params: &ToolkitInstallPresetParams,
+    data_root: &Path,
+    events_tx: Option<&broadcast::Sender<RpcNotification>>,
+) -> Result<ToolkitInstallResult> {
     let t0 = Instant::now();
     let preset = list_toolkit_presets()
         .into_iter()
@@ -893,16 +1241,44 @@ pub async fn install_preset(
         .ok_or_else(|| anyhow::anyhow!("未知的工具箱預設項 `{}`", params.preset_id))?;
 
     if preset.action_kind == "device_action" {
+        let mut reporter = ToolkitProgressReporter::new(
+            events_tx,
+            &preset.name,
+            &params.device_uri,
+            vec![("connect", "連接模擬器"), ("launch", "喚起應用")],
+        );
+        reporter.stage(
+            "connect",
+            0.25,
+            None,
+            format!("正在連接 {} 並檢查目標應用狀態...", params.device_uri),
+            None,
+        );
         let action_name = match preset.id.as_str() {
             "mumu_google_installer" => "launch_google_installer",
             "mementomori_play_store" => "open_play_mementomori",
             other => other,
         };
-        let act = run_device_action(&ToolkitActionParams {
+        reporter.stage(
+            "launch",
+            0.65,
+            None,
+            format!("正在模擬器內執行 `{}`...", preset.name),
+            None,
+        );
+        let act = match run_device_action(&ToolkitActionParams {
             device_uri: params.device_uri.clone(),
             action: action_name.to_owned(),
         })
-        .await?;
+        .await
+        {
+            Ok(a) => a,
+            Err(err) => {
+                reporter.failed(format!("執行失敗：{err}"));
+                return Err(err);
+            }
+        };
+        reporter.done(act.message.clone());
         return Ok(ToolkitInstallResult {
             ok: act.ok,
             device_uri: act.device_uri,
@@ -922,7 +1298,7 @@ pub async fn install_preset(
         anyhow::bail!("預設項 `{}` 缺少下載連結", preset.id);
     };
 
-    install_package(
+    install_package_with_progress(
         &ToolkitInstallPackageParams {
             device_uri: params.device_uri.clone(),
             source: url,
@@ -934,6 +1310,9 @@ pub async fn install_preset(
             },
         },
         data_root,
+        events_tx,
+        Some(&preset.name),
+        Some(preset_post_install_hint(&preset.id)),
     )
     .await
 }
@@ -1217,5 +1596,51 @@ mod tests {
             qoo.official_page_url.as_deref(),
             Some("https://apps.qoo-app.com/dl")
         );
+    }
+
+    #[test]
+    fn progress_reporter_emits_stage_transitions_and_done_or_failed() {
+        let (tx, mut rx) = broadcast::channel::<RpcNotification>(16);
+        let mut rep = ToolkitProgressReporter::new(
+            Some(&tx),
+            "一鍵安裝 QooApp",
+            "mumu12://0",
+            vec![
+                ("connect", "連接模擬器"),
+                ("download", "下載安裝包"),
+                ("install", "寫入模擬器"),
+            ],
+        );
+        rep.stage("connect", 0.05, None, "連接中", None);
+        rep.stage(
+            "download",
+            0.35,
+            Some(0.5),
+            "下載 50%",
+            Some((50_000_000, Some(100_000_000))),
+        );
+        rep.done("全部完成");
+
+        let e1: ToolkitProgressEvent =
+            serde_json::from_value(rx.try_recv().unwrap().params).unwrap();
+        assert_eq!(e1.stage, "connect");
+        assert_eq!(e1.stage_index, 1);
+        assert_eq!(e1.steps[0].state, "active");
+        assert_eq!(e1.steps[1].state, "pending");
+
+        let e2: ToolkitProgressEvent =
+            serde_json::from_value(rx.try_recv().unwrap().params).unwrap();
+        assert_eq!(e2.stage, "download");
+        assert_eq!(e2.stage_index, 2);
+        assert_eq!(e2.steps[0].state, "done");
+        assert_eq!(e2.steps[1].state, "active");
+        assert_eq!(e2.bytes_downloaded, Some(50_000_000));
+        assert_eq!(e2.bytes_total, Some(100_000_000));
+
+        let e3: ToolkitProgressEvent =
+            serde_json::from_value(rx.try_recv().unwrap().params).unwrap();
+        assert_eq!(e3.status, "done");
+        assert!((e3.overall_progress - 1.0).abs() < f32::EPSILON);
+        assert!(e3.steps.iter().all(|s| s.state == "done"));
     }
 }

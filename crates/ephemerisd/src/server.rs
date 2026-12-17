@@ -28,8 +28,8 @@ use crate::script_runner::{
 };
 use crate::session::{SessionError, SessionManager};
 use crate::toolkit::{
-    inspect_device_env, install_package, install_preset, list_toolkit_presets, run_device_action,
-    set_device_proxy,
+    inspect_device_env, install_package_with_progress, install_preset_with_progress,
+    list_toolkit_presets, run_device_action, set_device_proxy,
 };
 use core_hal::{
     adb_connect_wireless, adb_disconnect_wireless, adb_enable_tcpip, adb_kill_server,
@@ -1775,7 +1775,15 @@ async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse 
         },
         "toolkit.install_package" => {
             match serde_json::from_value::<ToolkitInstallPackageParams>(req.params) {
-                Ok(p) => match install_package(&p, state.ledger.data_root()).await {
+                Ok(p) => match install_package_with_progress(
+                    &p,
+                    state.ledger.data_root(),
+                    Some(&state.events_tx),
+                    None,
+                    None,
+                )
+                .await
+                {
                     Ok(res) => {
                         RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
                     }
@@ -1790,7 +1798,13 @@ async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse 
         }
         "toolkit.install_preset" => {
             match serde_json::from_value::<ToolkitInstallPresetParams>(req.params) {
-                Ok(p) => match install_preset(&p, state.ledger.data_root()).await {
+                Ok(p) => match install_preset_with_progress(
+                    &p,
+                    state.ledger.data_root(),
+                    Some(&state.events_tx),
+                )
+                .await
+                {
                     Ok(res) => {
                         RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
                     }

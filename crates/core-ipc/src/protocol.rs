@@ -1646,3 +1646,37 @@ pub struct ToolkitActionResult {
     pub action: String,
     pub message: String,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolkitStageStepDto {
+    pub key: String,
+    pub label: String,
+    /// One of: `pending`, `active`, `done`, `failed`, `skipped`.
+    pub state: String,
+}
+
+/// Real-time staged progress notification (`event.toolkit_progress`) pushed during toolkit installs/actions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolkitProgressEvent {
+    pub task_label: String,
+    pub device_uri: String,
+    pub stage: String,
+    pub stage_title: String,
+    pub stage_index: u32,
+    pub total_stages: u32,
+    /// Overall normalized progress in `0.0..=1.0`.
+    pub overall_progress: f32,
+    /// Optional intra-stage progress in `0.0..=1.0` (e.g. file download percentage).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_progress: Option<f32>,
+    /// Concise guidance / status note for the user.
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_downloaded: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_total: Option<u64>,
+    /// One of: `running`, `done`, `failed`.
+    pub status: String,
+    pub steps: Vec<ToolkitStageStepDto>,
+    pub updated_at_ms: i64,
+}

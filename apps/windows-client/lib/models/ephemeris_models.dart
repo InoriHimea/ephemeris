@@ -1545,3 +1545,83 @@ class ToolkitInstallResultModel {
     );
   }
 }
+
+class ToolkitStageStepModel {
+  final String key;
+  final String label;
+  final String state;
+
+  const ToolkitStageStepModel({
+    required this.key,
+    required this.label,
+    required this.state,
+  });
+
+  factory ToolkitStageStepModel.fromJson(Map<String, dynamic> j) {
+    return ToolkitStageStepModel(
+      key: (j['key'] as String?) ?? '',
+      label: (j['label'] as String?) ?? '',
+      state: (j['state'] as String?) ?? 'pending',
+    );
+  }
+}
+
+class ToolkitProgressModel {
+  final String taskLabel;
+  final String deviceUri;
+  final String stage;
+  final String stageTitle;
+  final int stageIndex;
+  final int totalStages;
+  final double overallProgress;
+  final double? stageProgress;
+  final String detail;
+  final int? bytesDownloaded;
+  final int? bytesTotal;
+  final String status;
+  final List<ToolkitStageStepModel> steps;
+  final int updatedAtMs;
+
+  const ToolkitProgressModel({
+    required this.taskLabel,
+    required this.deviceUri,
+    required this.stage,
+    required this.stageTitle,
+    required this.stageIndex,
+    required this.totalStages,
+    required this.overallProgress,
+    required this.stageProgress,
+    required this.detail,
+    required this.bytesDownloaded,
+    required this.bytesTotal,
+    required this.status,
+    required this.steps,
+    required this.updatedAtMs,
+  });
+
+  bool get isRunning => status == 'running';
+  bool get isDone => status == 'done';
+  bool get isFailed => status == 'failed';
+
+  factory ToolkitProgressModel.fromJson(Map<String, dynamic> j) {
+    return ToolkitProgressModel(
+      taskLabel: (j['task_label'] as String?) ?? '',
+      deviceUri: (j['device_uri'] as String?) ?? '',
+      stage: (j['stage'] as String?) ?? '',
+      stageTitle: (j['stage_title'] as String?) ?? '',
+      stageIndex: (j['stage_index'] as num?)?.toInt() ?? 1,
+      totalStages: (j['total_stages'] as num?)?.toInt() ?? 1,
+      overallProgress: (j['overall_progress'] as num?)?.toDouble() ?? 0.0,
+      stageProgress: (j['stage_progress'] as num?)?.toDouble(),
+      detail: (j['detail'] as String?) ?? '',
+      bytesDownloaded: (j['bytes_downloaded'] as num?)?.toInt(),
+      bytesTotal: (j['bytes_total'] as num?)?.toInt(),
+      status: (j['status'] as String?) ?? 'running',
+      steps: (j['steps'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(ToolkitStageStepModel.fromJson)
+          .toList(),
+      updatedAtMs: (j['updated_at_ms'] as num?)?.toInt() ?? 0,
+    );
+  }
+}

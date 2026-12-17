@@ -259,6 +259,12 @@ class DaemonService extends ChangeNotifier {
           }
           notifyListeners();
         }
+      } else if (method == 'event.toolkit_progress' &&
+          params is Map<String, dynamic>) {
+        toolkitProgress = ToolkitProgressModel.fromJson(params);
+        statusMessage =
+            '${toolkitProgress!.stageTitle} · ${toolkitProgress!.detail}';
+        notifyListeners();
       } else if (method == 'event.panic_stop') {
         panicActive = true;
         statusMessage = '已收到全局急停广播！所有活跃会话已冻结。';
@@ -309,7 +315,7 @@ class DaemonService extends ChangeNotifier {
   void _startPollTimer() {
     _pollTimer?.cancel();
     _pollTimer = Timer.periodic(const Duration(seconds: 5), (_) {
-      if (connected && !busy) {
+      if (connected && !busy && !toolkitBusy) {
         unawaited(_heartbeat());
       }
     });
@@ -2210,7 +2216,14 @@ class DaemonService extends ChangeNotifier {
   ToolkitEnvStatusModel? toolkitEnv;
   List<ToolkitPresetModel> toolkitPresets = [];
   ToolkitInstallResultModel? lastToolkitInstall;
+  ToolkitProgressModel? toolkitProgress;
   bool toolkitBusy = false;
+
+  void clearToolkitProgress() {
+    if (toolkitBusy) return;
+    toolkitProgress = null;
+    notifyListeners();
+  }
 
   Future<void> refreshToolkitPresets() async {
     if (!connected) return;
@@ -2259,9 +2272,51 @@ class DaemonService extends ChangeNotifier {
   }) async {
     if (!connected) return null;
     final dev = deviceUri ?? selectedDeviceUri ?? 'mumu12://0';
+    final matched =
+        toolkitPresets.where((p) => p.id == presetId).toList(growable: false);
+    final label = matched.isNotEmpty ? matched.first.name : presetId;
+    final isAction =
+        matched.isNotEmpty && matched.first.actionKind == 'device_action';
+    final initSteps = isAction
+        ? const [
+            ToolkitStageStepModel(
+                key: 'connect', label: '連接模擬器', state: 'active'),
+            ToolkitStageStepModel(
+                key: 'launch', label: '喚起應用', state: 'pending'),
+          ]
+        : const [
+            ToolkitStageStepModel(
+                key: 'connect', label: '連接模擬器', state: 'active'),
+            ToolkitStageStepModel(
+                key: 'download', label: '下載安裝包', state: 'pending'),
+            ToolkitStageStepModel(
+                key: 'verify', label: '安全校驗', state: 'pending'),
+            ToolkitStageStepModel(
+                key: 'extract', label: '解析與拆包', state: 'pending'),
+            ToolkitStageStepModel(
+                key: 'install', label: '寫入模擬器', state: 'pending'),
+            ToolkitStageStepModel(
+                key: 'launch', label: '啟動並完成', state: 'pending'),
+          ];
     toolkitBusy = true;
     lastError = null;
-    statusMessage = '正在執行工具箱一鍵項目 `$presetId` ($dev)...';
+    toolkitProgress = ToolkitProgressModel(
+      taskLabel: label,
+      deviceUri: dev,
+      stage: 'connect',
+      stageTitle: '1/${initSteps.length} 連接模擬器',
+      stageIndex: 1,
+      totalStages: initSteps.length,
+      overallProgress: 0.03,
+      stageProgress: null,
+      detail: '已提交任務，正在連接 $dev 並準備執行「$label」...',
+      bytesDownloaded: null,
+      bytesTotal: null,
+      status: 'running',
+      steps: initSteps,
+      updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+    );
+    statusMessage = '正在執行工具箱一鍵項目 `$label` ($dev)...';
     notifyListeners();
     try {
       final raw = await _call(
@@ -2280,7 +2335,30 @@ class DaemonService extends ChangeNotifier {
       await refreshToolkitEnv(deviceUri: dev);
       return lastToolkitInstall;
     } catch (e) {
-      lastError = '一鍵安裝 `$presetId` 失敗：$e';
+      lastError = '一鍵安裝 `$label` 失敗：$e';
+      if (toolkitProgress != null && !toolkitProgress!.isFailed) {
+        toolkitProgress = ToolkitProgressModel(
+          taskLabel: toolkitProgress!.taskLabel,
+          deviceUri: toolkitProgress!.deviceUri,
+          stage: toolkitProgress!.stage,
+          stageTitle: toolkitProgress!.stageTitle,
+          stageIndex: toolkitProgress!.stageIndex,
+          totalStages: toolkitProgress!.totalStages,
+          overallProgress: toolkitProgress!.overallProgress,
+          stageProgress: null,
+          detail: '執行失敗：$e',
+          bytesDownloaded: toolkitProgress!.bytesDownloaded,
+          bytesTotal: toolkitProgress!.bytesTotal,
+          status: 'failed',
+          steps: toolkitProgress!.steps
+              .map((s) => s.state == 'active'
+                  ? ToolkitStageStepModel(
+                      key: s.key, label: s.label, state: 'failed')
+                  : s)
+              .toList(),
+          updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+        );
+      }
       return null;
     } finally {
       toolkitBusy = false;
@@ -2296,8 +2374,54 @@ class DaemonService extends ChangeNotifier {
   }) async {
     if (!connected) return null;
     final dev = deviceUri ?? selectedDeviceUri ?? 'mumu12://0';
+    final trimmedSrc = source.trim();
+    final isRemote =
+        trimmedSrc.startsWith('https://') || trimmedSrc.startsWith('http://');
+    final initSteps = isRemote
+        ? const [
+            ToolkitStageStepModel(
+                key: 'connect', label: '連接模擬器', state: 'active'),
+            ToolkitStageStepModel(
+                key: 'download', label: '下載安裝包', state: 'pending'),
+            ToolkitStageStepModel(
+                key: 'verify', label: '安全校驗', state: 'pending'),
+            ToolkitStageStepModel(
+                key: 'extract', label: '解析與拆包', state: 'pending'),
+            ToolkitStageStepModel(
+                key: 'install', label: '寫入模擬器', state: 'pending'),
+            ToolkitStageStepModel(
+                key: 'launch', label: '啟動並完成', state: 'pending'),
+          ]
+        : const [
+            ToolkitStageStepModel(
+                key: 'connect', label: '連接模擬器', state: 'active'),
+            ToolkitStageStepModel(
+                key: 'verify', label: '安全校驗', state: 'pending'),
+            ToolkitStageStepModel(
+                key: 'extract', label: '解析與拆包', state: 'pending'),
+            ToolkitStageStepModel(
+                key: 'install', label: '寫入模擬器', state: 'pending'),
+            ToolkitStageStepModel(
+                key: 'launch', label: '啟動並完成', state: 'pending'),
+          ];
     toolkitBusy = true;
     lastError = null;
+    toolkitProgress = ToolkitProgressModel(
+      taskLabel: isRemote ? '遠端直鏈下載並安裝套件' : '本地 APK / XAPK 拆包安裝',
+      deviceUri: dev,
+      stage: 'connect',
+      stageTitle: '1/${initSteps.length} 連接模擬器',
+      stageIndex: 1,
+      totalStages: initSteps.length,
+      overallProgress: 0.03,
+      stageProgress: null,
+      detail: '正在連接 $dev 並準備處理安裝來源...',
+      bytesDownloaded: null,
+      bytesTotal: null,
+      status: 'running',
+      steps: initSteps,
+      updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+    );
     statusMessage = '正在向 $dev 安裝套件（自動支援 .apk / .xapk / .apks 拆包）...';
     notifyListeners();
     try {
@@ -2305,7 +2429,7 @@ class DaemonService extends ChangeNotifier {
         'toolkit.install_package',
         {
           'device_uri': dev,
-          'source': source.trim(),
+          'source': trimmedSrc,
           if (proxyUrl != null && proxyUrl.trim().isNotEmpty)
             'proxy_url': proxyUrl.trim(),
           if (autoLaunchPackage != null && autoLaunchPackage.trim().isNotEmpty)
@@ -2319,6 +2443,29 @@ class DaemonService extends ChangeNotifier {
       return lastToolkitInstall;
     } catch (e) {
       lastError = '安裝套件失敗：$e';
+      if (toolkitProgress != null && !toolkitProgress!.isFailed) {
+        toolkitProgress = ToolkitProgressModel(
+          taskLabel: toolkitProgress!.taskLabel,
+          deviceUri: toolkitProgress!.deviceUri,
+          stage: toolkitProgress!.stage,
+          stageTitle: toolkitProgress!.stageTitle,
+          stageIndex: toolkitProgress!.stageIndex,
+          totalStages: toolkitProgress!.totalStages,
+          overallProgress: toolkitProgress!.overallProgress,
+          stageProgress: null,
+          detail: '安裝失敗：$e',
+          bytesDownloaded: toolkitProgress!.bytesDownloaded,
+          bytesTotal: toolkitProgress!.bytesTotal,
+          status: 'failed',
+          steps: toolkitProgress!.steps
+              .map((s) => s.state == 'active'
+                  ? ToolkitStageStepModel(
+                      key: s.key, label: s.label, state: 'failed')
+                  : s)
+              .toList(),
+          updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+        );
+      }
       return null;
     } finally {
       toolkitBusy = false;
