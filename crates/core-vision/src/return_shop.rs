@@ -116,7 +116,9 @@ pub fn estimate_vertical_shift(
     let y1 = (y0 + SHIFT_REGION.height.round() as u32).min(height);
     let max_shift = max_shift.min(y1.saturating_sub(y0).saturating_sub(64));
     let to_luma = |buf: &[u8]| -> Vec<u8> {
-        buf.chunks_exact(4)
+        buf.as_chunks::<4>()
+            .0
+            .iter()
             .map(|p| ((299 * p[0] as u32 + 587 * p[1] as u32 + 114 * p[2] as u32) / 1000) as u8)
             .collect()
     };
