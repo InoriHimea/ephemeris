@@ -21,7 +21,7 @@ use core_ipc::{
     ScriptValidateResult, SessionIdParams, SessionStartParams, SessionSummary, ToolkitActionParams,
     ToolkitActionResult, ToolkitDeviceParams, ToolkitEnvStatusResult, ToolkitInstallPackageParams,
     ToolkitInstallPresetParams, ToolkitInstallResult, ToolkitPresetDto, ToolkitProxyParams,
-    VisionInspectParams, VisionInspectResult,
+    ToolkitProxyTestResult, VisionInspectParams, VisionInspectResult,
 };
 use ephemeris_plugin_sdk::{AccountProfileId, SessionId};
 use serde_json::{json, Value};
@@ -353,12 +353,28 @@ enum ToolkitAction {
         #[arg(long, default_value_t = false)]
         no_launch: bool,
     },
-    /// Configure or clear Android global HTTP proxy on the emulator (e.g. `--set 192.168.1.10:7890` or `--clear`).
+    /// Configure, auto-detect, test, or clear Android HTTP proxy across MuMu/LDPlayer/BlueStacks/Nox/phones.
     Proxy {
         #[arg(long, default_value = "mumu12://0")]
         device: String,
+        /// Explicit `host:port` (e.g. `127.0.0.1:7897`, `192.168.1.10:7890`) or bare port (`7890`).
         #[arg(long)]
         set: Option<String>,
+        /// Proxy strategy: `adb_reverse` (default universal tunnel, no Allow LAN needed) or `gateway_lan`.
+        #[arg(long)]
+        mode: Option<String>,
+        /// Host proxy TCP port (auto-detected if omitted when `--auto` or `--mode adb_reverse` is set).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Automatically detect the running host proxy (Clash/Mihomo/v2rayN/Windows proxy) and bind via ADB reverse.
+        #[arg(long, default_value_t = false)]
+        auto: bool,
+        /// Apply or clear proxy across ALL online ADB emulators/devices simultaneously.
+        #[arg(long, default_value_t = false)]
+        all: bool,
+        /// Test current proxy reachability & print Unity/MementoMori diagnostics without modifying settings.
+        #[arg(long, default_value_t = false)]
+        test: bool,
         #[arg(long, default_value_t = false)]
         clear: bool,
     },
@@ -1629,8 +1645,9 @@ async fn main() -> anyhow::Result<()> {
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 } else {
                     println!(
-                        "Device: {} (adb={}) | Android {} ({}) | {} | Locale={} | Proxy={}",
+                        "Device: {} [{} | adb={}] | Android {} ({}) | {} | Locale={} | Proxy={}",
                         res.device_uri,
+                        res.emulator_label,
                         res.adb_serial,
                         res.android_version,
                         res.cpu_abi,
@@ -1638,8 +1655,23 @@ async fn main() -> anyhow::Result<()> {
                         res.system_locale,
                         res.current_http_proxy
                     );
+                    if let Some(gw) = &res.device_gateway_ip {
+                        println!("Emulator default gateway: {gw}");
+                    }
                     if let Some(ip) = &res.suggested_host_lan_ip {
-                        println!("Host LAN IP hint for emulator proxy: {ip}:<proxy_port>");
+                        println!("Host LAN IP hint: {ip}:<proxy_port>");
+                    }
+                    if !res.detected_host_proxies.is_empty() {
+                        println!("Detected active host proxies:");
+                        for cand in &res.detected_host_proxies {
+                            println!("  - {} ({})", cand.host_port, cand.source_label);
+                        }
+                    }
+                    if !res.active_adb_reverse_rules.is_empty() {
+                        println!(
+                            "Active ADB reverse tunnels: {}",
+                            res.active_adb_reverse_rules.join(", ")
+                        );
                     }
                     println!(
                         "Summary: GMS={} | PlayStore={} | MementoMori={} | FGO_CN={}",
@@ -1727,21 +1759,67 @@ async fn main() -> anyhow::Result<()> {
                     println!("{} ({}ms)", res.message, res.elapsed_ms);
                 }
             }
-            ToolkitAction::Proxy { device, set, clear } => {
-                let proxy_host_port = if clear { None } else { set };
-                let res: ToolkitActionResult = client
-                    .call(
-                        "toolkit.set_proxy",
-                        &ToolkitProxyParams {
-                            device_uri: device,
-                            proxy_host_port,
-                        },
-                    )
-                    .await?;
-                if cli.json {
-                    println!("{}", serde_json::to_string_pretty(&res)?);
+            ToolkitAction::Proxy {
+                device,
+                set,
+                mode,
+                port,
+                auto,
+                all,
+                test,
+                clear,
+            } => {
+                if test {
+                    let res: ToolkitProxyTestResult = client
+                        .call(
+                            "toolkit.test_proxy",
+                            &ToolkitDeviceParams { device_uri: device },
+                        )
+                        .await?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!(
+                            "[{}] {} ({}) | Proxy={} | HostListening={} | DeviceReachable={}",
+                            if res.ok { "OK" } else { "WARN" },
+                            res.emulator_label,
+                            res.adb_serial,
+                            res.current_http_proxy,
+                            res.host_proxy_reachable,
+                            res.device_proxy_reachable
+                        );
+                        if !res.active_adb_reverse_rules.is_empty() {
+                            println!("ADB Reverse: {}", res.active_adb_reverse_rules.join(", "));
+                        }
+                        println!("{}", res.detail);
+                        println!("{}", res.unity_tun_hint);
+                    }
                 } else {
-                    println!("{}", res.message);
+                    let effective_mode = if clear {
+                        Some("clear".to_owned())
+                    } else if auto && mode.is_none() {
+                        Some("adb_reverse".to_owned())
+                    } else {
+                        mode
+                    };
+                    let proxy_host_port = if clear { None } else { set };
+                    let res: ToolkitActionResult = client
+                        .call(
+                            "toolkit.set_proxy",
+                            &ToolkitProxyParams {
+                                device_uri: device,
+                                proxy_host_port,
+                                mode: effective_mode,
+                                host_port: port,
+                                apply_to_all: all,
+                            },
+                        )
+                        .await?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!("{}", res.message);
+                    }
                 }
             }
             ToolkitAction::Action { action, device } => {
@@ -2472,6 +2550,25 @@ mod tests {
             "qooapp",
             "--device",
             "mumu12://0"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "ephemeris-cli",
+            "toolkit",
+            "proxy",
+            "--device",
+            "mumu12://0",
+            "--auto",
+            "--all"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "ephemeris-cli",
+            "toolkit",
+            "proxy",
+            "--device",
+            "ldplayer9://0",
+            "--test"
         ])
         .is_ok());
         assert!(Cli::try_parse_from([

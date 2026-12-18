@@ -4,6 +4,17 @@
 
 ---
 
+## [v1.0.0-rc.36] - 2026-12-18
+
+新增跨模拟器通用宿主机代理引擎，解决 MuMu 12 / 雷电 9 / BlueStacks / 夜神 / 逍遥 / AVD / 真机登录 MementoMori 等海外服游戏的连网与代理配置问题。
+
+### Added
+- **多模拟器通用代理引擎（`ephemerisd::toolkit` / `core-ipc` / `ephemeris-cli` / Flutter 工具集）**：
+  - **宿主机代理自动侦测**：自动读取 Windows 系统代理注册表（`ProxyEnable`/`ProxyServer`）、环境变量（`HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`）并快速探测 Clash/Mihomo/v2rayN/Sing-box/Shadowsocks 常用本地监听端口（7897/7890/10809/10808/2080/1080 等），支持一键点选。
+  - **多模拟器型号与网络拓扑自动识别**：自动区分 MuMu 12、雷电 9、BlueStacks、夜神 Nox、逍遥 MEmu、Genymotion、AVD 与实体手机，自动读取 `ip route` 默认网关与 `adb reverse --list` 活跃隧道。
+  - **默认 `adb_reverse` 通用反向隧道模式**：自动执行 `adb reverse tcp:<port> tcp:<port>` 并完整写入 Android 全局代理三项设置（`http_proxy` / `global_http_proxy_host` / `global_http_proxy_port`），**全模拟器 + USB 真机通用、宿主机代理无需开启 Allow LAN、穿透 Windows 防火墙**；保留 `gateway_lan` 直连模式并自动替换非法回环 IP；清除时一并移除所有代理字段与 ADB 隧道。
+  - **多开一键批量应用与实时连通性自检（`toolkit.test_proxy`）**：支持一键将代理同步至全部在线模拟器/设备（`apply_to_all` / `--all`），提供宿主机监听 + 模拟器内 TCP 连通性自检，并内置针对 **MementoMori（Unity/gRPC）** 的宿主机 TUN 模式与本地转发说明。
+
 ## [v1.0.0-rc.35] - 2026-12-18
 
 全功能与 V2 扩展特性开发闭环完成，正式进入统一实机测试阶段。

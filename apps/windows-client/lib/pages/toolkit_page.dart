@@ -18,6 +18,7 @@ class _ToolkitPageState extends State<ToolkitPage> {
   final TextEditingController _emuProxyCtrl = TextEditingController();
   final TextEditingController _localPkgCtrl = TextEditingController();
   final TextEditingController _autoLaunchPkgCtrl = TextEditingController();
+  String _proxyMode = 'adb_reverse';
 
   @override
   void initState() {
@@ -30,11 +31,17 @@ class _ToolkitPageState extends State<ToolkitPage> {
       if (widget.daemon.toolkitEnv == null &&
           widget.daemon.devices.isNotEmpty) {
         final env = await widget.daemon.refreshToolkitEnv();
-        if (mounted &&
-            env != null &&
-            _emuProxyCtrl.text.isEmpty &&
-            env.suggestedHostLanIp != null) {
-          _emuProxyCtrl.text = '${env.suggestedHostLanIp}:7890';
+        if (mounted && env != null) {
+          if (env.detectedHostProxies.isNotEmpty) {
+            final first = env.detectedHostProxies.first;
+            _downloadProxyCtrl.text = 'http://${first.hostPort}';
+            if (_emuProxyCtrl.text.isEmpty) {
+              _emuProxyCtrl.text = first.hostPort;
+            }
+          } else if (_emuProxyCtrl.text.isEmpty &&
+              env.suggestedHostLanIp != null) {
+            _emuProxyCtrl.text = '${env.suggestedHostLanIp}:7890';
+          }
         }
       }
     });
@@ -268,48 +275,139 @@ class _ToolkitPageState extends State<ToolkitPage> {
           ),
           const SizedBox(height: 12),
 
-          // Proxy Configuration Card
+          // Proxy Configuration Card (Multi-Emulator Universal Proxy Engine)
           Card(
             child: Padding(
               padding: const EdgeInsets.all(14),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text(
-                    '網路代理一鍵配置（解決谷歌商店與國際服連網）',
-                    style: TextStyle(fontWeight: FontWeight.w600),
+                  Row(
+                    children: [
+                      const Expanded(
+                        child: Text(
+                          '多模擬器通用網路代理引擎（自動偵測宿主機代理 · 支援 MuMu / 雷電 / 藍疊 / 夜神 / 真機）',
+                          style: TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                      if (env != null && env.emulatorLabel.isNotEmpty)
+                        Chip(
+                          visualDensity: VisualDensity.compact,
+                          label: Text(
+                            '${env.emulatorLabel}${env.deviceGatewayIp != null ? " · 網關 ${env.deviceGatewayIp}" : ""}',
+                            style: const TextStyle(fontSize: 11),
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  if (env != null && env.detectedHostProxies.isNotEmpty) ...[
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        const Text(
+                          '偵測到宿主機活躍代理（點擊一鍵填入）：',
+                          style: TextStyle(fontSize: 12, color: Colors.black54),
+                        ),
+                        for (final cand in env.detectedHostProxies)
+                          ActionChip(
+                            avatar: const Icon(Icons.bolt,
+                                size: 15, color: Colors.green),
+                            label: Text(
+                              '${cand.hostPort} (${cand.sourceLabel})',
+                              style: const TextStyle(fontSize: 11),
+                            ),
+                            onPressed: () {
+                              setState(() {
+                                _downloadProxyCtrl.text =
+                                    'http://${cand.hostPort}';
+                                _emuProxyCtrl.text = cand.hostPort;
+                              });
+                            },
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      ChoiceChip(
+                        label: const Text('ADB 反向隧道（推薦·全模擬器免開 Allow LAN）'),
+                        selected: _proxyMode == 'adb_reverse',
+                        onSelected: (v) {
+                          if (v) setState(() => _proxyMode = 'adb_reverse');
+                        },
+                      ),
+                      ChoiceChip(
+                        label: const Text('網關 / 局域網直連（無線真機 / Allow LAN）'),
+                        selected: _proxyMode == 'gateway_lan',
+                        onSelected: (v) {
+                          if (v) setState(() => _proxyMode = 'gateway_lan');
+                        },
+                      ),
+                      if (env != null && env.activeAdbReverseRules.isNotEmpty)
+                        Chip(
+                          backgroundColor: Colors.green.shade50,
+                          label: Text(
+                            '活躍隧道：${env.activeAdbReverseRules.join(", ")}',
+                            style: TextStyle(
+                                fontSize: 11, color: Colors.green.shade900),
+                          ),
+                        ),
+                    ],
                   ),
                   const SizedBox(height: 10),
                   Wrap(
-                    spacing: 12,
+                    spacing: 10,
                     runSpacing: 10,
                     crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
                       SizedBox(
-                        width: 280,
+                        width: 250,
                         child: TextField(
                           controller: _downloadProxyCtrl,
                           decoration: const InputDecoration(
-                            labelText: '本機下載代理（給下方一鍵下載使用，可留空）',
-                            hintText: 'http://127.0.0.1:7890',
+                            labelText: '本機下載代理（給下方一鍵下載使用）',
+                            hintText: 'http://127.0.0.1:7897',
                             isDense: true,
                             border: OutlineInputBorder(),
                           ),
                         ),
                       ),
                       SizedBox(
-                        width: 280,
+                        width: 260,
                         child: TextField(
                           controller: _emuProxyCtrl,
                           decoration: InputDecoration(
-                            labelText: '模擬器安卓系統 HTTP 代理 (主機IP:端口)',
-                            hintText: env?.suggestedHostLanIp != null
-                                ? '${env!.suggestedHostLanIp}:7890'
-                                : '192.168.1.10:7890 或 10.0.2.2:7890',
+                            labelText: _proxyMode == 'adb_reverse'
+                                ? '宿主機代理端口或位址（留空自動偵測）'
+                                : '直連代理 (主機IP:端口 或端口自動解析網關)',
+                            hintText: _proxyMode == 'adb_reverse'
+                                ? '7897 或 127.0.0.1:7890'
+                                : (env?.suggestedHostLanIp != null
+                                    ? '${env!.suggestedHostLanIp}:7890'
+                                    : '192.168.1.10:7890 或 10.0.2.2:7890'),
                             isDense: true,
                             border: const OutlineInputBorder(),
                           ),
                         ),
+                      ),
+                      FilledButton.icon(
+                        onPressed: (!d.connected || d.toolkitBusy)
+                            ? null
+                            : () => d.setToolkitProxy(
+                                  deviceUri: activeDevice,
+                                  proxyHostPort: _emuProxyCtrl.text,
+                                  mode: _proxyMode,
+                                  applyToAll: false,
+                                ),
+                        icon: const Icon(Icons.vpn_lock_outlined, size: 18),
+                        label: const Text('套用至當前裝置'),
                       ),
                       FilledButton.tonalIcon(
                         onPressed: (!d.connected || d.toolkitBusy)
@@ -317,9 +415,18 @@ class _ToolkitPageState extends State<ToolkitPage> {
                             : () => d.setToolkitProxy(
                                   deviceUri: activeDevice,
                                   proxyHostPort: _emuProxyCtrl.text,
+                                  mode: _proxyMode,
+                                  applyToAll: true,
                                 ),
-                        icon: const Icon(Icons.vpn_lock_outlined, size: 18),
-                        label: const Text('寫入模擬器代理'),
+                        icon: const Icon(Icons.devices_other, size: 18),
+                        label: const Text('套用至全部在線模擬器'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: (!d.connected || d.toolkitBusy)
+                            ? null
+                            : () => d.testToolkitProxy(deviceUri: activeDevice),
+                        icon: const Icon(Icons.network_check, size: 18),
+                        label: const Text('測試連通性'),
                       ),
                       OutlinedButton.icon(
                         onPressed: (!d.connected || d.toolkitBusy)
@@ -327,12 +434,71 @@ class _ToolkitPageState extends State<ToolkitPage> {
                             : () => d.setToolkitProxy(
                                   deviceUri: activeDevice,
                                   proxyHostPort: '',
+                                  mode: 'clear',
+                                  applyToAll: false,
                                 ),
                         icon: const Icon(Icons.clear, size: 18),
                         label: const Text('清除代理'),
                       ),
                     ],
                   ),
+                  const SizedBox(height: 10),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: Colors.blue.shade50,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: Colors.blue.shade200),
+                    ),
+                    child: const Text(
+                      'MementoMori（Unity / gRPC）登入連網說明：\n'
+                      '1. 推薦使用「ADB 反向隧道」模式：自動將模擬器 127.0.0.1:<端口> 映射至宿主機代理，無需開啟 Allow LAN 也不受防火牆阻攔，MuMu 12 / 雷電 9 / 藍疊 / 夜神 / USB 真機全通用。\n'
+                      '2. 若 Google Play / 瀏覽器已通但 MementoMori 登入仍提示連線失敗（因 Unity 部分原生連線不讀取系統 HTTP 代理），請在宿主機代理軟體（Clash Verge / Mihomo / v2rayN）開啟「TUN 模式（虛擬網卡）」即可透明接管全部模擬器遊戲流量；或在模擬器內 VPN 轉發工具填入 127.0.0.1:<端口>。',
+                      style: TextStyle(fontSize: 12),
+                    ),
+                  ),
+                  if (d.lastToolkitProxyTest != null) ...[
+                    const SizedBox(height: 8),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: d.lastToolkitProxyTest!.ok
+                            ? Colors.green.shade50
+                            : Colors.orange.shade50,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                          color: d.lastToolkitProxyTest!.ok
+                              ? Colors.green.shade300
+                              : Colors.orange.shade300,
+                        ),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '連通性自檢（${d.lastToolkitProxyTest!.ok ? "通過" : "需檢查"}）：${d.lastToolkitProxyTest!.detail}',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: d.lastToolkitProxyTest!.ok
+                                  ? Colors.green.shade900
+                                  : Colors.orange.shade900,
+                            ),
+                          ),
+                          if (d.lastToolkitProxyTest!.unityTunHint.isNotEmpty)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 4),
+                              child: Text(
+                                d.lastToolkitProxyTest!.unityTunHint,
+                                style: const TextStyle(fontSize: 11),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),

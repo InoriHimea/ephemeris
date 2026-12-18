@@ -12,15 +12,16 @@ use anyhow::{Context, Result};
 use core_hal::{resolve_device_adb_serial, run_adb_command};
 use core_ipc::{
     RpcNotification, ToolkitActionParams, ToolkitActionResult, ToolkitAppStatusDto,
-    ToolkitDeviceParams, ToolkitEnvStatusResult, ToolkitInstallPackageParams,
-    ToolkitInstallPresetParams, ToolkitInstallResult, ToolkitPresetDto, ToolkitProgressEvent,
-    ToolkitProxyParams, ToolkitStageStepDto,
+    ToolkitDeviceParams, ToolkitEnvStatusResult, ToolkitHostProxyCandidateDto,
+    ToolkitInstallPackageParams, ToolkitInstallPresetParams, ToolkitInstallResult,
+    ToolkitPresetDto, ToolkitProgressEvent, ToolkitProxyParams, ToolkitProxyTestResult,
+    ToolkitStageStepDto,
 };
 use core_ledger::now_epoch_ms;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::io::Read;
-use std::net::UdpSocket;
+use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
@@ -398,9 +399,13 @@ pub fn validate_proxy_host_port(raw: &str) -> Result<String> {
         .trim()
         .trim_start_matches("http://")
         .trim_start_matches("https://")
+        .trim_start_matches("socks5://")
+        .trim_start_matches("socks5h://")
         .trim_end_matches('/');
     let Some((host, port_str)) = trimmed.rsplit_once(':') else {
-        anyhow::bail!("代理格式應為 `主機:端口`（例如 192.168.1.10:7890 或 10.0.2.2:7890）");
+        anyhow::bail!(
+            "代理格式應為 `主機:端口`（例如 127.0.0.1:7890、192.168.1.10:7890 或 10.0.2.2:7890）"
+        );
     };
     let port: u16 = port_str
         .parse()
@@ -416,6 +421,338 @@ pub fn validate_proxy_host_port(raw: &str) -> Result<String> {
         anyhow::bail!("代理主機名稱含非法字元：`{host}`");
     }
     Ok(format!("{host}:{port}"))
+}
+
+/// Parses either a bare port (`"7890"`) or `host:port` (optional URL scheme) into `(Option<host>, port)`.
+pub fn parse_proxy_host_or_port(raw: &str) -> Result<(Option<String>, u16)> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_start_matches("socks5://")
+        .trim_start_matches("socks5h://")
+        .trim_end_matches('/');
+    if trimmed.is_empty() {
+        anyhow::bail!("代理地址不可為空");
+    }
+    if let Ok(port) = trimmed.parse::<u16>() {
+        if port == 0 {
+            anyhow::bail!("代理端口不可為 0");
+        }
+        return Ok((None, port));
+    }
+    let validated = validate_proxy_host_port(trimmed)?;
+    let (host, port_str) = validated
+        .rsplit_once(':')
+        .expect("validate_proxy_host_port guarantees host:port");
+    let port: u16 = port_str.parse()?;
+    Ok((Some(host.to_owned()), port))
+}
+
+/// Classifies emulator brand or physical Android device from URI and `getprop` fields.
+pub fn detect_emulator_kind(
+    device_uri: &str,
+    manufacturer: &str,
+    model: &str,
+    brand: &str,
+    hardware: &str,
+) -> (&'static str, &'static str) {
+    let uri = device_uri.to_ascii_lowercase();
+    let combined = format!("{manufacturer} {model} {brand} {hardware}").to_ascii_lowercase();
+    if uri.starts_with("mumu")
+        || combined.contains("mumu")
+        || combined.contains("netease")
+        || combined.contains("nemux")
+    {
+        ("mumu12", "MuMu 模擬器 12")
+    } else if uri.starts_with("ldplayer")
+        || combined.contains("ldplayer")
+        || combined.contains("changzhi")
+        || combined.contains("leidian")
+    {
+        ("ldplayer9", "雷電模擬器 9")
+    } else if combined.contains("bluestacks") || combined.contains("bst") {
+        ("bluestacks", "BlueStacks 藍疊模擬器")
+    } else if combined.contains("nox") || combined.contains("bignox") {
+        ("nox", "夜神模擬器 (Nox)")
+    } else if combined.contains("memu") || combined.contains("microvirt") {
+        ("memu", "逍遙模擬器 (MEmu)")
+    } else if combined.contains("genymotion") || combined.contains("vbox") {
+        ("genymotion", "Genymotion 模擬器")
+    } else if combined.contains("ranchu")
+        || combined.contains("goldfish")
+        || combined.contains("sdk_gphone")
+        || combined.contains("emulator")
+    {
+        ("avd", "Android 官方模擬器 (AVD)")
+    } else {
+        ("physical_android", "實體 Android 裝置 / 通用 ADB")
+    }
+}
+
+/// Parses default IPv4 gateway from `adb shell ip route` output.
+pub fn parse_android_default_gateway(ip_route_stdout: &str) -> Option<String> {
+    for line in ip_route_stdout.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.first().copied() == Some("default") {
+            if let Some(pos) = tokens.iter().position(|&t| t == "via") {
+                if let Some(ip) = tokens.get(pos + 1) {
+                    if ip.split('.').count() == 4
+                        && ip.split('.').all(|seg| seg.parse::<u8>().is_ok())
+                    {
+                        return Some((*ip).to_owned());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parses `adb -s <serial> reverse --list` output into human-readable `tcp:<emu> -> tcp:<host>` strings.
+pub fn parse_adb_reverse_list(stdout: &str) -> Vec<String> {
+    let mut rules = Vec::new();
+    for line in stdout.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 3 && cols[1].starts_with("tcp:") && cols[2].starts_with("tcp:") {
+            rules.push(format!("{} -> {}", cols[1], cols[2]));
+        }
+    }
+    rules
+}
+
+/// Parses `reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings"` output
+/// for an enabled Windows system HTTP proxy.
+pub fn parse_windows_registry_proxy(reg_stdout: &str) -> Option<(String, u16)> {
+    let mut enabled = false;
+    let mut server_raw: Option<String> = None;
+    for line in reg_stdout.lines() {
+        let trimmed = line.trim();
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() >= 3 && parts[0].eq_ignore_ascii_case("ProxyEnable") {
+            let val = parts.last().copied().unwrap_or("");
+            enabled = val == "0x1" || val == "1";
+        } else if parts.len() >= 3 && parts[0].eq_ignore_ascii_case("ProxyServer") {
+            let val = parts[2..].join(" ");
+            if !val.trim().is_empty() {
+                server_raw = Some(val);
+            }
+        }
+    }
+    if !enabled {
+        return None;
+    }
+    let raw = server_raw?;
+    // Handle both `127.0.0.1:7897` and `http=127.0.0.1:7890;https=127.0.0.1:7890`
+    let mut candidate = raw.trim();
+    if candidate.contains('=') {
+        candidate = raw
+            .split(';')
+            .find_map(|seg| {
+                seg.trim()
+                    .strip_prefix("https=")
+                    .or_else(|| seg.trim().strip_prefix("http="))
+            })
+            .unwrap_or(candidate);
+    }
+    let validated = validate_proxy_host_port(candidate).ok()?;
+    let (h, p) = validated.rsplit_once(':')?;
+    let port: u16 = p.parse().ok()?;
+    Some((h.to_owned(), port))
+}
+
+fn is_local_tcp_port_listening(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
+}
+
+/// Best-effort discovery of active host proxy listeners (Windows system proxy, env vars, and
+/// common Clash/Mihomo/v2rayN/Sing-box/Shadowsocks local ports).
+pub fn detect_host_proxies() -> Vec<ToolkitHostProxyCandidateDto> {
+    let mut out: Vec<ToolkitHostProxyCandidateDto> = Vec::new();
+    let mut seen_ports: HashSet<u16> = HashSet::new();
+
+    let mut push_candidate = |host: &str, port: u16, label: &str, check_listen: bool| {
+        if port == 0 || !seen_ports.insert(port) {
+            return;
+        }
+        let listening = if check_listen {
+            is_local_tcp_port_listening(port)
+        } else {
+            true
+        };
+        if listening {
+            out.push(ToolkitHostProxyCandidateDto {
+                host_port: format!("{host}:{port}"),
+                port,
+                source_label: label.to_owned(),
+                listening,
+            });
+        }
+    };
+
+    // 1. Windows system proxy registry (highest priority on Windows hosts)
+    #[cfg(windows)]
+    {
+        if let Ok(output) = std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            ])
+            .output()
+        {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                if let Some((h, p)) = parse_windows_registry_proxy(&stdout) {
+                    push_candidate(&h, p, "Windows 系統代理", true);
+                }
+            }
+        }
+    }
+
+    // 2. Environment variables (`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`)
+    for var in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+    ] {
+        if let Ok(val) = std::env::var(var) {
+            if let Ok((Some(h), p)) = parse_proxy_host_or_port(&val) {
+                push_candidate(&h, p, &format!("環境變數 {var}"), true);
+            }
+        }
+    }
+
+    // 3. Probe common local proxy ports (Clash / Mihomo / v2rayN / Sing-box / Shadowsocks)
+    const COMMON_PORTS: &[(u16, &str)] = &[
+        (7897, "Clash Verge / Mihomo"),
+        (7890, "Clash / Mihomo 預設"),
+        (10809, "v2rayN HTTP"),
+        (10808, "v2rayN Mixed/SOCKS"),
+        (2080, "Sing-box / NekoRay"),
+        (2081, "NekoRay / Sing-box"),
+        (1080, "Shadowsocks / 通用代理"),
+        (8118, "Privoxy / HTTP 代理"),
+        (8888, "本地代理 (8888)"),
+        (8080, "本地代理 (8080)"),
+    ];
+    for &(port, label) in COMMON_PORTS {
+        if !seen_ports.contains(&port) && is_local_tcp_port_listening(port) {
+            seen_ports.insert(port);
+            out.push(ToolkitHostProxyCandidateDto {
+                host_port: format!("127.0.0.1:{port}"),
+                port,
+                source_label: label.to_owned(),
+                listening: true,
+            });
+        }
+    }
+
+    out
+}
+
+async fn query_device_emulator_identity(
+    serial: &str,
+    device_uri: &str,
+    timeout: Duration,
+) -> (&'static str, &'static str) {
+    let mfg = run_adb_command(
+        None,
+        &["-s", serial, "shell", "getprop", "ro.product.manufacturer"],
+        timeout,
+    )
+    .await
+    .unwrap_or_default();
+    let model = run_adb_command(
+        None,
+        &["-s", serial, "shell", "getprop", "ro.product.model"],
+        timeout,
+    )
+    .await
+    .unwrap_or_default();
+    let brand = run_adb_command(
+        None,
+        &["-s", serial, "shell", "getprop", "ro.product.brand"],
+        timeout,
+    )
+    .await
+    .unwrap_or_default();
+    let hw = run_adb_command(
+        None,
+        &["-s", serial, "shell", "getprop", "ro.hardware"],
+        timeout,
+    )
+    .await
+    .unwrap_or_default();
+    detect_emulator_kind(
+        device_uri,
+        mfg.trim(),
+        model.trim(),
+        brand.trim(),
+        hw.trim(),
+    )
+}
+
+async fn query_device_gateway_ip(serial: &str, timeout: Duration) -> Option<String> {
+    let out = run_adb_command(
+        None,
+        &["-s", serial, "shell", "ip", "route", "show", "default"],
+        timeout,
+    )
+    .await
+    .ok()
+    .unwrap_or_default();
+    if let Some(ip) = parse_android_default_gateway(&out) {
+        return Some(ip);
+    }
+    let out2 = run_adb_command(None, &["-s", serial, "shell", "ip", "route"], timeout)
+        .await
+        .ok()
+        .unwrap_or_default();
+    parse_android_default_gateway(&out2)
+}
+
+async fn query_active_adb_reverse_rules(serial: &str, timeout: Duration) -> Vec<String> {
+    run_adb_command(None, &["-s", serial, "reverse", "--list"], timeout)
+        .await
+        .ok()
+        .map(|s| parse_adb_reverse_list(&s))
+        .unwrap_or_default()
+}
+
+/// Lists all currently online ADB device serials (`adb devices`).
+async fn list_all_online_adb_serials() -> Vec<String> {
+    let out = run_adb_command(None, &["devices"], Duration::from_secs(6))
+        .await
+        .unwrap_or_default();
+    out.lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut it = line.split_whitespace();
+            let serial = it.next()?;
+            let state = it.next()?;
+            (state == "device").then(|| serial.to_owned())
+        })
+        .collect()
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    lower == "127.0.0.1" || lower == "localhost" || lower == "::1" || lower == "0.0.0.0"
+}
+
+fn unity_game_proxy_guidance(emulator_label: &str, reverse_port: Option<u16>) -> String {
+    if let Some(port) = reverse_port {
+        format!(
+            "提示（針對 MementoMori 等 Unity/gRPC 遊戲）：已為 {emulator_label} 建立通用 ADB 反向隧道（模擬器內 127.0.0.1:{port} 直通宿主機代理，免開 Allow LAN）。Google Play / QooApp / 瀏覽器已立即生效；若 MementoMori 登入仍提示網路錯誤（Unity 部分連線不讀系統 HTTP 代理），推薦在宿主機代理開啟「TUN 模式（虛擬網卡）」即可透明接管全部模擬器流量，或在模擬器內代理工具（如 SuperProxy / Clash Meta）填入 127.0.0.1:{port}。"
+        )
+    } else {
+        format!(
+            "提示（針對 MementoMori 等 Unity/gRPC 遊戲）：已為 {emulator_label} 套用系統 HTTP 代理。若 Google Play 已可連線但 MementoMori 登入仍報錯，建議在宿主機代理一鍵開啟「TUN 模式（虛擬網卡）」，或改用本工具「ADB 反向隧道」模式以繞過防火牆與 Allow LAN 限制。"
+        )
+    }
 }
 
 /// Inspects a connected MuMu 12 / LDPlayer 9 / Android device's GMS, app store, game, proxy,
@@ -552,15 +889,28 @@ pub async fn inspect_device_env(params: &ToolkitDeviceParams) -> Result<ToolkitE
     let mementomori_installed = installed_set.contains("jp.boi.mementomori.android");
     let fgo_cn_installed = installed_set.contains("com.bilibili.fgo");
 
+    let (emulator_kind, emulator_label) =
+        query_device_emulator_identity(&serial, &params.device_uri, timeout).await;
+    let device_gateway_ip = query_device_gateway_ip(&serial, timeout).await;
+    let active_adb_reverse_rules = query_active_adb_reverse_rules(&serial, timeout).await;
+    let detected_host_proxies = tokio::task::spawn_blocking(detect_host_proxies)
+        .await
+        .unwrap_or_default();
+
     Ok(ToolkitEnvStatusResult {
         device_uri: params.device_uri.clone(),
         adb_serial: serial,
+        emulator_kind: emulator_kind.to_owned(),
+        emulator_label: emulator_label.to_owned(),
         android_version,
         cpu_abi,
         display_size,
         system_locale,
         current_http_proxy,
         suggested_host_lan_ip: detect_host_lan_ip(),
+        device_gateway_ip,
+        detected_host_proxies,
+        active_adb_reverse_rules,
         gms_ready,
         play_store_installed,
         mementomori_installed,
@@ -1316,64 +1666,434 @@ pub async fn install_preset_with_progress(
     .await
 }
 
-/// Sets or clears the Android global HTTP proxy on the target emulator/phone.
+async fn clear_proxy_on_serial(serial: &str) -> Result<()> {
+    let timeout = Duration::from_secs(10);
+    let _ = run_adb_command(
+        None,
+        &[
+            "-s",
+            serial,
+            "shell",
+            "settings",
+            "put",
+            "global",
+            "http_proxy",
+            ":0",
+        ],
+        timeout,
+    )
+    .await;
+    for key in [
+        "http_proxy",
+        "global_http_proxy_host",
+        "global_http_proxy_port",
+    ] {
+        let _ = run_adb_command(
+            None,
+            &["-s", serial, "shell", "settings", "delete", "global", key],
+            timeout,
+        )
+        .await;
+    }
+    let _ = run_adb_command(None, &["-s", serial, "reverse", "--remove-all"], timeout).await;
+    Ok(())
+}
+
+async fn write_android_global_proxy(serial: &str, host: &str, port: u16) -> Result<()> {
+    let timeout = Duration::from_secs(10);
+    let combined = format!("{host}:{port}");
+    let port_str = port.to_string();
+    run_adb_command(
+        None,
+        &[
+            "-s",
+            serial,
+            "shell",
+            "settings",
+            "put",
+            "global",
+            "http_proxy",
+            &combined,
+        ],
+        timeout,
+    )
+    .await?;
+    let _ = run_adb_command(
+        None,
+        &[
+            "-s",
+            serial,
+            "shell",
+            "settings",
+            "put",
+            "global",
+            "global_http_proxy_host",
+            host,
+        ],
+        timeout,
+    )
+    .await;
+    let _ = run_adb_command(
+        None,
+        &[
+            "-s",
+            serial,
+            "shell",
+            "settings",
+            "put",
+            "global",
+            "global_http_proxy_port",
+            &port_str,
+        ],
+        timeout,
+    )
+    .await;
+    Ok(())
+}
+
+/// Sets or clears the Android global HTTP proxy on one or all online emulators/phones.
+///
+/// Supports three strategies:
+/// - `adb_reverse` (recommended default): binds `adb -s <serial> reverse tcp:<port> tcp:<host_port>`
+///   and writes `127.0.0.1:<port>` into Android global HTTP proxy. Works identically across MuMu 12,
+///   LDPlayer 9, BlueStacks, Nox, MEmu, AVD, and USB phones WITHOUT enabling Allow LAN or opening
+///   Windows Firewall rules.
+/// - `gateway_lan`: resolves the optimal host IP for the specific emulator (`ip route` gateway or
+///   host LAN IP) and writes `<host>:<port>` directly.
+/// - `clear`: removes all Android global proxy keys and active `adb reverse` tunnels.
 pub async fn set_device_proxy(params: &ToolkitProxyParams) -> Result<ToolkitActionResult> {
-    let serial = resolve_device_adb_serial(&params.device_uri)
+    let primary_serial = resolve_device_adb_serial(&params.device_uri)
         .await
         .with_context(|| format!("無法解析裝置 ADB 序號: {}", params.device_uri))?;
 
+    let target_serials: Vec<String> = if params.apply_to_all {
+        let mut all = list_all_online_adb_serials().await;
+        if !all.contains(&primary_serial) {
+            all.insert(0, primary_serial.clone());
+        }
+        all
+    } else {
+        vec![primary_serial.clone()]
+    };
+
     let raw = params.proxy_host_port.as_deref().unwrap_or("").trim();
-    if raw.is_empty() || raw == ":0" || raw.eq_ignore_ascii_case("clear") {
-        run_adb_command(
-            None,
-            &[
-                "-s",
-                &serial,
-                "shell",
-                "settings",
-                "put",
-                "global",
-                "http_proxy",
-                ":0",
-            ],
-            Duration::from_secs(10),
-        )
-        .await?;
-        let msg = format!("已清除 {serial} 的系統 HTTP 代理");
+    let mode_norm = params
+        .mode
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let is_clear = mode_norm == "clear"
+        || raw == ":0"
+        || raw.eq_ignore_ascii_case("clear")
+        || (raw.is_empty() && params.host_port.is_none() && mode_norm != "adb_reverse");
+
+    if is_clear {
+        for serial in &target_serials {
+            clear_proxy_on_serial(serial).await?;
+        }
+        let msg = if target_serials.len() > 1 {
+            format!(
+                "已徹底清除全部 {} 台在線模擬器/裝置的系統 HTTP 代理與 ADB 反向隧道（{}）",
+                target_serials.len(),
+                target_serials.join(", ")
+            )
+        } else {
+            format!("已徹底清除 {primary_serial} 的系統 HTTP 代理與 ADB 反向隧道")
+        };
         log_info("toolkit", &msg);
         return Ok(ToolkitActionResult {
             ok: true,
             device_uri: params.device_uri.clone(),
-            adb_serial: serial,
+            adb_serial: primary_serial,
             action: "clear_proxy".into(),
             message: msg,
         });
     }
 
-    let validated = validate_proxy_host_port(raw)?;
-    run_adb_command(
+    // Parse explicit host/port if provided; auto-detect host proxy when omitted in adb_reverse mode.
+    let parsed_pair: Option<(Option<String>, u16)> = if let Some(p) = params.host_port {
+        if p == 0 {
+            anyhow::bail!("代理端口不可為 0");
+        }
+        Some((None, p))
+    } else if !raw.is_empty() {
+        Some(parse_proxy_host_or_port(raw)?)
+    } else {
+        None
+    };
+
+    let effective_mode = if !mode_norm.is_empty() {
+        mode_norm.as_str()
+    } else {
+        match &parsed_pair {
+            // Bare port (`7890`) or loopback (`127.0.0.1:7890`) -> automatically use universal ADB reverse!
+            None | Some((None, _)) => "adb_reverse",
+            Some((Some(h), _)) if is_loopback_host(h) => "adb_reverse",
+            Some((Some(_), _)) => "gateway_lan",
+        }
+    };
+
+    if effective_mode == "adb_reverse" {
+        let host_port = match parsed_pair {
+            Some((_, p)) => p,
+            None => {
+                let detected = tokio::task::spawn_blocking(detect_host_proxies)
+                    .await
+                    .unwrap_or_default();
+                let first = detected.first().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "未能自動偵測到宿主機本地代理監聽端口，請先啟動 Clash / v2rayN / Sing-box 等代理程式，或手動輸入端口號（如 7890 / 7897 / 10809）"
+                    )
+                })?;
+                first.port
+            }
+        };
+
+        let host_listening =
+            tokio::task::spawn_blocking(move || is_local_tcp_port_listening(host_port))
+                .await
+                .unwrap_or(false);
+        if !host_listening {
+            anyhow::bail!(
+                "宿主機 127.0.0.1:{host_port} 未偵測到監聽，請確認代理程式已啟動且 HTTP/Mixed 端口為 {host_port}"
+            );
+        }
+
+        let mut applied_labels = Vec::new();
+        for serial in &target_serials {
+            let (_, emu_label) =
+                query_device_emulator_identity(serial, &params.device_uri, Duration::from_secs(6))
+                    .await;
+            let tcp_spec = format!("tcp:{host_port}");
+            run_adb_command(
+                None,
+                &["-s", serial, "reverse", &tcp_spec, &tcp_spec],
+                Duration::from_secs(10),
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "在 {serial} ({emu_label}) 建立 adb reverse {tcp_spec} 失敗（無線 ADB 裝置不支援 reverse 時請改用「局域網/網關直連」模式）"
+                )
+            })?;
+            write_android_global_proxy(serial, "127.0.0.1", host_port).await?;
+            applied_labels.push(format!("{emu_label}[{serial}]"));
+        }
+
+        let msg = format!(
+            "已透過「ADB 反向隧道」將宿主機 127.0.0.1:{host_port} 套用至 {}（無需開啟 Allow LAN，模擬器內代理位址 127.0.0.1:{host_port}）。{}",
+            applied_labels.join("、"),
+            unity_game_proxy_guidance(
+                applied_labels.first().map(|s| s.as_str()).unwrap_or("模擬器"),
+                Some(host_port),
+            )
+        );
+        log_info("toolkit", &msg);
+        return Ok(ToolkitActionResult {
+            ok: true,
+            device_uri: params.device_uri.clone(),
+            adb_serial: primary_serial,
+            action: "set_proxy_adb_reverse".into(),
+            message: msg,
+        });
+    }
+
+    // `gateway_lan` mode: resolve optimal reachable host IP per emulator kind
+    let (explicit_host, port) = match parsed_pair {
+        Some(pair) => pair,
+        None => {
+            let detected = tokio::task::spawn_blocking(detect_host_proxies)
+                .await
+                .unwrap_or_default();
+            let first = detected.first().ok_or_else(|| {
+                anyhow::anyhow!("請輸入代理位址（例如 192.168.1.10:7890 或端口 7890）")
+            })?;
+            (None, first.port)
+        }
+    };
+    let lan_ip = detect_host_lan_ip();
+    let mut applied_notes = Vec::new();
+    for serial in &target_serials {
+        let (emu_kind, emu_label) =
+            query_device_emulator_identity(serial, &params.device_uri, Duration::from_secs(6))
+                .await;
+        let target_host = match &explicit_host {
+            Some(h) if !is_loopback_host(h) => h.clone(),
+            _ => {
+                // Auto-resolve reachable host IP for this emulator/device!
+                if emu_kind == "physical_android" {
+                    lan_ip.clone().ok_or_else(|| {
+                        anyhow::anyhow!("無法自動取得宿主機區域網路 IP，請手動填寫 `宿主機IP:端口`")
+                    })?
+                } else if let Some(gw) =
+                    query_device_gateway_ip(serial, Duration::from_secs(5)).await
+                {
+                    gw
+                } else if let Some(ip) = lan_ip.clone() {
+                    ip
+                } else {
+                    "10.0.2.2".to_owned()
+                }
+            }
+        };
+        write_android_global_proxy(serial, &target_host, port).await?;
+        applied_notes.push(format!("{emu_label}[{serial}] -> {target_host}:{port}"));
+    }
+
+    let msg = format!(
+        "已透過「網關/局域網直連」寫入系統 HTTP 代理（請確保宿主機代理已開啟「允許區域網路連線 Allow LAN」）：{}。{}",
+        applied_notes.join("；"),
+        unity_game_proxy_guidance(
+            applied_notes.first().map(|s| s.as_str()).unwrap_or("模擬器"),
+            None,
+        )
+    );
+    log_info("toolkit", &msg);
+    Ok(ToolkitActionResult {
+        ok: true,
+        device_uri: params.device_uri.clone(),
+        adb_serial: primary_serial,
+        action: "set_proxy_gateway_lan".into(),
+        message: msg,
+    })
+}
+
+/// Tests host proxy listening state, ADB reverse tunnel, and in-emulator TCP reachability.
+pub async fn test_device_proxy(params: &ToolkitDeviceParams) -> Result<ToolkitProxyTestResult> {
+    let serial = resolve_device_adb_serial(&params.device_uri)
+        .await
+        .with_context(|| format!("無法解析裝置 ADB 序號: {}", params.device_uri))?;
+    let timeout = Duration::from_secs(10);
+
+    let (emulator_kind, emulator_label) =
+        query_device_emulator_identity(&serial, &params.device_uri, timeout).await;
+    let active_adb_reverse_rules = query_active_adb_reverse_rules(&serial, timeout).await;
+    let current_http_proxy = run_adb_command(
         None,
         &[
             "-s",
             &serial,
             "shell",
             "settings",
-            "put",
+            "get",
             "global",
             "http_proxy",
-            &validated,
         ],
-        Duration::from_secs(10),
+        timeout,
     )
-    .await?;
-    let msg = format!("已將 {serial} 系統 HTTP 代理設為 {validated}");
-    log_info("toolkit", &msg);
-    Ok(ToolkitActionResult {
-        ok: true,
+    .await
+    .map(|s| {
+        let t = s.trim();
+        if t.is_empty() || t == "null" || t == ":0" {
+            "未設定".to_owned()
+        } else {
+            t.to_owned()
+        }
+    })
+    .unwrap_or_else(|_| "未設定".into());
+
+    if current_http_proxy == "未設定" {
+        return Ok(ToolkitProxyTestResult {
+            ok: false,
+            device_uri: params.device_uri.clone(),
+            adb_serial: serial,
+            emulator_kind: emulator_kind.to_owned(),
+            emulator_label: emulator_label.to_owned(),
+            current_http_proxy,
+            active_adb_reverse_rules,
+            host_proxy_reachable: false,
+            device_proxy_reachable: false,
+            unity_tun_hint: unity_game_proxy_guidance(emulator_label, None),
+            detail: "模擬器尚未設定系統 HTTP 代理（若宿主機已開啟 TUN 模式則無需設定系統代理）。"
+                .into(),
+        });
+    }
+
+    let (proxy_host, proxy_port) = match parse_proxy_host_or_port(&current_http_proxy) {
+        Ok((Some(h), p)) => (h, p),
+        _ => {
+            return Ok(ToolkitProxyTestResult {
+                ok: false,
+                device_uri: params.device_uri.clone(),
+                adb_serial: serial,
+                emulator_kind: emulator_kind.to_owned(),
+                emulator_label: emulator_label.to_owned(),
+                current_http_proxy: current_http_proxy.clone(),
+                active_adb_reverse_rules,
+                host_proxy_reachable: false,
+                device_proxy_reachable: false,
+                unity_tun_hint: unity_game_proxy_guidance(emulator_label, None),
+                detail: format!("系統代理字串格式無法解析：`{current_http_proxy}`"),
+            });
+        }
+    };
+
+    let host_proxy_reachable =
+        tokio::task::spawn_blocking(move || is_local_tcp_port_listening(proxy_port))
+            .await
+            .unwrap_or(false);
+
+    let reverse_active = is_loopback_host(&proxy_host)
+        && active_adb_reverse_rules
+            .iter()
+            .any(|r| r.starts_with(&format!("tcp:{proxy_port} ->")));
+
+    // Best-effort in-emulator TCP connectivity check (uses toybox nc or curl when present; falls back to reverse status)
+    let shell_probe_cmd = format!(
+        "if command -v nc >/dev/null 2>&1; then nc -z -w 3 {proxy_host} {proxy_port} && echo EPH_PROXY_OK || echo EPH_PROXY_FAIL; \
+         elif command -v toybox >/dev/null 2>&1; then toybox nc -w 3 {proxy_host} {proxy_port} </dev/null >/dev/null 2>&1 && echo EPH_PROXY_OK || echo EPH_PROXY_FAIL; \
+         elif command -v curl >/dev/null 2>&1; then curl -sS --max-time 4 -x http://{proxy_host}:{proxy_port} -I https://www.gstatic.com/generate_204 >/dev/null 2>&1 && echo EPH_PROXY_OK || echo EPH_PROXY_FAIL; \
+         else echo EPH_PROXY_NO_TOOL; fi"
+    );
+    let probe_out = run_adb_command(None, &["-s", &serial, "shell", &shell_probe_cmd], timeout)
+        .await
+        .unwrap_or_default();
+    let device_proxy_reachable = if probe_out.contains("EPH_PROXY_OK") {
+        true
+    } else if probe_out.contains("EPH_PROXY_FAIL") {
+        false
+    } else {
+        reverse_active && host_proxy_reachable
+    };
+
+    let ok = host_proxy_reachable && device_proxy_reachable;
+    let detail = if ok {
+        format!(
+            "代理鏈路暢通：{emulator_label} ({serial}) → {proxy_host}:{proxy_port} → 宿主機監聽正常{}",
+            if reverse_active {
+                "（ADB 反向隧道已建立）"
+            } else {
+                "（局域網/網關直連）"
+            }
+        )
+    } else if !host_proxy_reachable {
+        format!("宿主機 127.0.0.1:{proxy_port} 未在監聽！請啟動宿主機代理軟體並核對端口。")
+    } else if is_loopback_host(&proxy_host) && !reverse_active {
+        format!(
+            "模擬器代理指向 {proxy_host}:{proxy_port}，但未發現對應的 ADB 反向隧道（可能模擬器重啟後隧道已斷開），請重新點擊「套用 ADB 反向隧道代理」。"
+        )
+    } else {
+        format!(
+            "模擬器無法連通 {proxy_host}:{proxy_port}：若為局域網直連，請確認宿主機代理已開啟 Allow LAN 且 Windows 防火牆放行；建議改用「ADB 反向隧道」模式一鍵穿透。"
+        )
+    };
+
+    Ok(ToolkitProxyTestResult {
+        ok,
         device_uri: params.device_uri.clone(),
         adb_serial: serial,
-        action: "set_proxy".into(),
-        message: msg,
+        emulator_kind: emulator_kind.to_owned(),
+        emulator_label: emulator_label.to_owned(),
+        current_http_proxy,
+        active_adb_reverse_rules,
+        host_proxy_reachable,
+        device_proxy_reachable,
+        unity_tun_hint: unity_game_proxy_guidance(
+            emulator_label,
+            reverse_active.then_some(proxy_port),
+        ),
+        detail,
     })
 }
 
@@ -1677,5 +2397,84 @@ mod tests {
         assert_eq!(e3.status, "done");
         assert!((e3.overall_progress - 1.0).abs() < f32::EPSILON);
         assert!(e3.steps.iter().all(|s| s.state == "done"));
+    }
+
+    #[test]
+    fn emulator_detection_and_network_parsers_cover_multiple_emulators() {
+        assert_eq!(
+            detect_emulator_kind("mumu12://0", "Netease", "MuMu", "MuMu", "x86").0,
+            "mumu12"
+        );
+        assert_eq!(
+            detect_emulator_kind("ldplayer9://0", "Changzhi", "LDPlayer", "LD", "x86").0,
+            "ldplayer9"
+        );
+        assert_eq!(
+            detect_emulator_kind("adb://127.0.0.1:5555", "BlueStacks", "HD-Player", "", "").0,
+            "bluestacks"
+        );
+        assert_eq!(
+            detect_emulator_kind("adb://127.0.0.1:62001", "BigNox", "NOX", "", "").0,
+            "nox"
+        );
+        assert_eq!(
+            detect_emulator_kind("adb://127.0.0.1:21503", "Microvirt", "MEmu", "", "").0,
+            "memu"
+        );
+        assert_eq!(
+            detect_emulator_kind(
+                "adb://emulator-5554",
+                "Google",
+                "sdk_gphone64",
+                "google",
+                "ranchu"
+            )
+            .0,
+            "avd"
+        );
+        assert_eq!(
+            detect_emulator_kind("adb://ABC123", "Xiaomi", "23116PN5BC", "Xiaomi", "qcom").0,
+            "physical_android"
+        );
+
+        assert_eq!(
+            parse_android_default_gateway(
+                "default via 10.0.2.2 dev eth0 proto static\n10.0.2.0/24 dev eth0"
+            )
+            .as_deref(),
+            Some("10.0.2.2")
+        );
+        assert_eq!(
+            parse_adb_reverse_list("UsbFfs tcp:7897 tcp:7897\nhost-1 tcp:7890 tcp:7890\n"),
+            vec!["tcp:7897 -> tcp:7897", "tcp:7890 -> tcp:7890"]
+        );
+        assert_eq!(parse_proxy_host_or_port("7897").unwrap(), (None, 7897));
+        assert_eq!(
+            parse_proxy_host_or_port("http://127.0.0.1:7890/").unwrap(),
+            (Some("127.0.0.1".into()), 7890)
+        );
+
+        let reg_enabled = r#"
+HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
+    ProxyEnable    REG_DWORD    0x1
+    ProxyServer    REG_SZ    127.0.0.1:7897
+"#;
+        assert_eq!(
+            parse_windows_registry_proxy(reg_enabled),
+            Some(("127.0.0.1".into(), 7897))
+        );
+        let reg_kv = r#"
+    ProxyEnable    REG_DWORD    0x1
+    ProxyServer    REG_SZ    http=127.0.0.1:10809;https=127.0.0.1:10809
+"#;
+        assert_eq!(
+            parse_windows_registry_proxy(reg_kv),
+            Some(("127.0.0.1".into(), 10809))
+        );
+        let reg_disabled = r#"
+    ProxyEnable    REG_DWORD    0x0
+    ProxyServer    REG_SZ    127.0.0.1:7897
+"#;
+        assert_eq!(parse_windows_registry_proxy(reg_disabled), None);
     }
 }

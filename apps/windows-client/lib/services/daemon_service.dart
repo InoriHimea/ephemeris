@@ -2669,9 +2669,14 @@ class DaemonService extends ChangeNotifier {
     }
   }
 
+  ToolkitProxyTestModel? lastToolkitProxyTest;
+
   Future<bool> setToolkitProxy({
     String? deviceUri,
     String? proxyHostPort,
+    String? mode,
+    int? hostPort,
+    bool applyToAll = false,
   }) async {
     if (!connected) return false;
     final dev = deviceUri ?? selectedDeviceUri ?? 'mumu12://0';
@@ -2683,6 +2688,9 @@ class DaemonService extends ChangeNotifier {
         'device_uri': dev,
         if (proxyHostPort != null && proxyHostPort.trim().isNotEmpty)
           'proxy_host_port': proxyHostPort.trim(),
+        if (mode != null && mode.trim().isNotEmpty) 'mode': mode.trim(),
+        if (hostPort != null && hostPort > 0) 'host_port': hostPort,
+        'apply_to_all': applyToAll,
       }) as Map<String, dynamic>;
       statusMessage = (raw['message'] as String?) ?? '代理設定已更新';
       await refreshToolkitEnv(deviceUri: dev);
@@ -2690,6 +2698,28 @@ class DaemonService extends ChangeNotifier {
     } catch (e) {
       lastError = '設定模擬器代理失敗：$e';
       return false;
+    } finally {
+      toolkitBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<ToolkitProxyTestModel?> testToolkitProxy({String? deviceUri}) async {
+    if (!connected) return null;
+    final dev = deviceUri ?? selectedDeviceUri ?? 'mumu12://0';
+    toolkitBusy = true;
+    lastError = null;
+    notifyListeners();
+    try {
+      final raw = await _call('toolkit.test_proxy', {
+        'device_uri': dev,
+      }) as Map<String, dynamic>;
+      lastToolkitProxyTest = ToolkitProxyTestModel.fromJson(raw);
+      statusMessage = lastToolkitProxyTest!.detail;
+      return lastToolkitProxyTest;
+    } catch (e) {
+      lastError = '測試模擬器代理連通性失敗：$e';
+      return null;
     } finally {
       toolkitBusy = false;
       notifyListeners();

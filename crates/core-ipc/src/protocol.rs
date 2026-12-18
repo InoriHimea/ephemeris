@@ -1553,9 +1553,21 @@ pub struct ToolkitAppStatusDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolkitHostProxyCandidateDto {
+    pub host_port: String,
+    pub port: u16,
+    pub source_label: String,
+    pub listening: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolkitEnvStatusResult {
     pub device_uri: String,
     pub adb_serial: String,
+    #[serde(default)]
+    pub emulator_kind: String,
+    #[serde(default)]
+    pub emulator_label: String,
     pub android_version: String,
     pub cpu_abi: String,
     pub display_size: String,
@@ -1563,6 +1575,12 @@ pub struct ToolkitEnvStatusResult {
     pub current_http_proxy: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggested_host_lan_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_gateway_ip: Option<String>,
+    #[serde(default)]
+    pub detected_host_proxies: Vec<ToolkitHostProxyCandidateDto>,
+    #[serde(default)]
+    pub active_adb_reverse_rules: Vec<String>,
     pub gms_ready: bool,
     pub play_store_installed: bool,
     pub mementomori_installed: bool,
@@ -1628,9 +1646,35 @@ pub struct ToolkitInstallResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolkitProxyParams {
     pub device_uri: String,
-    /// `host:port` (e.g. `192.168.1.10:7890` or `10.0.2.2:7890`), or `None` / empty to clear proxy.
+    /// `host:port` (e.g. `127.0.0.1:7890`, `192.168.1.10:7890`, `10.0.2.2:7890`), bare port (`7890`),
+    /// or `None` / empty to clear proxy (unless `mode == Some("adb_reverse")` with auto-detect).
     #[serde(default)]
     pub proxy_host_port: Option<String>,
+    /// Proxy strategy: `"adb_reverse"` (universal across MuMu/LDPlayer/BlueStacks/Nox/USB without Allow LAN),
+    /// `"gateway_lan"` (direct emulator gateway or host LAN IP), or `"clear"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Optional explicit host proxy TCP port (e.g. `7890`, `7897`, `10809`); auto-detected if omitted in `adb_reverse`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_port: Option<u16>,
+    /// When `true`, applies or clears the proxy across every currently online ADB device/emulator.
+    #[serde(default)]
+    pub apply_to_all: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolkitProxyTestResult {
+    pub ok: bool,
+    pub device_uri: String,
+    pub adb_serial: String,
+    pub emulator_kind: String,
+    pub emulator_label: String,
+    pub current_http_proxy: String,
+    pub active_adb_reverse_rules: Vec<String>,
+    pub host_proxy_reachable: bool,
+    pub device_proxy_reachable: bool,
+    pub unity_tun_hint: String,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1411,15 +1411,90 @@ class ToolkitAppStatusModel {
   }
 }
 
+class ToolkitHostProxyCandidateModel {
+  final String hostPort;
+  final int port;
+  final String sourceLabel;
+  final bool listening;
+
+  const ToolkitHostProxyCandidateModel({
+    required this.hostPort,
+    required this.port,
+    required this.sourceLabel,
+    required this.listening,
+  });
+
+  factory ToolkitHostProxyCandidateModel.fromJson(Map<String, dynamic> j) {
+    return ToolkitHostProxyCandidateModel(
+      hostPort: (j['host_port'] as String?) ?? '',
+      port: (j['port'] as num?)?.toInt() ?? 0,
+      sourceLabel: (j['source_label'] as String?) ?? '',
+      listening: (j['listening'] as bool?) ?? false,
+    );
+  }
+}
+
+class ToolkitProxyTestModel {
+  final bool ok;
+  final String deviceUri;
+  final String adbSerial;
+  final String emulatorKind;
+  final String emulatorLabel;
+  final String currentHttpProxy;
+  final List<String> activeAdbReverseRules;
+  final bool hostProxyReachable;
+  final bool deviceProxyReachable;
+  final String unityTunHint;
+  final String detail;
+
+  const ToolkitProxyTestModel({
+    required this.ok,
+    required this.deviceUri,
+    required this.adbSerial,
+    required this.emulatorKind,
+    required this.emulatorLabel,
+    required this.currentHttpProxy,
+    required this.activeAdbReverseRules,
+    required this.hostProxyReachable,
+    required this.deviceProxyReachable,
+    required this.unityTunHint,
+    required this.detail,
+  });
+
+  factory ToolkitProxyTestModel.fromJson(Map<String, dynamic> j) {
+    return ToolkitProxyTestModel(
+      ok: (j['ok'] as bool?) ?? false,
+      deviceUri: (j['device_uri'] as String?) ?? '',
+      adbSerial: (j['adb_serial'] as String?) ?? '',
+      emulatorKind: (j['emulator_kind'] as String?) ?? '',
+      emulatorLabel: (j['emulator_label'] as String?) ?? '',
+      currentHttpProxy: (j['current_http_proxy'] as String?) ?? '未設定',
+      activeAdbReverseRules:
+          (j['active_adb_reverse_rules'] as List<dynamic>? ?? const [])
+              .map((e) => e.toString())
+              .toList(),
+      hostProxyReachable: (j['host_proxy_reachable'] as bool?) ?? false,
+      deviceProxyReachable: (j['device_proxy_reachable'] as bool?) ?? false,
+      unityTunHint: (j['unity_tun_hint'] as String?) ?? '',
+      detail: (j['detail'] as String?) ?? '',
+    );
+  }
+}
+
 class ToolkitEnvStatusModel {
   final String deviceUri;
   final String adbSerial;
+  final String emulatorKind;
+  final String emulatorLabel;
   final String androidVersion;
   final String cpuAbi;
   final String displaySize;
   final String systemLocale;
   final String currentHttpProxy;
   final String? suggestedHostLanIp;
+  final String? deviceGatewayIp;
+  final List<ToolkitHostProxyCandidateModel> detectedHostProxies;
+  final List<String> activeAdbReverseRules;
   final bool gmsReady;
   final bool playStoreInstalled;
   final bool mementomoriInstalled;
@@ -1429,12 +1504,17 @@ class ToolkitEnvStatusModel {
   const ToolkitEnvStatusModel({
     required this.deviceUri,
     required this.adbSerial,
+    this.emulatorKind = '',
+    this.emulatorLabel = '',
     required this.androidVersion,
     required this.cpuAbi,
     required this.displaySize,
     required this.systemLocale,
     required this.currentHttpProxy,
     required this.suggestedHostLanIp,
+    this.deviceGatewayIp,
+    this.detectedHostProxies = const [],
+    this.activeAdbReverseRules = const [],
     required this.gmsReady,
     required this.playStoreInstalled,
     required this.mementomoriInstalled,
@@ -1446,12 +1526,24 @@ class ToolkitEnvStatusModel {
     return ToolkitEnvStatusModel(
       deviceUri: (j['device_uri'] as String?) ?? '',
       adbSerial: (j['adb_serial'] as String?) ?? '',
+      emulatorKind: (j['emulator_kind'] as String?) ?? '',
+      emulatorLabel: (j['emulator_label'] as String?) ?? '',
       androidVersion: (j['android_version'] as String?) ?? '',
       cpuAbi: (j['cpu_abi'] as String?) ?? '',
       displaySize: (j['display_size'] as String?) ?? '',
       systemLocale: (j['system_locale'] as String?) ?? '',
       currentHttpProxy: (j['current_http_proxy'] as String?) ?? '未設定',
       suggestedHostLanIp: j['suggested_host_lan_ip'] as String?,
+      deviceGatewayIp: j['device_gateway_ip'] as String?,
+      detectedHostProxies:
+          (j['detected_host_proxies'] as List<dynamic>? ?? const [])
+              .whereType<Map<String, dynamic>>()
+              .map(ToolkitHostProxyCandidateModel.fromJson)
+              .toList(),
+      activeAdbReverseRules:
+          (j['active_adb_reverse_rules'] as List<dynamic>? ?? const [])
+              .map((e) => e.toString())
+              .toList(),
       gmsReady: (j['gms_ready'] as bool?) ?? false,
       playStoreInstalled: (j['play_store_installed'] as bool?) ?? false,
       mementomoriInstalled: (j['mementomori_installed'] as bool?) ?? false,

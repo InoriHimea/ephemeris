@@ -1,6 +1,6 @@
 # Ephemeris（星历）研发任务规划（TODO & Unified Test Checklist）
 
-- **对应基线**：`spec-v1.1.0` · **当前工程版本**：`v1.0.0-rc.35`（`2026-12-18`）· **活跃规格与红线**：[feature.md](feature.md) · **功能月度归档**：[feature-m.md](feature-m.md) · **任务月度归档**：[TODO-m.md](TODO-m.md)（最新分区：[2026-12](docs/archive/todo/2026-12.md)）
+- **对应基线**：`spec-v1.1.0` · **当前工程版本**：`v1.0.0-rc.36`（`2026-12-18`）· **活跃规格与红线**：[feature.md](feature.md) · **功能月度归档**：[feature-m.md](feature-m.md) · **任务月度归档**：[TODO-m.md](TODO-m.md)（最新分区：[2026-12](docs/archive/todo/2026-12.md)）
 - **当前阶段**：**全部 V1 + V2 功能与特性代码开发已收口**（21 个 Rust crate 全量 `fmt` / `clippy -D warnings` / `cargo test --workspace` 与 15 个 Flutter Dart 文件校验全绿，CI 自动产出 Windows x64 包并归档至 Google Drive），正式进入**统一实机测试与验收阶段**。
 
 ---
@@ -37,7 +37,8 @@
 
 ## 三、MementoMori & MuMu 12 工具集统一测试（`T5-03`）
 
-- [ ] **TEST-TOOLKIT** **MuMu 12 / Android 工具集实测**：
+- [ ] **TEST-TOOLKIT** **MuMu 12 / 多模拟器工具集与通用代理引擎实测（`rc.36`）**：
+  - 验证多模拟器型号与网关识别、宿主机代理自动侦测、一键「ADB 反向隧道」代理套用（单台 / 全部在线设备）、连通性自检（`toolkit.test_proxy`）与彻底清除，以及针对 MementoMori 登录的代理/TUN 实机验证。
   - 验证环境检测、实时阶段进度条（`event.toolkit_progress`）、QooApp 直链下载安装、MuMu 官方谷歌安装器引导与旧 Go 谷歌安装器一键冲突清理（如已装）。
 - [ ] **TEST-MM-HARVEST** **MementoMori（国际服繁中 / MuMu 12 `1920x1080`）实测**：
   - 用 `rc.35` 执行 `mm inspect` 检查标定后的覆盖层 PNG 与红点/画面状态识别，跑通 9 阶段 Dry-Run 试运行与小范围实机收菜（确认零花钻护栏与 4 大付费/抽卡禁止区零越界）。
