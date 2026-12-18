@@ -65,6 +65,14 @@
   - 滞后：`baseline.json` 建于 2026-12-15（118 个文件），拉取上游后 33 个文件指纹漂移、30 个已跟踪文件（含 `toolkit.rs`、`fgo_v2.rs`、5 个 V2 插件等）未入 baseline。
   - 待办：需要完整索引时，按 AOCI Guide 走 `aoci_rules` → `aoci_maintain`/bootstrap 补写 Entry 并对齐 baseline；不要手改 baseline 或套模板生成语义。
   - 复验：`aoci_maintain` 返回 aligned，且 `aoci.code.txt` Entry 数覆盖 managed scope。
+- [ ] **REPO-01** **`Cargo.toml` 的 `repository` 与真实远程不一致（2026-12-18）**：
+  - 现状：`[workspace.package] repository = "https://github.com/ephemeris-project/ephemeris"`，真实远程是 `https://github.com/InoriHimea/ephemeris`。
+  - 待办：改成真实地址；只改元数据，随下次发版一并带上（不单独发版）。
+  - 复验：`cargo metadata` 中各 crate 的 `repository` 一致；`SECURITY.md` / README 中的仓库链接与之相同。
+- [ ] **SEC-01** **启用 GitHub 私密漏洞报告（需仓库所有者在网页操作，2026-12-18）**：
+  - 现状：`private-vulnerability-reporting` 查询结果为 `enabled: false`；`SECURITY.md` 已写好降级路径（开不含细节的 Issue 请求私下联系），但首选链接 `…/security/advisories/new` 当前不可用。
+  - 待办：仓库 Settings → Code security → Private vulnerability reporting → Enable。
+  - 复验：`gh api repos/InoriHimea/ephemeris/private-vulnerability-reporting --jq .enabled` 返回 `true`。
 - [ ] **CLEAN-01** **本机调试临时文件清理（删除前需本人确认）**：`~/.ephemeris/_shop_dbg*`、桌面 `ephemeris-ci-rc28-test`、已停临时测试端点 `ephemeris-rc28..32-test`。
 
 ---
