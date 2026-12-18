@@ -3,6 +3,7 @@
 //! Uses `external_renderer_ipc.dll` (`nemu_ipc`) shared-memory capture (`< 8ms`)
 //! and background touch injection on Windows; gracefully reports unavailable on Linux.
 
+use crate::app_display::{resolve_app_display, AppDisplayHint, AppDisplayTarget};
 use crate::driver::{
     DeviceDriver, DeviceEnumerator, DeviceInfo, DriverCapabilities, DriverKind, HalError,
     PolylineDragOptions, RgbaFrame, SwipeOptions,
@@ -79,8 +80,23 @@ pub struct MuMu12Driver {
     viewport: ViewportTransform,
     adb_fallback_port: u16,
     prefer_adb_input: AtomicBool,
+    /// Set when the wanted app runs on a non-default virtual display (MuMu 12 app windows). In
+    /// that case `nemu_ipc` display `0` would only show the launcher, so capture and input are
+    /// redirected to this display over ADB (`screencap -d <physical>` / `input -d <logical>`).
+    app_display: Option<AppDisplayTarget>,
     #[cfg(target_os = "windows")]
     ipc_handle: std::sync::Mutex<Option<windows_impl::NemuSession>>,
+}
+
+/// Result of [`MuMu12Driver::bind_app_display`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppDisplayBinding {
+    /// App is on the main display (or not running); the default display-0 path is used.
+    MainDisplay,
+    /// Capture and input were redirected to this virtual display.
+    Bound(AppDisplayTarget),
+    /// The app is on another display but redirection failed; display 0 is kept (with the reason).
+    Failed(String),
 }
 
 impl MuMu12Driver {
@@ -99,6 +115,7 @@ impl MuMu12Driver {
                 prefer_adb_input: AtomicBool::new(
                     MUMU_GLOBAL_PREFER_ADB_INPUT.load(Ordering::Relaxed),
                 ),
+                app_display: None,
                 ipc_handle: std::sync::Mutex::new(Some(ipc)),
             })
         }
@@ -109,6 +126,57 @@ impl MuMu12Driver {
                 "MuMu 12 nemu_ipc driver is only available on Windows".into(),
             ))
         }
+    }
+
+    /// Detects whether the app described by `hint` runs on a non-default virtual display and, if
+    /// so, redirects capture and input to it. Never fails the driver: on any problem the default
+    /// display-0 behaviour is kept and the reason is returned in [`AppDisplayBinding::Failed`].
+    pub async fn bind_app_display(mut self, hint: &AppDisplayHint) -> (Self, AppDisplayBinding) {
+        let serial = match self.resolve_mumu_adb_serial().await {
+            Ok(s) => s,
+            Err(e) => return (self, AppDisplayBinding::Failed(e.to_string())),
+        };
+        let target = match resolve_app_display(&serial, hint).await {
+            Ok(Some(t)) => t,
+            Ok(None) => return (self, AppDisplayBinding::MainDisplay),
+            Err(e) => return (self, AppDisplayBinding::Failed(e.to_string())),
+        };
+        let frame = match crate::android_direct::AndroidDirectDriver::adb_screencap_rgba_display(
+            None,
+            &serial,
+            Some(target.physical_id),
+        )
+        .await
+        {
+            Ok(f) => f,
+            Err(e) => {
+                return (
+                    self,
+                    AppDisplayBinding::Failed(format!(
+                        "capture of display {} failed: {e}",
+                        target.display_id
+                    )),
+                )
+            }
+        };
+        match ViewportCalibrator::from_resolution(PhysicalSize::new(frame.width, frame.height)) {
+            Ok((viewport, _)) => self.viewport = viewport,
+            Err(e) => {
+                return (
+                    self,
+                    AppDisplayBinding::Failed(format!("viewport calibration failed: {e}")),
+                )
+            }
+        }
+        // `nemu_ipc` input only reaches display 0: force ADB `input -d` for this driver instance.
+        self.prefer_adb_input.store(true, Ordering::Relaxed);
+        self.app_display = Some(target.clone());
+        (self, AppDisplayBinding::Bound(target))
+    }
+
+    /// Android display id (`input -d`) the driver is bound to, when redirected.
+    pub fn bound_display_id(&self) -> Option<i32> {
+        self.app_display.as_ref().map(|d| d.display_id)
     }
 
     /// Sets the discovered MuMu ADB port used for automatic touch/swipe fallback if `nemu_ipc`
@@ -145,6 +213,14 @@ impl MuMu12Driver {
         Ok(tcp_serial)
     }
 
+    /// `input [-d <display>]` prefix tokens for the bound virtual display (empty on display 0).
+    fn input_display_args(&self) -> Vec<String> {
+        self.app_display
+            .as_ref()
+            .map(|d| vec!["-d".to_owned(), d.display_id.to_string()])
+            .unwrap_or_default()
+    }
+
     async fn adb_swipe_physical(
         &self,
         x0: i32,
@@ -154,30 +230,81 @@ impl MuMu12Driver {
         duration_ms: u64,
     ) -> Result<(), HalError> {
         let serial = self.resolve_mumu_adb_serial().await?;
-        let sx0 = x0.to_string();
-        let sy0 = y0.to_string();
-        let sx1 = x1.to_string();
-        let sy1 = y1.to_string();
-        let sdur = duration_ms.max(80).to_string();
-        crate::android_direct::run_adb_command(
-            None,
-            &[
-                "-s", &serial, "shell", "input", "swipe", &sx0, &sy0, &sx1, &sy1, &sdur,
-            ],
-            Duration::from_secs(10),
-        )
-        .await
-        .map(|_| ())
+        let mut args: Vec<String> = ["-s", &serial, "shell", "input"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        args.extend(self.input_display_args());
+        args.extend([
+            "swipe".to_owned(),
+            x0.to_string(),
+            y0.to_string(),
+            x1.to_string(),
+            y1.to_string(),
+            duration_ms.max(80).to_string(),
+        ]);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        crate::android_direct::run_adb_command(None, &refs, Duration::from_secs(10))
+            .await
+            .map(|_| ())
     }
 
     async fn adb_tap_physical(&self, x: i32, y: i32) -> Result<(), HalError> {
         let serial = self.resolve_mumu_adb_serial().await?;
-        let sx = x.to_string();
-        let sy = y.to_string();
+        let mut args: Vec<String> = ["-s", &serial, "shell", "input"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        args.extend(self.input_display_args());
+        args.extend(["tap".to_owned(), x.to_string(), y.to_string()]);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        crate::android_direct::run_adb_command(None, &refs, Duration::from_secs(10))
+            .await
+            .map(|_| ())
+    }
+
+    /// Long-press drag along `waypoints` on the bound virtual display using one on-device shell
+    /// script of `input -d <id> motionevent DOWN/MOVE/UP` (nemu touch only reaches display 0).
+    async fn adb_polyline_on_display(
+        &self,
+        display_id: i32,
+        waypoints: &[LogicalPoint],
+        options: PolylineDragOptions,
+    ) -> Result<(), HalError> {
+        let serial = self.resolve_mumu_adb_serial().await?;
+        let pts: Vec<_> = waypoints
+            .iter()
+            .map(|p| self.viewport.logical_to_physical(*p))
+            .collect();
+        let secs = |ms: u64| format!("{:.3}", ms as f64 / 1000.0);
+        let motion = |action: &str, x: i32, y: i32| {
+            format!("input -d {display_id} motionevent {action} {x} {y}")
+        };
+        let mut script = vec![
+            motion("DOWN", pts[0].x as i32, pts[0].y as i32),
+            format!("sleep {}", secs(options.initial_hold_ms)),
+        ];
+        let steps = 3u32;
+        let step_ms = (options.segment_duration_ms / u64::from(steps)).max(10);
+        for pair in pts.windows(2) {
+            for i in 1..=steps {
+                let t = i as f32 / steps as f32;
+                let x = (pair[0].x as f32 + (pair[1].x as f32 - pair[0].x as f32) * t).round();
+                let y = (pair[0].y as f32 + (pair[1].y as f32 - pair[0].y as f32) * t).round();
+                script.push(motion("MOVE", x as i32, y as i32));
+                script.push(format!("sleep {}", secs(step_ms)));
+            }
+        }
+        if options.end_hold_ms > 0 {
+            script.push(format!("sleep {}", secs(options.end_hold_ms)));
+        }
+        let last = pts[pts.len() - 1];
+        script.push(motion("UP", last.x as i32, last.y as i32));
+        let script = script.join("; ");
         crate::android_direct::run_adb_command(
             None,
-            &["-s", &serial, "shell", "input", "tap", &sx, &sy],
-            Duration::from_secs(10),
+            &["-s", &serial, "shell", &script],
+            Duration::from_secs(60),
         )
         .await
         .map(|_| ())
@@ -218,6 +345,17 @@ impl MuMu12Driver {
 #[async_trait]
 impl DeviceDriver for MuMu12Driver {
     async fn capture_rgba_frame(&self) -> Result<RgbaFrame, HalError> {
+        // App on a virtual display: `nemu_capture_display(0)` would only return the launcher, so
+        // capture that display directly over ADB (`screencap -d <physical id>`).
+        if let Some(display) = self.app_display.as_ref() {
+            let serial = self.resolve_mumu_adb_serial().await?;
+            return crate::android_direct::AndroidDirectDriver::adb_screencap_rgba_display(
+                None,
+                &serial,
+                Some(display.physical_id),
+            )
+            .await;
+        }
         #[cfg(target_os = "windows")]
         {
             let mut last_err = None;
@@ -404,6 +542,11 @@ impl DeviceDriver for MuMu12Driver {
             return Err(HalError::InputFailed(
                 "long_press_drag_polyline requires at least 2 waypoints".into(),
             ));
+        }
+        if let Some(display) = self.app_display.as_ref() {
+            return self
+                .adb_polyline_on_display(display.display_id, waypoints, options)
+                .await;
         }
         #[cfg(target_os = "windows")]
         {

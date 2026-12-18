@@ -17,8 +17,8 @@ use crate::live_runner::ensure_account_profile;
 use crate::runtime_log::{log_info, log_warn};
 use anyhow::{Context, Result};
 use core_hal::{
-    decode_png_to_rgba, encode_rgba_to_png, open_live_driver, DeviceDriver, RgbaFrame,
-    ViewportCalibrator,
+    decode_png_to_rgba, encode_rgba_to_png, open_live_driver_for, AppDisplayHint, DeviceDriver,
+    RgbaFrame, ViewportCalibrator,
 };
 use core_ipc::{
     MmAnchorProbeDto, MmAnchorProfileResult, MmAnchorProfileSaveParams, MmAnchorSetParams,
@@ -229,7 +229,7 @@ pub async fn inspect_mm_device_or_image(
             .with_context(|| format!("讀取本地截圖失敗: {}", p.display()))?;
         (img_path.to_owned(), "local_png".to_owned(), frame)
     } else if let Some(device_uri) = params.device_uri.as_deref() {
-        let opened = open_live_driver(device_uri)
+        let opened = open_live_driver_for(device_uri, &AppDisplayHint::MEMENTO_MORI)
             .await
             .with_context(|| format!("無法開啟裝置 {device_uri}"))?;
         let frame = opened.driver.capture_rgba_frame().await?;
@@ -713,7 +713,7 @@ pub async fn run_live_mm_daily_harvest<F>(
 where
     F: FnMut(String, u8),
 {
-    let opened = open_live_driver(&params.device_uri)
+    let opened = open_live_driver_for(&params.device_uri, &AppDisplayHint::MEMENTO_MORI)
         .await
         .with_context(|| format!("無法開啟 MementoMori 裝置 {}", params.device_uri))?;
     run_mm_daily_harvest_with_driver(

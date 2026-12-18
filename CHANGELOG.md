@@ -4,6 +4,24 @@
 
 ---
 
+## [v1.0.0-rc.37] - 2026-12-18
+
+修复 MuMu 12「应用独立窗口」多显示屏模式下实时识别/盘点/点击落在安卓桌面的问题（rc.36 实测首跑即报 `auto-navigation did not reach the target warehouse screen`）。
+
+### Fixed
+- **MuMu 12 多显示屏：按游戏所在虚拟屏截图与操作（`core-hal::app_display` / `MuMu12Driver::bind_app_display`）**：
+  - 根因：MuMu 12 V5/V6 把每个游戏放在独立虚拟显示屏（display 0=桌面、2=FGO、3=MementoMori），而驱动固定使用 `nemu_ipc` display 0，截图与触控都只作用于桌面，识别器因此恒为 `Unknown`。
+  - 连接 `mumu12://N` 时用 `dumpsys activity activities` 找出前台包名匹配的 display（FGO：`fatego`/`fategrandorder`；MementoMori：`mementomori`），再由 `dumpsys display` 查出逻辑屏号对应的物理屏号（两者编号不同，禁止按编号猜），之后截图走 `screencap -d <物理屏>`、点击/滑动走 `input -d <逻辑屏>`、长按拖拽走 `input -d motionevent`。
+  - 游戏在主窗口（display 0）时行为不变，仍走 `nemu_ipc`。`transport` 字段会显示 `mumu12_adb_display2 (FGO on com.bilibili.fatego)`，重定向失败则附原因并回退 display 0。
+  - 环境变量 `EPHEMERIS_MUMU_DISPLAY`：`off`/`0` 关闭自动检测，正整数强制指定 Android display id。
+  - `mm` 子命令改用 MementoMori 提示，其余任务默认 FGO。
+- **ADB `screencap` 多显示屏警告污染 PNG**：未指定 `-d` 时 `exec-out screencap -p` 会先输出 `[Warning] Multiple displays…`，导致 `Invalid PNG signature`；解码前剥离 PNG 签名之前的文本。
+
+### Known limits
+- 仅 `mumu12://` 驱动做了虚拟屏重定向；`adb://` 与 nemu 不可用时的 ADB 回退仍只抓 display 0（仅修了警告污染）。
+- 同一包名出现在多个 display 时取编号最小者（本机 MementoMori 在 display 3 与 5 各有一个实例）。
+- 本机无 MSVC，未做本地编译；以 CI 与实机验收为准。
+
 ## [v1.0.0-rc.36] - 2026-12-18
 
 新增跨模拟器通用宿主机代理引擎，解决 MuMu 12 / 雷电 9 / BlueStacks / 夜神 / 逍遥 / AVD / 真机登录 MementoMori 等海外服游戏的连网与代理配置问题。

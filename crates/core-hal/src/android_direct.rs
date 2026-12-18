@@ -138,6 +138,20 @@ pub fn is_wireless_adb_serial(serial: &str) -> bool {
     serial.contains(':') || serial.contains("_adb-tls-connect")
 }
 
+/// Drops any text that precedes the PNG signature in `adb exec-out screencap -p` output.
+///
+/// On multi-display Android builds (MuMu 12 app windows) `screencap` without `-d` first writes
+/// `[Warning] Multiple displays were found, ...` to stdout, which otherwise breaks PNG decoding
+/// with `Invalid PNG signature`. Output without the signature is returned unchanged so the
+/// decoder still reports the real error.
+pub fn strip_to_png_signature(bytes: &[u8]) -> &[u8] {
+    const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    bytes
+        .windows(SIGNATURE.len())
+        .position(|w| w == SIGNATURE)
+        .map_or(bytes, |pos| &bytes[pos..])
+}
+
 /// Parses stdout produced by `adb devices -l`.
 pub fn parse_adb_devices_long(stdout: &str) -> Vec<AdbDeviceEntry> {
     let mut devices = Vec::new();
@@ -251,10 +265,26 @@ impl AndroidDirectDriver {
         adb_override: Option<&str>,
         serial: &str,
     ) -> Result<crate::driver::RgbaFrame, HalError> {
+        Self::adb_screencap_rgba_display(adb_override, serial, None).await
+    }
+
+    /// Like [`Self::adb_screencap_rgba`] but captures a specific physical SurfaceFlinger display
+    /// (`screencap -d <physical_id>`), which multi-display emulators need to reach an app that
+    /// lives on a virtual display instead of the launcher on display `0`.
+    pub async fn adb_screencap_rgba_display(
+        adb_override: Option<&str>,
+        serial: &str,
+        physical_display: Option<u64>,
+    ) -> Result<crate::driver::RgbaFrame, HalError> {
+        let display_arg = physical_display.map(|id| id.to_string());
         let mut last_err = None;
         for candidate in resolve_adb_candidates(adb_override) {
             let mut cmd = tokio::process::Command::new(&candidate);
-            cmd.args(["-s", serial, "exec-out", "screencap", "-p"]);
+            cmd.args(["-s", serial, "exec-out", "screencap"]);
+            if let Some(id) = display_arg.as_deref() {
+                cmd.args(["-d", id]);
+            }
+            cmd.arg("-p");
             #[cfg(windows)]
             {
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -266,7 +296,10 @@ impl AndroidDirectDriver {
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_millis() as u64)
                         .unwrap_or(0);
-                    return crate::mock_replay::decode_png_bytes_to_rgba(&output.stdout, ts_ms);
+                    return crate::mock_replay::decode_png_bytes_to_rgba(
+                        strip_to_png_signature(&output.stdout),
+                        ts_ms,
+                    );
                 }
                 Ok(Ok(output)) => {
                     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
@@ -1051,6 +1084,19 @@ impl DeviceEnumerator for AndroidDirectEnumerator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strips_multi_display_warning_before_png_signature() {
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+        let mut noisy =
+            b"[Warning] Multiple displays were found, but no display id was specified!\n".to_vec();
+        noisy.extend_from_slice(&png);
+        assert_eq!(strip_to_png_signature(&noisy), &png[..]);
+        // Clean PNG output and non-PNG output are returned untouched.
+        assert_eq!(strip_to_png_signature(&png), &png[..]);
+        assert_eq!(strip_to_png_signature(b"no png here"), b"no png here");
+        assert!(strip_to_png_signature(b"").is_empty());
+    }
 
     #[test]
     fn parses_adb_devices_long_output() {
