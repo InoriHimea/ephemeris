@@ -273,6 +273,16 @@ pub struct OpenedLiveDriver {
 /// - `ldplayer9://<index>`: connects via LDPlayer ADB (`emulator-<5554 + index*2>`)
 /// - `mock://<path>`: opens offline `MockReplayDriver`
 pub async fn open_live_driver(device_uri: &str) -> Result<OpenedLiveDriver, HalError> {
+    open_live_driver_for(device_uri, &crate::app_display::AppDisplayHint::FGO).await
+}
+
+/// Same as [`open_live_driver`], but `hint` tells multi-display emulators (MuMu 12 app windows)
+/// which game's virtual display to capture and drive (FGO by default, MementoMori for `mm`).
+pub async fn open_live_driver_for(
+    device_uri: &str,
+    hint: &crate::app_display::AppDisplayHint,
+) -> Result<OpenedLiveDriver, HalError> {
+    use crate::mumu12::AppDisplayBinding;
     use std::sync::Arc;
 
     if let Some(idx_str) = device_uri.strip_prefix("mumu12://") {
@@ -297,9 +307,27 @@ pub async fn open_live_driver(device_uri: &str) -> Result<OpenedLiveDriver, HalE
             };
             match crate::mumu12::MuMu12Driver::connect(cfg) {
                 Ok(drv) => {
+                    let (drv, binding) = drv
+                        .with_adb_fallback_port(adb_port)
+                        .bind_app_display(hint)
+                        .await;
+                    let transport = match &binding {
+                        AppDisplayBinding::MainDisplay => "mumu12_nemu_ipc".to_owned(),
+                        AppDisplayBinding::Bound(t) => format!(
+                            "mumu12_adb_display{} ({} on {})",
+                            t.display_id, hint.label, t.package
+                        ),
+                        AppDisplayBinding::Failed(why) => {
+                            tracing::warn!(
+                                "mumu12://{index}: {} runs on another display but redirection failed, using display 0: {why}",
+                                hint.label
+                            );
+                            format!("mumu12_nemu_ipc (display redirect failed: {why})")
+                        }
+                    };
                     return Ok(OpenedLiveDriver {
-                        driver: Arc::new(drv.with_adb_fallback_port(adb_port)),
-                        transport: "mumu12_nemu_ipc".into(),
+                        driver: Arc::new(drv),
+                        transport,
                     });
                 }
                 Err(e) => {

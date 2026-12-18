@@ -1,6 +1,6 @@
 # Ephemeris（星历）研发任务规划（TODO & Unified Test Checklist）
 
-- **对应基线**：`spec-v1.1.0` · **当前工程版本**：`v1.0.0-rc.36`（`2026-12-18`）· **活跃规格与红线**：[feature.md](feature.md) · **功能月度归档**：[feature-m.md](feature-m.md) · **任务月度归档**：[TODO-m.md](TODO-m.md)（最新分区：[2026-12](docs/archive/todo/2026-12.md)）
+- **对应基线**：`spec-v1.1.0` · **当前工程版本**：`v1.0.0-rc.37`（`2026-12-18`）· **活跃规格与红线**：[feature.md](feature.md) · **功能月度归档**：[feature-m.md](feature-m.md) · **任务月度归档**：[TODO-m.md](TODO-m.md)（最新分区：[2026-12](docs/archive/todo/2026-12.md)）
 - **当前阶段**：**全部 V1 + V2 功能与特性代码开发已收口**（21 个 Rust crate 全量 `fmt` / `clippy -D warnings` / `cargo test --workspace` 与 15 个 Flutter Dart 文件校验全绿，CI 自动产出 Windows x64 包并归档至 Google Drive），正式进入**统一实机测试与验收阶段**。
 
 ---
@@ -21,6 +21,16 @@
 ---
 
 ## 二、FGO 专项与 V2 扩展插件统一测试（`rc.34–rc.35`）
+
+- [ ] **RC36-01** **rc.36 首次盘点即失败：`auto-navigation did not reach the target warehouse screen (inventory/servant)`（2026-12-18，rc.37 已修，待实机验收）**
+  - 目标：MuMu 12 上点「实时截图识别」应能自动导航到灵基一览并出结果，而不是开局即 FAILED。
+  - 根因（已实测）：MuMu 把每个游戏放在独立虚拟显示屏（Android display：0=桌面、2=FGO `com.bilibili.fatego`、3 与 5=MementoMori），而 `open_live_driver` 固定 `display_id: 0`，`nemu_ipc` 截图/触控与 ADB 默认截图/点击都只作用于桌面，识别器因此恒为 `Unknown`。
+  - 证据：`ephemeris-cli capture --device mumu12://0` 抓到 1600x900 安卓桌面；逻辑 display 2 → 物理 `…8545` 抓到 FGO 主界面；日志 15:54 导航 #1–#4 均 `Unknown`。注意逻辑屏号与物理屏号**不是同一编号**（逻辑 2 ↔ mumuscreen001），必须查 `dumpsys display`。
+  - 同源 bug：多屏下 `adb exec-out screencap -p` 先输出 `[Warning] Multiple displays…` 污染 PNG，导致 `Invalid PNG signature`。
+  - 修复（rc.37）：`core-hal::app_display` + `MuMu12Driver::bind_app_display`，按游戏前台包名选屏，截图 `screencap -d <物理屏>`、点击 `input -d <逻辑屏>`、长按拖拽 `input -d motionevent`；`mm` 用 MementoMori 提示；`EPHEMERIS_MUMU_DISPLAY=off|<id>` 可关闭/强制。
+  - 验收（待你实测）：① 守护进程日志/识别结果的 `transport` 应为 `mumu12_adb_display2 (FGO on com.bilibili.fatego)`；② 点「实时截图识别」帧内是 FGO 而非桌面；③ 自动导航到灵基一览并出结果。游戏放主窗口（display 0）时应仍为 `mumu12_nemu_ipc`。
+  - 未验证项：本机无 MSVC 未本地编译（以 CI 为准）；`input -d … tap/swipe/motionevent` 在 display 2 的实际落点未实测（避免误触游戏）；ADB 路径比 nemu 慢，批量盘点耗时可能增加。
+  - 遗留：`adb://` 驱动与 nemu 不可用时的 ADB 回退仍只抓 display 0；MementoMori 在 display 3 与 5 各有一实例，当前取编号最小者；nemu 的 `display_id` 编号语义仍未验证，故虚拟屏一律走 ADB。
 
 - [ ] **TEST-FGO-LOCK-AUDIT** **桌面端「锁定态比对」全页签实测**：
   - 在 Flutter「资产图鉴 → 锁定态比对」页签下实测概念礼装与指令纹章回归（确认 `matches=true` 且全程只滑动不选卡、`已选中 0/999`）。
