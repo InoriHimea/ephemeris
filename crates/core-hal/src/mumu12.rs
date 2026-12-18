@@ -424,7 +424,7 @@ impl DeviceDriver for MuMu12Driver {
         // App on a virtual display: display 0 would only show the launcher. Capture the app's
         // display through the `nemu_ipc` session bound to it (fast), and only if that session is
         // unavailable fall back to `adb screencap -d <physical id>` for every frame.
-        if let Some(display) = self.app_display.as_ref() {
+        if let Some(bound) = self.app_display.as_ref() {
             #[cfg(target_os = "windows")]
             {
                 let mut last_err = None;
@@ -446,7 +446,7 @@ impl DeviceDriver for MuMu12Driver {
                 if last_err.is_some() {
                     tracing::warn!(
                         "mumu12: capture on display {} via nemu_ipc failed; falling back to adb screencap for this frame",
-                        display.display_id
+                        bound.display_id
                     );
                 }
             }
@@ -454,7 +454,7 @@ impl DeviceDriver for MuMu12Driver {
             return crate::android_direct::AndroidDirectDriver::adb_screencap_rgba_display(
                 None,
                 &serial,
-                Some(display.physical_id),
+                Some(bound.physical_id),
             )
             .await;
         }
