@@ -257,7 +257,14 @@ impl<T> ScrollDeduplicator<T> {
         let new_rows: Vec<_> = incoming.collect();
         let added = new_rows.len();
         if added == 0 {
-            self.consecutive_empty_scrolls += 1;
+            // An empty merge only counts toward end-of-list when the viewport did NOT clearly
+            // move. A moved page that merely re-shows already committed rows (e.g. a partial
+            // `6x1` page after a swallowed swipe) is not evidence of the bottom: counting it made
+            // `stalled swipe + partial page` look like 2 empty scrolls and ended a servant scan
+            // at 16% (48 of ~340 items).
+            if !viewport_clearly_moved {
+                self.consecutive_empty_scrolls += 1;
+            }
         } else {
             self.consecutive_empty_scrolls = 0;
             self.committed_rows.extend(new_rows);
@@ -500,6 +507,39 @@ mod tests {
         );
         assert_eq!(
             dedup.merge_screen_with_motion(vec![exp_row(), exp_row()], false),
+            0
+        );
+        assert!(dedup.is_at_end());
+    }
+
+    #[test]
+    fn stalled_swipe_plus_moved_partial_page_is_not_end_of_list() {
+        let mut dedup = ScrollDeduplicator::new();
+        assert_eq!(dedup.merge_screen(vec![row("r0"), row("r1")]), 2);
+        // Swipe swallowed: identical page, viewport did not move -> 1 empty scroll.
+        assert_eq!(
+            dedup.merge_screen_with_motion(vec![row("r0"), row("r1")], false),
+            0
+        );
+        // Next swipe moved the list but only one complete row (already committed) is visible.
+        assert_eq!(dedup.merge_screen_with_motion(vec![row("r1")], true), 0);
+        assert!(
+            !dedup.is_at_end(),
+            "a moved partial page must not complete the end signal"
+        );
+        // The list keeps going afterwards.
+        assert_eq!(
+            dedup.merge_screen_with_motion(vec![row("r1"), row("r2")], true),
+            1
+        );
+        assert!(!dedup.is_at_end());
+        // A genuine bottom (two stationary frames) still ends the scan.
+        assert_eq!(
+            dedup.merge_screen_with_motion(vec![row("r1"), row("r2")], false),
+            0
+        );
+        assert_eq!(
+            dedup.merge_screen_with_motion(vec![row("r1"), row("r2")], false),
             0
         );
         assert!(dedup.is_at_end());
