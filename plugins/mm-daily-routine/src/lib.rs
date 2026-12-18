@@ -874,7 +874,6 @@ impl EphemerisPlugin for MmDailyRoutinePlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ephemeris_plugin_sdk::LogicalRect;
 
     #[test]
     fn default_plan_generates_all_9_stages_with_missions_last_and_diamond_guards() {
@@ -914,10 +913,13 @@ mod tests {
 
         // Move `gift_claim_all` into the forbidden Gacha zone -> planner MUST refuse!
         let mut bad_profile = MmAnchorProfile::default_global_zh_tw();
-        bad_profile.set_anchor(
-            "gift_claim_all",
-            LogicalRect::new(1620.0, 970.0, 120.0, 80.0),
-        );
+        let gacha_rect = bad_profile
+            .forbidden_zones
+            .iter()
+            .find(|z| z.id == "gacha_summon")
+            .expect("gacha_summon forbidden zone")
+            .rect;
+        bad_profile.set_anchor("gift_claim_all", gacha_rect);
         let good_cfg = MmDailyConfig::default();
         let err = plan_daily_harvest(&good_cfg, &bad_profile).unwrap_err();
         assert!(err.contains("禁止區"));

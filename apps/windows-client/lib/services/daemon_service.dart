@@ -1624,6 +1624,54 @@ class DaemonService extends ChangeNotifier {
   }
 
   // ============================================================================
+  // Read-Only Return Shop Lock Audit (`inventory.lock_audit`)
+  // ============================================================================
+
+  InventoryLockAuditResultModel? lastLockAuditResult;
+  bool lockAuditBusy = false;
+
+  Future<InventoryLockAuditResultModel?> runInventoryLockAudit({
+    required String deviceUri,
+    required String assetCategory,
+    String containerId = 'inventory',
+    int maxSteps = 80,
+  }) async {
+    if (!connected || lockAuditBusy) return null;
+    lockAuditBusy = true;
+    lastError = null;
+    final catLabel = assetCategory == 'command_code' ? '指令纹章' : '概念礼装';
+    statusMessage = '正在对「灵基变还 · $catLabel」执行只读锁定态比对（仅滚动不点卡）...';
+    notifyListeners();
+    try {
+      final raw = await _call(
+        'inventory.lock_audit',
+        {
+          'account_profile_id': activeAccountId,
+          'game_id': defaultGameId,
+          'device_uri': deviceUri,
+          'container_id': containerId,
+          'asset_category': assetCategory,
+          'max_steps': maxSteps,
+        },
+        timeout: const Duration(minutes: 5),
+      ) as Map<String, dynamic>;
+      lastLockAuditResult = InventoryLockAuditResultModel.fromJson(raw);
+      final r = lastLockAuditResult!;
+      statusMessage = r.matches
+          ? '锁定态比对通过（$catLabel）：变还页未锁 ${r.shopUnlockedTotal} = 账本未锁 ${r.ledgerUnlockedTotal}，零差异！'
+          : '锁定态比对完成（$catLabel）：变还页未锁 ${r.shopUnlockedTotal} vs 账本未锁 ${r.ledgerUnlockedTotal}，差异项 ${r.items.length} 条';
+      return r;
+    } catch (e) {
+      lastError = '锁定态比对失败：$e';
+      statusMessage = '锁定态比对失败';
+      return null;
+    } finally {
+      lockAuditBusy = false;
+      notifyListeners();
+    }
+  }
+
+  // ============================================================================
   // FEAT-CORE-07: Automation Task Scripts (`script.*`)
   // ============================================================================
 

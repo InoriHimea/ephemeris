@@ -14,7 +14,7 @@
 
 use crate::ai_assistant::configured_ai_recovery_budget;
 use crate::live_runner::{
-    auto_discover_default_ephpack, detect_left_edge_padlock, draw_rect, ensure_account_profile,
+    auto_discover_default_ephpack, detect_card_padlock, draw_rect, ensure_account_profile,
     ensure_target_container_and_tab, LoadedFeaturePack, NavOutcome,
 };
 use crate::runtime_log::{log_info, log_warn};
@@ -390,10 +390,12 @@ where
             }
 
             // LAYER 2: Strict Zero-Unlock physical guard (`FEAT-SAFE-01`)
+            // Uses the live-verified outside-left padlock probe (`detect_card_padlock`, rc.26/rc.32)
+            // together with conservative inner corner ROI & dimmed-overlay checks.
             let roi = inspect_card_rois(&cell.normalized_128x140)?;
-            let edge_lock = detect_left_edge_padlock(&cur_norm, cell.bounds);
+            let outer_padlock = detect_card_padlock(&cur_norm, cell.bounds);
             if roi.is_locked
-                || edge_lock
+                || outer_padlock
                 || roi.lock_score >= WRITE_MODE_MAX_UNLOCKED_LOCK_SCORE
                 || roi.is_dimmed
             {

@@ -1625,3 +1625,97 @@ class ToolkitProgressModel {
     );
   }
 }
+
+class LockAuditItemModel {
+  final String assetId;
+  final String? displayName;
+  final int shopUnlocked;
+  final int ledgerUnlocked;
+  final int delta;
+
+  const LockAuditItemModel({
+    required this.assetId,
+    required this.displayName,
+    required this.shopUnlocked,
+    required this.ledgerUnlocked,
+    required this.delta,
+  });
+
+  factory LockAuditItemModel.fromJson(Map<String, dynamic> j) {
+    return LockAuditItemModel(
+      assetId: (j['asset_id'] as String?) ?? '',
+      displayName: j['display_name'] as String?,
+      shopUnlocked: (j['shop_unlocked'] as num?)?.toInt() ?? 0,
+      ledgerUnlocked: (j['ledger_unlocked'] as num?)?.toInt() ?? 0,
+      delta: (j['delta'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class InventoryLockAuditResultModel {
+  final String accountProfileId;
+  final String deviceUri;
+  final String containerId;
+  final String assetCategory;
+  final String? ledgerSnapshotId;
+  final int? ledgerCapturedAtMs;
+  final int steps;
+  final int shopUnlockedTotal;
+  final int shopUnknownCount;
+  final int shopLockedSeen;
+  final int ledgerUnlockedTotal;
+  final int ledgerLockedTotal;
+  final bool reachedLockedBlock;
+  final bool orderConsistent;
+  final bool truncated;
+  final List<LockAuditItemModel> items;
+  final bool matches;
+  final int elapsedMs;
+
+  const InventoryLockAuditResultModel({
+    required this.accountProfileId,
+    required this.deviceUri,
+    required this.containerId,
+    required this.assetCategory,
+    required this.ledgerSnapshotId,
+    required this.ledgerCapturedAtMs,
+    required this.steps,
+    required this.shopUnlockedTotal,
+    required this.shopUnknownCount,
+    required this.shopLockedSeen,
+    required this.ledgerUnlockedTotal,
+    required this.ledgerLockedTotal,
+    required this.reachedLockedBlock,
+    required this.orderConsistent,
+    required this.truncated,
+    required this.items,
+    required this.matches,
+    required this.elapsedMs,
+  });
+
+  factory InventoryLockAuditResultModel.fromJson(Map<String, dynamic> j) {
+    return InventoryLockAuditResultModel(
+      accountProfileId: (j['account_profile_id'] as String?) ?? '',
+      deviceUri: (j['device_uri'] as String?) ?? '',
+      containerId: (j['container_id'] as String?) ?? 'inventory',
+      assetCategory: (j['asset_category'] as String?) ?? '',
+      ledgerSnapshotId: j['ledger_snapshot_id'] as String?,
+      ledgerCapturedAtMs: (j['ledger_captured_at_ms'] as num?)?.toInt(),
+      steps: (j['steps'] as num?)?.toInt() ?? 0,
+      shopUnlockedTotal: (j['shop_unlocked_total'] as num?)?.toInt() ?? 0,
+      shopUnknownCount: (j['shop_unknown_count'] as num?)?.toInt() ?? 0,
+      shopLockedSeen: (j['shop_locked_seen'] as num?)?.toInt() ?? 0,
+      ledgerUnlockedTotal: (j['ledger_unlocked_total'] as num?)?.toInt() ?? 0,
+      ledgerLockedTotal: (j['ledger_locked_total'] as num?)?.toInt() ?? 0,
+      reachedLockedBlock: (j['reached_locked_block'] as bool?) ?? false,
+      orderConsistent: (j['order_consistent'] as bool?) ?? false,
+      truncated: (j['truncated'] as bool?) ?? false,
+      items: (j['items'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(LockAuditItemModel.fromJson)
+          .toList(),
+      matches: (j['matches'] as bool?) ?? false,
+      elapsedMs: (j['elapsed_ms'] as num?)?.toInt() ?? 0,
+    );
+  }
+}

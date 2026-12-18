@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 pub const GAME_ID: &str = "game-mementomori";
 pub const ANDROID_PACKAGE_ID: &str = "jp.boi.mementomori.android";
-pub const ANCHOR_PROFILE_SCHEMA_VERSION: u32 = 1;
+pub const ANCHOR_PROFILE_SCHEMA_VERSION: u32 = 2;
 
 /// Hard-blocked rectangular region that automated daily harvest must NEVER tap.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -299,162 +299,164 @@ impl Default for MmAnchorProfile {
 }
 
 impl MmAnchorProfile {
-    /// Initial `1920x1080` 16:9 landscape template for MementoMori Global (`zh-TW`, MuMu 12).
-    /// Marked `calibrated: false` so trial runs default to safe Dry-Run / overlay calibration first.
+    /// Calibrated `1920x1080` 16:9 landscape template for MementoMori Global (`zh-TW`, MuMu 12),
+    /// measured from 10 live MuMu 12 screenshots (Lobby, Adventure, Fast Battle, Gift Box, Friends,
+    /// Guild Hub, Guild Raid, Trials Hub, Fountain of Prayers, Missions).
+    /// Marked `calibrated: false` by default so new setups still confirm via Dry-Run / overlay first.
     pub fn default_global_zh_tw() -> Self {
         let mut anchors = BTreeMap::new();
-        // Bottom navigation bar
+        // Bottom navigation bar (8 tabs across 1920px: 主頁/角色/儲物箱/冒險/試煉/召喚[禁區]/聊天/公會)
         anchors.insert(
             "nav_lobby".into(),
-            LogicalRect::new(85.0, 975.0, 170.0, 90.0),
+            LogicalRect::new(105.0, 975.0, 155.0, 100.0),
         );
         anchors.insert(
             "nav_characters".into(),
-            LogicalRect::new(320.0, 975.0, 170.0, 90.0),
+            LogicalRect::new(330.0, 975.0, 155.0, 100.0),
         );
         anchors.insert(
             "nav_inventory".into(),
-            LogicalRect::new(555.0, 975.0, 170.0, 90.0),
+            LogicalRect::new(555.0, 975.0, 155.0, 100.0),
         );
         anchors.insert(
             "nav_adventure".into(),
-            LogicalRect::new(860.0, 955.0, 200.0, 110.0),
+            LogicalRect::new(780.0, 975.0, 155.0, 100.0),
         );
         anchors.insert(
             "nav_trials".into(),
-            LogicalRect::new(1130.0, 975.0, 170.0, 90.0),
+            LogicalRect::new(1005.0, 975.0, 155.0, 100.0),
         );
         anchors.insert(
             "nav_guild".into(),
-            LogicalRect::new(1365.0, 975.0, 170.0, 90.0),
+            LogicalRect::new(1675.0, 975.0, 160.0, 100.0),
         );
 
-        // Lobby utility buttons
+        // Lobby utility buttons (calibrated on real 01_lobby.png)
         anchors.insert(
             "lobby_missions".into(),
-            LogicalRect::new(1750.0, 200.0, 120.0, 100.0),
+            LogicalRect::new(1600.0, 10.0, 95.0, 75.0),
         );
         anchors.insert(
             "lobby_gift_box".into(),
-            LogicalRect::new(1750.0, 320.0, 120.0, 100.0),
+            LogicalRect::new(1530.0, 815.0, 115.0, 115.0),
         );
         anchors.insert(
             "lobby_friends".into(),
-            LogicalRect::new(1750.0, 440.0, 120.0, 100.0),
+            LogicalRect::new(1780.0, 815.0, 115.0, 115.0),
         );
         anchors.insert(
             "lobby_vip_free".into(),
-            LogicalRect::new(145.0, 125.0, 145.0, 80.0),
+            LogicalRect::new(15.0, 325.0, 145.0, 125.0),
         );
 
-        // Common modal & navigation buttons
+        // Common modal & navigation buttons (calibrated on 03_fast_battle / 04_gift_box / 10_missions)
         anchors.insert(
             "back_button".into(),
-            LogicalRect::new(36.0, 24.0, 130.0, 78.0),
+            LogicalRect::new(24.0, 14.0, 140.0, 58.0),
         );
         anchors.insert(
             "modal_close".into(),
-            LogicalRect::new(1585.0, 110.0, 90.0, 90.0),
+            LogicalRect::new(1765.0, 52.0, 70.0, 70.0),
         );
         anchors.insert(
             "modal_confirm".into(),
-            LogicalRect::new(810.0, 770.0, 300.0, 86.0),
+            LogicalRect::new(986.0, 785.0, 260.0, 80.0),
         );
         anchors.insert(
             "reward_dismiss_tap".into(),
-            LogicalRect::new(910.0, 920.0, 100.0, 56.0),
+            LogicalRect::new(830.0, 922.0, 260.0, 76.0),
         );
 
-        // Adventure (冒險)
+        // Adventure (主線冒險 & 高速戰鬥, calibrated on 02_adventure / 03_fast_battle)
         anchors.insert(
             "adventure_idle_chest".into(),
-            LogicalRect::new(1410.0, 760.0, 180.0, 140.0),
+            LogicalRect::new(680.0, 635.0, 560.0, 180.0),
         );
         anchors.insert(
             "adventure_claim_idle".into(),
-            LogicalRect::new(810.0, 790.0, 300.0, 86.0),
+            LogicalRect::new(830.0, 785.0, 260.0, 80.0),
         );
         anchors.insert(
             "adventure_fast_battle_open".into(),
-            LogicalRect::new(1615.0, 780.0, 195.0, 100.0),
+            LogicalRect::new(1864.0, 835.0, 54.0, 115.0),
         );
         anchors.insert(
             "adventure_fast_battle_execute".into(),
-            LogicalRect::new(810.0, 740.0, 300.0, 86.0),
+            LogicalRect::new(986.0, 785.0, 260.0, 80.0),
         );
         anchors.insert(
             "adventure_fast_battle_price_roi".into(),
-            LogicalRect::new(825.0, 748.0, 270.0, 70.0),
+            LogicalRect::new(995.0, 792.0, 240.0, 66.0),
         );
 
-        // Bulk claim modals
+        // Bulk claim modals (calibrated on 04_gift_box / 05_friends / 10_missions)
         anchors.insert(
             "gift_claim_all".into(),
-            LogicalRect::new(1340.0, 840.0, 260.0, 84.0),
+            LogicalRect::new(1508.0, 830.0, 260.0, 75.0),
         );
         anchors.insert(
             "friends_send_receive_all".into(),
-            LogicalRect::new(1340.0, 840.0, 260.0, 84.0),
+            LogicalRect::new(1558.0, 855.0, 270.0, 80.0),
         );
         anchors.insert(
             "missions_claim_all".into(),
-            LogicalRect::new(1340.0, 840.0, 260.0, 84.0),
+            LogicalRect::new(1525.0, 350.0, 195.0, 65.0),
         );
 
-        // Guild (公會)
+        // Guild (公會資訊 & 公會討伐戰, calibrated on 06_guild_hub / 07_guild_raid)
         anchors.insert(
             "guild_checkin".into(),
-            LogicalRect::new(1535.0, 800.0, 240.0, 86.0),
+            LogicalRect::new(130.0, 260.0, 340.0, 55.0),
         );
         anchors.insert(
             "guild_raid_entry".into(),
-            LogicalRect::new(520.0, 560.0, 320.0, 220.0),
+            LogicalRect::new(968.0, 425.0, 385.0, 500.0),
         );
         anchors.insert(
             "guild_raid_sweep".into(),
-            LogicalRect::new(1280.0, 810.0, 280.0, 86.0),
+            LogicalRect::new(1410.0, 858.0, 238.0, 76.0),
         );
         anchors.insert(
             "guild_raid_price_roi".into(),
-            LogicalRect::new(1295.0, 818.0, 250.0, 70.0),
+            LogicalRect::new(1418.0, 864.0, 220.0, 64.0),
         );
 
-        // Trials (試煉: 祈願之泉 / 無窮之塔 / 競技場)
+        // Trials (試煉: 祈願之泉 / 無窮之塔 / 古競技場, calibrated on 08_trials_hub / 09_fountain)
         anchors.insert(
             "trials_fountain".into(),
-            LogicalRect::new(205.0, 330.0, 320.0, 420.0),
+            LogicalRect::new(550.0, 445.0, 320.0, 95.0),
         );
         anchors.insert(
             "fountain_claim_all".into(),
-            LogicalRect::new(1135.0, 840.0, 240.0, 84.0),
+            LogicalRect::new(1508.0, 855.0, 260.0, 80.0),
         );
         anchors.insert(
             "fountain_dispatch_all".into(),
-            LogicalRect::new(1415.0, 840.0, 240.0, 84.0),
+            LogicalRect::new(1220.0, 855.0, 260.0, 80.0),
         );
         anchors.insert(
             "trials_tower".into(),
-            LogicalRect::new(585.0, 330.0, 320.0, 420.0),
+            LogicalRect::new(1335.0, 635.0, 300.0, 85.0),
         );
         anchors.insert(
             "tower_sweep".into(),
-            LogicalRect::new(1260.0, 820.0, 280.0, 86.0),
+            LogicalRect::new(1508.0, 855.0, 260.0, 80.0),
         );
         anchors.insert(
             "tower_price_roi".into(),
-            LogicalRect::new(1275.0, 828.0, 250.0, 70.0),
+            LogicalRect::new(1516.0, 862.0, 244.0, 66.0),
         );
         anchors.insert(
             "trials_battle_league".into(),
-            LogicalRect::new(965.0, 330.0, 320.0, 420.0),
+            LogicalRect::new(910.0, 595.0, 270.0, 70.0),
         );
         anchors.insert(
             "arena_challenge_open".into(),
-            LogicalRect::new(1320.0, 820.0, 260.0, 86.0),
+            LogicalRect::new(1508.0, 855.0, 260.0, 80.0),
         );
         anchors.insert(
             "arena_opponent_bottom".into(),
-            LogicalRect::new(1320.0, 720.0, 220.0, 78.0),
+            LogicalRect::new(1480.0, 720.0, 220.0, 78.0),
         );
         anchors.insert(
             "arena_battle_skip".into(),
@@ -462,19 +464,29 @@ impl MmAnchorProfile {
         );
         anchors.insert(
             "arena_price_roi".into(),
-            LogicalRect::new(1335.0, 728.0, 190.0, 62.0),
+            LogicalRect::new(1490.0, 728.0, 200.0, 62.0),
         );
 
         let forbidden_zones = vec![
             MmForbiddenZone {
                 id: "gacha_summon".into(),
-                label: "抽卡入口（嚴禁收菜腳本誤觸）".into(),
-                rect: LogicalRect::new(1585.0, 970.0, 185.0, 100.0),
+                label: "底欄・召喚（抽卡禁區，嚴禁誤觸）".into(),
+                rect: LogicalRect::new(1210.0, 965.0, 175.0, 115.0),
+            },
+            MmForbiddenZone {
+                id: "paid_shop_button".into(),
+                label: "主頁・商城（付費商店禁區，嚴禁誤觸）".into(),
+                rect: LogicalRect::new(1415.0, 822.0, 92.0, 104.0),
             },
             MmForbiddenZone {
                 id: "diamond_topup".into(),
-                label: "頂部儲值/鑽石加號（嚴禁誤觸）".into(),
-                rect: LogicalRect::new(1240.0, 10.0, 340.0, 85.0),
+                label: "左上鑽石儲值加號（嚴禁誤觸）".into(),
+                rect: LogicalRect::new(265.0, 102.0, 295.0, 68.0),
+            },
+            MmForbiddenZone {
+                id: "paid_packs_bundle".into(),
+                label: "左上精選組合禮包（付費禁區，嚴禁誤觸）".into(),
+                rect: LogicalRect::new(10.0, 170.0, 160.0, 135.0),
             },
         ];
 
@@ -485,7 +497,7 @@ impl MmAnchorProfile {
             world_id: None,
             calibrated: false,
             calibration_note:
-                "預設 1920x1080 橫屏模板（尚未在實機 MuMu 12 上標定）；請先執行 Dry-Run / 截屏診斷並核對錨點框後再啟用實機點擊。"
+                "已依實機 MuMu 12 (1920x1080 繁中) 10 張截圖校準主頁/冒險/高速戰鬥/禮物/好友/公會/討伐/試煉/祈願之泉/任務錨點與 4 大禁區；建議先執行截屏疊圖複核後點「標記已標定」。"
                     .into(),
             anchors,
             forbidden_zones,
@@ -514,16 +526,21 @@ impl MmAnchorProfile {
         self.anchors.insert(key.into(), clamped);
     }
 
-    /// Fills in any missing default keys after loading an older user JSON file.
+    /// Fills in any missing default keys after loading an older user JSON file,
+    /// and auto-migrates uncalibrated v1 placeholder profiles to calibrated v2 real-device defaults.
     pub fn merge_missing_defaults(&mut self) {
         let defaults = Self::default_global_zh_tw();
+        if self.schema_version < ANCHOR_PROFILE_SCHEMA_VERSION && !self.calibrated {
+            *self = defaults;
+            return;
+        }
         for (k, v) in defaults.anchors {
             self.anchors.entry(k).or_insert(v);
         }
         if self.forbidden_zones.is_empty() {
             self.forbidden_zones = defaults.forbidden_zones;
         }
-        if self.schema_version == 0 {
+        if self.schema_version < ANCHOR_PROFILE_SCHEMA_VERSION {
             self.schema_version = ANCHOR_PROFILE_SCHEMA_VERSION;
         }
     }
@@ -777,72 +794,184 @@ pub fn shortest_mm_nav_path(start: MmScreenState, goal: MmScreenState) -> Option
     Some(path)
 }
 
+/// Computes the fraction of warm-glowing pixels (`R > B + 15 && luma > 70`) in `rect`,
+/// which cleanly isolates the active highlighted bottom-navigation tab in MementoMori.
+fn nav_slot_warm_glow_ratio(rgba: &[u8], width: u32, height: u32, rect: LogicalRect) -> f32 {
+    if width == 0 || height == 0 || rgba.len() < (width as usize) * (height as usize) * 4 {
+        return 0.0;
+    }
+    let sx = width as f64 / LOGICAL_WIDTH as f64;
+    let sy = height as f64 / LOGICAL_HEIGHT as f64;
+    let x0 = ((rect.x as f64) * sx).floor().clamp(0.0, width as f64) as u32;
+    let y0 = ((rect.y as f64) * sy).floor().clamp(0.0, height as f64) as u32;
+    let x1 = (((rect.x + rect.width) as f64) * sx)
+        .ceil()
+        .clamp(0.0, width as f64) as u32;
+    let y1 = (((rect.y + rect.height) as f64) * sy)
+        .ceil()
+        .clamp(0.0, height as f64) as u32;
+    if x1 <= x0 || y1 <= y0 {
+        return 0.0;
+    }
+    let mut total = 0u32;
+    let mut warm = 0u32;
+    for y in y0..y1 {
+        let row = (y as usize) * (width as usize) * 4;
+        for x in x0..x1 {
+            let idx = row + (x as usize) * 4;
+            let r = rgba[idx];
+            let g = rgba[idx + 1];
+            let b = rgba[idx + 2];
+            let luma = 0.299 * (r as f32) + 0.587 * (g as f32) + 0.114 * (b as f32);
+            total += 1;
+            if r > b.saturating_add(15) && luma > 70.0 {
+                warm += 1;
+            }
+        }
+    }
+    if total == 0 {
+        0.0
+    } else {
+        warm as f32 / total as f32
+    }
+}
+
 /// Performs read-only visual inspection on a canonical `1920x1080` (or proportional 16:9) RGBA frame:
-/// detects bottom navigation bar presence, modal dimming, red notification badges across all anchors,
-/// and produces colored debug overlays (including forbidden-zone outlines).
+/// detects bottom navigation bar presence, modal dimming, warm-glow active hub & sub-screen state,
+/// red notification badges across all anchors, and produces colored debug overlays.
 pub fn inspect_mm_frame(
     rgba: &[u8],
     width: u32,
     height: u32,
     profile: &MmAnchorProfile,
 ) -> MmFrameDiagnostic {
-    // Check bottom navigation strip (x 80..1800, y 965..1068) texture & visibility
+    // Check bottom navigation strip (x 80..1840, y 975..1075) texture & visibility
     let nav_strip = sample_region_color_stats(
         rgba,
         width,
         height,
-        LogicalRect::new(80.0, 965.0, 1720.0, 103.0),
+        LogicalRect::new(80.0, 975.0, 1760.0, 100.0),
     );
-    // Check top-left/top-right perimeter darkness (dimmed backdrop indicates an open modal/popup)
+    // Outer left/right margins (dimmed on center dialogs & full-screen ivory modals)
     let left_margin = sample_region_color_stats(
         rgba,
         width,
         height,
-        LogicalRect::new(15.0, 180.0, 110.0, 620.0),
+        LogicalRect::new(0.0, 200.0, 48.0, 620.0),
     );
     let right_margin = sample_region_color_stats(
         rgba,
         width,
         height,
-        LogicalRect::new(1795.0, 180.0, 110.0, 620.0),
+        LogicalRect::new(1872.0, 200.0, 48.0, 620.0),
     );
     let center_panel = sample_region_color_stats(
         rgba,
         width,
         height,
-        LogicalRect::new(420.0, 220.0, 1080.0, 620.0),
+        LogicalRect::new(560.0, 220.0, 800.0, 600.0),
+    );
+    let modal_top_header = sample_region_color_stats(
+        rgba,
+        width,
+        height,
+        LogicalRect::new(720.0, 45.0, 480.0, 60.0),
     );
 
-    let bottom_nav_visible =
-        nav_strip.pixel_count > 0 && nav_strip.luma_std >= 14.0 && nav_strip.mean_luma >= 22.0;
-    let modal_backdrop_dark = left_margin.dark_ratio >= 0.65
-        && right_margin.dark_ratio >= 0.65
-        && center_panel.mean_luma > left_margin.mean_luma + 28.0;
+    // Real MuMu 12 dark-ink bottom nav strip averages luma ~65..74 with std ~55;
+    // full-screen ivory modals cover y=975..1075 with bright parchment (luma ~165),
+    // and dimmed center popups darken the bottom nav below luma ~45.
+    let full_ivory_modal = nav_strip.mean_luma >= 115.0
+        && modal_top_header.mean_luma >= 205.0
+        && left_margin.mean_luma <= 135.0;
+    let center_dimmed_modal = center_panel.mean_luma > left_margin.mean_luma + 45.0
+        && ((left_margin.dark_ratio >= 0.55 && right_margin.dark_ratio >= 0.55)
+            || (nav_strip.mean_luma < 48.0 && left_margin.mean_luma < 95.0));
 
-    // Conservative screen-state heuristic (refined further once real MuMu 12 calibration frames arrive)
-    let screen_state = if modal_backdrop_dark {
+    let modal_backdrop_dark = full_ivory_modal || center_dimmed_modal;
+    let bottom_nav_visible = !modal_backdrop_dark
+        && nav_strip.pixel_count > 0
+        && nav_strip.luma_std >= 14.0
+        && (22.0..115.0).contains(&nav_strip.mean_luma);
+
+    let screen_state = if full_ivory_modal {
+        // Distinguish Missions (left watercolor art panel x=140..660 has richer color & lower luma
+        // than Gift Box's uniform bright list rows) vs Gift Box.
+        let left_art = sample_region_color_stats(
+            rgba,
+            width,
+            height,
+            LogicalRect::new(140.0, 240.0, 500.0, 520.0),
+        );
+        let close_x_area = sample_region_color_stats(
+            rgba,
+            width,
+            height,
+            LogicalRect::new(1765.0, 52.0, 70.0, 70.0),
+        );
+        if left_art.mean_saturation >= 0.16 && close_x_area.mean_luma >= 210.0 {
+            MmScreenState::MissionsModal
+        } else {
+            MmScreenState::GiftBoxModal
+        }
+    } else if center_dimmed_modal {
         MmScreenState::RewardOrNoticePopup
     } else if bottom_nav_visible {
-        // Distinguish active bottom-nav hub by whichever nav slot is brightest/most saturated
-        let hub_candidates = [
-            ("nav_lobby", MmScreenState::Lobby),
-            ("nav_adventure", MmScreenState::Adventure),
-            ("nav_trials", MmScreenState::TrialsHub),
-            ("nav_guild", MmScreenState::GuildHub),
+        // Calibrated warm-glow detection on the 4 main hub bottom-nav slots.
+        // On real MuMu 12 frames: active Lobby=0.31, Adventure=0.44, Trials=0.58, Guild=0.34;
+        // inactive slots stay <=0.07 (Lobby/Adv/Guild) or <=0.21 (Trials).
+        let lobby_glow = profile
+            .anchors
+            .get("nav_lobby")
+            .map(|r| nav_slot_warm_glow_ratio(rgba, width, height, *r))
+            .unwrap_or(0.0);
+        let adv_glow = profile
+            .anchors
+            .get("nav_adventure")
+            .map(|r| nav_slot_warm_glow_ratio(rgba, width, height, *r))
+            .unwrap_or(0.0);
+        let trials_glow = profile
+            .anchors
+            .get("nav_trials")
+            .map(|r| nav_slot_warm_glow_ratio(rgba, width, height, *r))
+            .unwrap_or(0.0);
+        let guild_glow = profile
+            .anchors
+            .get("nav_guild")
+            .map(|r| nav_slot_warm_glow_ratio(rgba, width, height, *r))
+            .unwrap_or(0.0);
+
+        // Excess glow above each slot's calibrated resting baseline
+        let candidates = [
+            (lobby_glow - 0.14, MmScreenState::Lobby),
+            (adv_glow - 0.18, MmScreenState::Adventure),
+            (trials_glow - 0.30, MmScreenState::TrialsHub),
+            (guild_glow - 0.14, MmScreenState::GuildHub),
         ];
-        let mut best_hub = MmScreenState::Lobby;
-        let mut best_score = -1.0f32;
-        for (key, state) in hub_candidates {
-            if let Some(rect) = profile.anchors.get(key) {
-                let st = sample_region_color_stats(rgba, width, height, *rect);
-                let score = st.mean_luma + st.mean_saturation * 90.0 + st.bright_ratio * 80.0;
-                if score > best_score {
-                    best_score = score;
-                    best_hub = state;
-                }
+        let best = candidates
+            .iter()
+            .copied()
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap_or((-1.0, MmScreenState::Lobby));
+
+        if best.0 > 0.04 {
+            best.1
+        } else {
+            // Sub-screens with bottom nav visible (Friends / Guild Raid / Fountain of Prayers)
+            let left_half = sample_region_color_stats(
+                rgba,
+                width,
+                height,
+                LogicalRect::new(40.0, 220.0, 560.0, 580.0),
+            );
+            if left_margin.mean_luma >= 225.0 && right_margin.mean_luma >= 225.0 {
+                MmScreenState::FriendsModal
+            } else if left_half.mean_b >= left_half.mean_r - 2.0 && left_half.mean_luma >= 145.0 {
+                MmScreenState::FountainOfPrayers
+            } else {
+                MmScreenState::GuildRaid
             }
         }
-        best_hub
     } else {
         MmScreenState::Unknown
     };

@@ -3639,6 +3639,7 @@ pub(crate) fn escape_csv(raw: &str) -> String {
 
 /// Detects the crisp white padlock (`🔒`) sitting along the mid-left edge of a real FGO CN card
 /// (`x ∈ [card.x - 9%..card.x + 7%]`, `y ∈ [card.y + 35%..card.y + 56%]`).
+#[cfg(test)]
 pub(crate) fn detect_left_edge_padlock(frame: &RgbaFrame, card: LogicalRect) -> bool {
     let x0 = (card.x - card.width * 0.09).max(0.0).round() as u32;
     let x1 = ((card.x + card.width * 0.07).round() as u32).min(frame.width);

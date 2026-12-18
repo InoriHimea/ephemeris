@@ -15,7 +15,7 @@ class AssetGalleryPage extends StatefulWidget {
 }
 
 class _AssetGalleryPageState extends State<AssetGalleryPage> {
-  String _viewMode = 'gallery'; // 'gallery' | 'duplicates'
+  String _viewMode = 'gallery'; // 'gallery' | 'duplicates' | 'lock_audit'
   String _query = '';
   String _categoryFilter = 'all';
   bool _ownedOnly = false;
@@ -27,11 +27,18 @@ class _AssetGalleryPageState extends State<AssetGalleryPage> {
   String _lockContainer = 'inventory';
   String _lockCategory = 'servant';
 
+  // Read-only Return Shop lock-audit controls (`inventory.lock_audit`)
+  String _auditCategory = 'craft_essence'; // 'craft_essence' | 'command_code'
+  int _auditMaxSteps = 80;
+
   @override
   Widget build(BuildContext context) {
     final daemon = widget.daemon;
     if (_viewMode == 'duplicates') {
       return _buildDuplicatesView(context, daemon);
+    }
+    if (_viewMode == 'lock_audit') {
+      return _buildLockAuditView(context, daemon);
     }
     return _buildGalleryView(context, daemon);
   }
@@ -53,6 +60,11 @@ class _AssetGalleryPageState extends State<AssetGalleryPage> {
                 ? '重复统计 & 加锁 (异常 ${daemon.duplicateStats!.anomalyBelowTargetCount})'
                 : '重复统计 & 加锁',
           ),
+        ),
+        const ButtonSegment(
+          value: 'lock_audit',
+          icon: Icon(Icons.fact_check_outlined, size: 16),
+          label: Text('锁定态比对'),
         ),
       ],
       selected: {_viewMode},
@@ -601,6 +613,279 @@ class _AssetGalleryPageState extends State<AssetGalleryPage> {
                     },
                   ),
           ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildLockAuditView(BuildContext context, DaemonService daemon) {
+    final deviceUri = daemon.selectedDeviceUri ??
+        (daemon.devices.isNotEmpty ? daemon.devices.first.deviceUri : null);
+    final res = daemon.lastLockAuditResult;
+
+    return Padding(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                '灵基变还只读锁定态比对',
+                style: Theme.of(context).textTheme.headlineSmall,
+              ),
+              _buildViewModeHeader(context, daemon),
+              if (daemon.lockAuditBusy)
+                const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: Colors.blue.shade50,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: Colors.blue.shade200),
+            ),
+            child: const Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(Icons.verified_user_outlined,
+                    size: 18, color: Colors.blue),
+                SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '只读安全约束：请先在模拟器中手动进入「商店 → 灵基变还」并切到对应页签（概念礼装 / 指令纹章）。'
+                    '审计过程仅拖动列表计算位移，绝不点击任何卡片、「决定」、「统一锁定」或「统一标记」，也不改写本地账本。',
+                    style: TextStyle(fontSize: 12.5, height: 1.4),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Wrap(
+                spacing: 12,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Chip(
+                    avatar: const Icon(Icons.devices, size: 16),
+                    label: Text('目标设备：${deviceUri ?? "未连接"}'),
+                  ),
+                  DropdownButton<String>(
+                    value: _auditCategory,
+                    items: const [
+                      DropdownMenuItem(
+                        value: 'craft_essence',
+                        child: Text('概念礼装（灵基变还）'),
+                      ),
+                      DropdownMenuItem(
+                        value: 'command_code',
+                        child: Text('指令纹章（灵基变还）'),
+                      ),
+                    ],
+                    onChanged: daemon.lockAuditBusy
+                        ? null
+                        : (v) {
+                            if (v != null) setState(() => _auditCategory = v);
+                          },
+                  ),
+                  DropdownButton<int>(
+                    value: _auditMaxSteps,
+                    items: const [
+                      DropdownMenuItem(value: 40, child: Text('上限 40 步')),
+                      DropdownMenuItem(value: 80, child: Text('上限 80 步')),
+                      DropdownMenuItem(value: 140, child: Text('上限 140 步')),
+                    ],
+                    onChanged: daemon.lockAuditBusy
+                        ? null
+                        : (v) {
+                            if (v != null) setState(() => _auditMaxSteps = v);
+                          },
+                  ),
+                  FilledButton.icon(
+                    onPressed: (daemon.connected &&
+                            !daemon.lockAuditBusy &&
+                            deviceUri != null)
+                        ? () => daemon.runInventoryLockAudit(
+                              deviceUri: deviceUri,
+                              assetCategory: _auditCategory,
+                              maxSteps: _auditMaxSteps,
+                            )
+                        : null,
+                    icon: const Icon(Icons.fact_check_outlined, size: 18),
+                    label: Text(
+                      daemon.lockAuditBusy ? '只读比对中...' : '开始只读锁定比对',
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          if (res == null)
+            const Expanded(
+              child: Center(
+                child: Text(
+                  '尚未执行锁定态比对。请在模拟器打开「灵基变还」对应页签后点击上方「开始只读锁定比对」。',
+                  style: TextStyle(color: Colors.blueGrey),
+                ),
+              ),
+            )
+          else ...[
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: res.matches
+                    ? Colors.green.shade50
+                    : Colors.orange.shade50,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(
+                  color: res.matches
+                      ? Colors.green.shade300
+                      : Colors.orange.shade300,
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(
+                        res.matches
+                            ? Icons.check_circle
+                            : Icons.warning_amber_rounded,
+                        color: res.matches
+                            ? Colors.green.shade700
+                            : Colors.orange.shade800,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          res.matches
+                              ? '完全一致 (matches=true) · ${res.assetCategory == "command_code" ? "指令纹章" : "概念礼装"} 账本与变还页 100% 吻合'
+                              : '存在差异或未完结 · 差异项 ${res.items.length} 条 · 未识别 ${res.shopUnknownCount}',
+                          style: TextStyle(
+                            fontWeight: FontWeight.w600,
+                            color: res.matches
+                                ? Colors.green.shade900
+                                : Colors.orange.shade900,
+                          ),
+                        ),
+                      ),
+                      Text(
+                        '${(res.elapsedMs / 1000.0).toStringAsFixed(1)}s',
+                        style: const TextStyle(
+                            fontSize: 12, color: Colors.black54),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      Chip(
+                        label: Text(
+                          '变还页未锁：${res.shopUnlockedTotal} / 账本未锁：${res.ledgerUnlockedTotal}',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      ),
+                      Chip(
+                        label: Text(
+                          '账本已锁：${res.ledgerLockedTotal} · 变还页遇锁停止：${res.shopLockedSeen}',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      ),
+                      Chip(
+                        label: Text(
+                          '滑动 ${res.steps} 步 · 未识别 ${res.shopUnknownCount}',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      ),
+                      Chip(
+                        backgroundColor: res.reachedLockedBlock
+                            ? Colors.green.shade100
+                            : Colors.orange.shade100,
+                        label: Text(
+                          '触及锁定区：${res.reachedLockedBlock ? "是" : "否"} · 排序一致：${res.orderConsistent ? "是" : "否"}${res.truncated ? " · 已截断" : ""}',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 10),
+            Expanded(
+              child: res.items.isEmpty
+                  ? Center(
+                      child: Text(
+                        res.matches
+                            ? '零差异！变还页未锁卡牌与账本逐 asset_id 完全一致。'
+                            : '无逐项差异条目（请查看上方未识别数或截断状态）。',
+                        style: TextStyle(
+                          color: res.matches
+                              ? Colors.green.shade800
+                              : Colors.orange.shade800,
+                        ),
+                      ),
+                    )
+                  : ListView.separated(
+                      itemCount: res.items.length,
+                      separatorBuilder: (_, __) => const Divider(height: 1),
+                      itemBuilder: (context, index) {
+                        final it = res.items[index];
+                        final deltaColor = it.delta < 0
+                            ? Colors.red.shade700
+                            : Colors.orange.shade800;
+                        final deltaHint = it.delta < 0
+                            ? '账本偏少 ${-it.delta}（可能误判为已锁）'
+                            : '账本偏多 +${it.delta}（可能误判为未锁）';
+                        return ListTile(
+                          dense: true,
+                          title: Text(
+                            '${it.displayName ?? it.assetId} (${it.assetId})',
+                            style: const TextStyle(fontWeight: FontWeight.w500),
+                          ),
+                          subtitle: Text(
+                            '变还页未锁 ${it.shopUnlocked} · 账本未锁 ${it.ledgerUnlocked}',
+                          ),
+                          trailing: Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 4),
+                            decoration: BoxDecoration(
+                              color: deltaColor.withValues(alpha: 0.12),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Text(
+                              deltaHint,
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: deltaColor,
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+            ),
+          ],
         ],
       ),
     );
