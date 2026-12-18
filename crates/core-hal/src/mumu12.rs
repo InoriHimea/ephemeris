@@ -81,9 +81,13 @@ pub struct MuMu12Driver {
     adb_fallback_port: u16,
     prefer_adb_input: AtomicBool,
     /// Set when the wanted app runs on a non-default virtual display (MuMu 12 app windows). In
-    /// that case `nemu_ipc` display `0` would only show the launcher, so capture and input are
-    /// redirected to this display over ADB (`screencap -d <physical>` / `input -d <logical>`).
+    /// that case `nemu_ipc` display `0` would only show the launcher, so capture is redirected to
+    /// a `nemu_ipc` session opened on that display (falling back to `adb screencap -d`), and input
+    /// goes through `adb input -d <logical>`, because nemu touch injection only reaches display 0.
     app_display: Option<AppDisplayTarget>,
+    /// Resolved ADB serial for this instance (`127.0.0.1:<port>` or `emulator-<n>`), cached after
+    /// the first lookup so per-frame / per-tap calls do not each spawn `adb devices -l` (~180 ms).
+    adb_serial: std::sync::Mutex<Option<String>>,
     #[cfg(target_os = "windows")]
     ipc_handle: std::sync::Mutex<Option<windows_impl::NemuSession>>,
 }
@@ -116,6 +120,7 @@ impl MuMu12Driver {
                     MUMU_GLOBAL_PREFER_ADB_INPUT.load(Ordering::Relaxed),
                 ),
                 app_display: None,
+                adb_serial: std::sync::Mutex::new(None),
                 ipc_handle: std::sync::Mutex::new(Some(ipc)),
             })
         }
@@ -141,6 +146,29 @@ impl MuMu12Driver {
             Ok(None) => return (self, AppDisplayBinding::MainDisplay),
             Err(e) => return (self, AppDisplayBinding::Failed(e.to_string())),
         };
+        // Preferred capture channel: a `nemu_ipc` session on the app's display. Measured on
+        // MuMu 12: `nemu_capture_display` ~15 ms/frame versus `adb screencap -d` 1.2-3.3 s.
+        // The nemu `display_id` is the same numbering as the Android logical display id, but not
+        // every display is served by nemu, so the session is validated with a real capture.
+        // Driver state is only changed once a working channel is confirmed, so every `Failed`
+        // return leaves the driver exactly as it was (display 0).
+        let nemu = open_nemu_session_for_display(&self.config, target.display_id)
+            .filter(|session| session.capture_rgba().is_ok())
+            .and_then(|session| {
+                ViewportCalibrator::from_resolution(PhysicalSize::new(
+                    session.width,
+                    session.height,
+                ))
+                .ok()
+                .map(|(viewport, _)| (session, viewport))
+            });
+        if let Some((session, viewport)) = nemu {
+            self.viewport = viewport;
+            self.commit_app_display(target.clone(), Some(session));
+            return (self, AppDisplayBinding::Bound(target));
+        }
+        // Fallback: capture the display over ADB; probe once so a dead display is reported now
+        // instead of on every frame.
         let frame = match crate::android_direct::AndroidDirectDriver::adb_screencap_rgba_display(
             None,
             &serial,
@@ -156,7 +184,7 @@ impl MuMu12Driver {
                         "capture of display {} failed: {e}",
                         target.display_id
                     )),
-                )
+                );
             }
         };
         match ViewportCalibrator::from_resolution(PhysicalSize::new(frame.width, frame.height)) {
@@ -168,10 +196,34 @@ impl MuMu12Driver {
                 )
             }
         }
+        self.commit_app_display(target.clone(), None);
+        (self, AppDisplayBinding::Bound(target))
+    }
+
+    /// Switches the driver to `target`: ADB input with `-d`, and capture through `session` (a
+    /// `nemu_ipc` session opened on that display) or, when `None`, through `adb screencap -d`.
+    /// The previous display-0 nemu session is dropped so it can never serve the bound display.
+    fn commit_app_display(&mut self, target: AppDisplayTarget, session: Option<NemuSessionHandle>) {
         // `nemu_ipc` input only reaches display 0: force ADB `input -d` for this driver instance.
         self.prefer_adb_input.store(true, Ordering::Relaxed);
-        self.app_display = Some(target.clone());
-        (self, AppDisplayBinding::Bound(target))
+        self.app_display = Some(target);
+        #[cfg(target_os = "windows")]
+        {
+            *self.ipc_handle.lock().unwrap_or_else(|e| e.into_inner()) = session;
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = session;
+    }
+
+    /// Capture channel currently used for a bound virtual display.
+    pub(crate) fn app_display_capture_channel(&self) -> &'static str {
+        #[cfg(target_os = "windows")]
+        {
+            if self.ipc_handle.lock().map(|g| g.is_some()).unwrap_or(false) {
+                return "nemu_ipc";
+            }
+        }
+        "adb_screencap"
     }
 
     /// Android display id (`input -d`) the driver is bound to, when redirected.
@@ -187,6 +239,24 @@ impl MuMu12Driver {
     }
 
     async fn resolve_mumu_adb_serial(&self) -> Result<String, HalError> {
+        if let Some(cached) = self.adb_serial.lock().ok().and_then(|c| c.clone()) {
+            return Ok(cached);
+        }
+        let serial = self.lookup_mumu_adb_serial().await?;
+        if let Ok(mut slot) = self.adb_serial.lock() {
+            *slot = Some(serial.clone());
+        }
+        Ok(serial)
+    }
+
+    /// Drops the cached ADB serial so the next call re-runs `adb devices -l`.
+    fn invalidate_adb_serial(&self) {
+        if let Ok(mut slot) = self.adb_serial.lock() {
+            *slot = None;
+        }
+    }
+
+    async fn lookup_mumu_adb_serial(&self) -> Result<String, HalError> {
         let tcp_serial = format!("127.0.0.1:{}", self.adb_fallback_port);
         let emu_serial = format!("emulator-{}", 5554 + self.config.instance_index * 2);
 
@@ -244,9 +314,12 @@ impl MuMu12Driver {
             duration_ms.max(80).to_string(),
         ]);
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        crate::android_direct::run_adb_command(None, &refs, Duration::from_secs(10))
-            .await
-            .map(|_| ())
+        let result =
+            crate::android_direct::run_adb_command(None, &refs, Duration::from_secs(10)).await;
+        if result.is_err() {
+            self.invalidate_adb_serial();
+        }
+        result.map(|_| ())
     }
 
     async fn adb_tap_physical(&self, x: i32, y: i32) -> Result<(), HalError> {
@@ -258,9 +331,12 @@ impl MuMu12Driver {
         args.extend(self.input_display_args());
         args.extend(["tap".to_owned(), x.to_string(), y.to_string()]);
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        crate::android_direct::run_adb_command(None, &refs, Duration::from_secs(10))
-            .await
-            .map(|_| ())
+        let result =
+            crate::android_direct::run_adb_command(None, &refs, Duration::from_secs(10)).await;
+        if result.is_err() {
+            self.invalidate_adb_serial();
+        }
+        result.map(|_| ())
     }
 
     /// Long-press drag along `waypoints` on the bound virtual display using one on-device shell
@@ -345,9 +421,35 @@ impl MuMu12Driver {
 #[async_trait]
 impl DeviceDriver for MuMu12Driver {
     async fn capture_rgba_frame(&self) -> Result<RgbaFrame, HalError> {
-        // App on a virtual display: `nemu_capture_display(0)` would only return the launcher, so
-        // capture that display directly over ADB (`screencap -d <physical id>`).
+        // App on a virtual display: display 0 would only show the launcher. Capture the app's
+        // display through the `nemu_ipc` session bound to it (fast), and only if that session is
+        // unavailable fall back to `adb screencap -d <physical id>` for every frame.
         if let Some(display) = self.app_display.as_ref() {
+            #[cfg(target_os = "windows")]
+            {
+                let mut last_err = None;
+                for attempt in 0..3u32 {
+                    if attempt > 0 {
+                        tokio::time::sleep(Duration::from_millis(30 * u64::from(attempt))).await;
+                    }
+                    let res = self
+                        .ipc_handle
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|s| s.capture_rgba()));
+                    match res {
+                        Some(Ok(frame)) => return Ok(frame),
+                        Some(Err(e)) => last_err = Some(e),
+                        None => break,
+                    }
+                }
+                if last_err.is_some() {
+                    tracing::warn!(
+                        "mumu12: capture on display {} via nemu_ipc failed; falling back to adb screencap for this frame",
+                        display.display_id
+                    );
+                }
+            }
             let serial = self.resolve_mumu_adb_serial().await?;
             return crate::android_direct::AndroidDirectDriver::adb_screencap_rgba_display(
                 None,
@@ -933,6 +1035,58 @@ impl DeviceEnumerator for MuMu12Enumerator {
             .map(|m| MuMu12Driver::build_device_info(m.index, m.width, m.height, m.is_running))
             .collect())
     }
+}
+
+#[cfg(target_os = "windows")]
+type NemuSessionHandle = windows_impl::NemuSession;
+#[cfg(not(target_os = "windows"))]
+type NemuSessionHandle = NemuSessionStub;
+
+/// Opens a `nemu_ipc` session bound to `display_id` (same numbering as the Android logical
+/// display id). Returns `None` when nemu cannot serve that display (e.g. the display is not
+/// backed by a nemu renderer, or on non-Windows hosts); callers then fall back to ADB.
+#[cfg(target_os = "windows")]
+fn open_nemu_session_for_display(
+    config: &MuMu12Config,
+    display_id: i32,
+) -> Option<NemuSessionHandle> {
+    let mut cfg = config.clone();
+    cfg.display_id = display_id;
+    match windows_impl::NemuSession::open(&cfg) {
+        Ok(session) => Some(session),
+        Err(e) => {
+            tracing::info!(
+                "mumu12: nemu_ipc cannot serve display {display_id} ({e}); using adb screencap"
+            );
+            None
+        }
+    }
+}
+
+/// Placeholder so the display-binding logic type-checks on hosts without `nemu_ipc`.
+#[cfg(not(target_os = "windows"))]
+#[allow(dead_code)]
+struct NemuSessionStub {
+    width: u32,
+    height: u32,
+}
+
+#[cfg(not(target_os = "windows"))]
+impl NemuSessionStub {
+    fn capture_rgba(&self) -> Result<RgbaFrame, HalError> {
+        let _ = (self.width, self.height);
+        Err(HalError::DriverUnavailable(
+            "MuMu 12 nemu_ipc is only available on Windows".into(),
+        ))
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn open_nemu_session_for_display(
+    _config: &MuMu12Config,
+    _display_id: i32,
+) -> Option<NemuSessionHandle> {
+    None
 }
 
 #[cfg(target_os = "windows")]
