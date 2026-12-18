@@ -50,6 +50,11 @@
 
 - [ ] **OPEN-01** **灵基变还礼装页头标称 `841/1000` vs 实数/账本 `846`（差 5 张）**：已证实账本 846 与灵基变还整页实数 846 完全一致，差 5 张疑似游戏页头计数口径（如装备中/特定礼装），待有空核实。
 - [ ] **OPEN-02** **`ce:9404470` 历史锁定态差异复核**：早期 `rc.21`/`rc.23` 快照受旧挂锁探针影响，待统一重扫后顺带确认。
+- [ ] **AOCI-01** **AOCI 认知层骨架已入库，但 baseline 滞后且尚无 Entry（2026-12-18）**：
+  - 现状：`AGENTS.md`、`aoci.txt`、`aoci.meta.txt`、`aoci.code.txt`（仅表头，0 个 Entry）、`.aoci/{config,baseline}.json`、`.gitattributes`（`* text=auto eol=lf`）作为 chore 提交，不涉及功能变更，故未 bump 版本、未打 tag。
+  - 滞后：`baseline.json` 建于 2026-12-15（118 个文件），拉取上游后 33 个文件指纹漂移、30 个已跟踪文件（含 `toolkit.rs`、`fgo_v2.rs`、5 个 V2 插件等）未入 baseline。
+  - 待办：需要完整索引时，按 AOCI Guide 走 `aoci_rules` → `aoci_maintain`/bootstrap 补写 Entry 并对齐 baseline；不要手改 baseline 或套模板生成语义。
+  - 复验：`aoci_maintain` 返回 aligned，且 `aoci.code.txt` Entry 数覆盖 managed scope。
 - [ ] **CLEAN-01** **本机调试临时文件清理（删除前需本人确认）**：`~/.ephemeris/_shop_dbg*`、桌面 `ephemeris-ci-rc28-test`、已停临时测试端点 `ephemeris-rc28..32-test`。
 
 ---

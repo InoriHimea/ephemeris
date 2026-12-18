@@ -1,0 +1,783 @@
+{
+  "version": 1,
+  "created_at": "2026-12-15T15:12:00Z",
+  "updated_at": "2026-12-15T15:12:00Z",
+  "files": {
+    ".gitattributes": {
+      "role": "index",
+      "sha256": "21fa16a2122e2b0360b47502c577428b645437e08e9e87ffba661f84853cb476",
+      "size": 291,
+      "normalized_sha256": "21fa16a2122e2b0360b47502c577428b645437e08e9e87ffba661f84853cb476"
+    },
+    ".github/workflows/asset-fgo-cn-daily.yml": {
+      "role": "index",
+      "sha256": "c04105d828ec6ec69934d754617669bda5fb9755d673fd80e296a50afc0365d2",
+      "size": 4860,
+      "normalized_sha256": "2a84fdcaa7f9ea55925909c69c72ddc565f10b110b2618a4c9e9c601d81c6d99"
+    },
+    ".github/workflows/ci-linux-core.yml": {
+      "role": "index",
+      "sha256": "048982f3b516bd21dcffdcdaa25324d354fd2826220a9cdc2327af47c2077eb0",
+      "size": 1048,
+      "normalized_sha256": "608f1ef15532253dbfc1b6f811872ab001b52dc371e1f0b140b0bc857d57d32a"
+    },
+    ".github/workflows/ci-windows-build.yml": {
+      "role": "index",
+      "sha256": "bc27a5e3493eea7a756e776e73c7e0d19b1671f7e1a412f221216fa67b7e9a48",
+      "size": 9182,
+      "normalized_sha256": "13fc59715a2d2dd21123438e7be4f14586f866c808340f2469d9fa60823e8a6b"
+    },
+    ".gitignore": {
+      "role": "index",
+      "sha256": "4556330f02b56319827d7f5c96542b0c68aa38e19b55e7328545d31a537ab16e",
+      "size": 968,
+      "normalized_sha256": "d4b82fa09892154d62d15cb6964439d75af3dd27ae9147419f082421f8cdf427"
+    },
+    "AGENTS.md": {
+      "role": "index",
+      "sha256": "9b4a35e9eddfafb6e0c2609b74ba8bd41a33efd295ee0b745699dea1dbbdffda",
+      "size": 18056,
+      "normalized_sha256": "9b4a35e9eddfafb6e0c2609b74ba8bd41a33efd295ee0b745699dea1dbbdffda"
+    },
+    "CHANGELOG.md": {
+      "role": "index",
+      "sha256": "00c47ada99a4b91ed8285cc4d1775ebfcee2edcb75b8e76b766b1e5b0c3ef9f8",
+      "size": 32058,
+      "normalized_sha256": "00c47ada99a4b91ed8285cc4d1775ebfcee2edcb75b8e76b766b1e5b0c3ef9f8"
+    },
+    "Cargo.lock": {
+      "role": "observe",
+      "sha256": "3f2a3e0a4eec99f5676a2a6018970f2410370448cf69a31823d70272f858419e",
+      "size": 81820,
+      "normalized_sha256": "3f2a3e0a4eec99f5676a2a6018970f2410370448cf69a31823d70272f858419e"
+    },
+    "Cargo.toml": {
+      "role": "index",
+      "sha256": "22d139a4e665f9d1c7c27d22375b00cad5e079d11fccf70ce705fbb98872a694",
+      "size": 2481,
+      "normalized_sha256": "22d139a4e665f9d1c7c27d22375b00cad5e079d11fccf70ce705fbb98872a694"
+    },
+    "LICENSE": {
+      "role": "index",
+      "sha256": "e0eedba615d5cd1b986afb6c5b3a4b1ae33713e7e9dc74d19daec5e3221f9d2e",
+      "size": 35184,
+      "normalized_sha256": "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0"
+    },
+    "README.md": {
+      "role": "index",
+      "sha256": "035e61551a50f30e8ca86a031766fd516c5c7f2f5edd7e7f02b9f4e1b5600e80",
+      "size": 11220,
+      "normalized_sha256": "810c101473b3ee268b274f7b9b3af50274895022158e09fbf68ffb9f9b9af5c7"
+    },
+    "TODO-m.md": {
+      "role": "index",
+      "sha256": "38c80b6b320c30ae9a3a851d2190985b189dda84e6113e8e9583c94474762264",
+      "size": 14591,
+      "normalized_sha256": "e7740c3a3a45cd41eb43498d5e97e267bb444c37d367d5ffec1c8c254241613a"
+    },
+    "TODO.md": {
+      "role": "index",
+      "sha256": "c2df17a64e66671b0d6575c3eeceb3160e65ac1483922788f7781fe4a2f2aa8d",
+      "size": 13953,
+      "normalized_sha256": "c2df17a64e66671b0d6575c3eeceb3160e65ac1483922788f7781fe4a2f2aa8d"
+    },
+    "aoci.code.txt": {
+      "role": "index",
+      "sha256": "12cbc237b863041b3ab7b6c6330091964cb014a20e624ec1f88de6056aed56c2",
+      "size": 21,
+      "normalized_sha256": "12cbc237b863041b3ab7b6c6330091964cb014a20e624ec1f88de6056aed56c2"
+    },
+    "aoci.meta.txt": {
+      "role": "index",
+      "sha256": "4e847b2679814f2d38ff8f9c44b03e026619f84d724be83634539eb369fe0199",
+      "size": 2534,
+      "normalized_sha256": "4e847b2679814f2d38ff8f9c44b03e026619f84d724be83634539eb369fe0199"
+    },
+    "aoci.txt": {
+      "role": "index",
+      "sha256": "0038adf164ecf7b854f394df5d9916935b91a5e26a7747b475f67572c351bf98",
+      "size": 298,
+      "normalized_sha256": "0038adf164ecf7b854f394df5d9916935b91a5e26a7747b475f67572c351bf98"
+    },
+    "apps/windows-client/lib/main.dart": {
+      "role": "index",
+      "sha256": "d969137b5f3ea27816ac92f6484db81c4d2e6af4d34e4afd0ff66fac7c961cae",
+      "size": 20927,
+      "normalized_sha256": "5ba1fe975aba2374add1cfe03153f93278cf6ed93295a3bdc9e8daed9310a5a8"
+    },
+    "apps/windows-client/lib/models/ephemeris_models.dart": {
+      "role": "index",
+      "sha256": "7973f6c648693fba97f7f2ccde9eb845a7f99e68eb2fcfbf5705b7bb16b7a061",
+      "size": 17639,
+      "normalized_sha256": "d586df8d85a065a71c538b77d335d92b3e6b6dced2e1fb4afba83425f7cb5522"
+    },
+    "apps/windows-client/lib/pages/ai_assistant_page.dart": {
+      "role": "index",
+      "sha256": "7e2ce3c19b7dd5fd441c85cfd710f646b021168983207496995ee105e1663f73",
+      "size": 30718,
+      "normalized_sha256": "c7649e9da1306335d565b0e1d0e90cbdefc2cfd4b6a754fb01a808eda88e7553"
+    },
+    "apps/windows-client/lib/pages/asset_gallery_page.dart": {
+      "role": "index",
+      "sha256": "e9d4099da60d361d8f4f2f4a3448d615dd2a5eb09828f0b843ed0eb05b006176",
+      "size": 12895,
+      "normalized_sha256": "d8306ac2dc277aa9f7645510f11b1d15de1cc0c78d88485ca5543600bf7193b9"
+    },
+    "apps/windows-client/lib/pages/audit_and_cron_page.dart": {
+      "role": "index",
+      "sha256": "d22754c2997b9d42d4e3cddbfe12cece7364a6fef3efbd68aad65c407618aacb",
+      "size": 8809,
+      "normalized_sha256": "9a184f17c9a5c7da4859af887c9da3a5e8887d3c245f58ada4fcc89d76238fa8"
+    },
+    "apps/windows-client/lib/pages/dashboard_page.dart": {
+      "role": "index",
+      "sha256": "371f069bf90da1c09c7bd060a0e3fdfcc614f887246ee3e4fcdde8df8c53d567",
+      "size": 39540,
+      "normalized_sha256": "6e45465ad0b34130e537ff5239995a9303af1d04c37d50bf3c6fa4a0dd989ab7"
+    },
+    "apps/windows-client/lib/pages/high_tier_review_page.dart": {
+      "role": "index",
+      "sha256": "04c5333bd8a97faabf5ee239a530bbbe691313d1d8a23c3c1e5befcef33ae5d1",
+      "size": 4775,
+      "normalized_sha256": "140e8ad3e651fcaaf50bf5cebf1a57566f637fce4256ec04c844480fb9d25530"
+    },
+    "apps/windows-client/lib/pages/process_manager_page.dart": {
+      "role": "index",
+      "sha256": "f2bdf0dfa29029e8d7fdd04a64afd3227b875564f0f3db18ac3b0d21f90dccb0",
+      "size": 19458,
+      "normalized_sha256": "6c8e98a7f49f1bf34ae7078b2d3f9107684ddda6b2b4a7731f5717f9edec1dc7"
+    },
+    "apps/windows-client/lib/pages/runtime_logs_page.dart": {
+      "role": "index",
+      "sha256": "8a2a83137aa525bad79b703ce82b729d9ea7af62c2ed5dc3c698a878320f9c58",
+      "size": 15237,
+      "normalized_sha256": "57cc6b2b448a2f4486f78949352dddfacedd22347c228822023a38bb27aeecc5"
+    },
+    "apps/windows-client/lib/pages/schema_form_page.dart": {
+      "role": "index",
+      "sha256": "0918f09bf63dc636793ca651e6a366c7ae1c400bef442f98b7293cc3374bd1c5",
+      "size": 7162,
+      "normalized_sha256": "537dea7e85b618bea334342ee6800cb8260323c29b5a55f834b48bfe5e6124c0"
+    },
+    "apps/windows-client/lib/services/daemon_service.dart": {
+      "role": "index",
+      "sha256": "57a8d5001c5bc64042b3f1cb1e8954a1a05e7729e8cbe4c0d6dfc18c17b737e9",
+      "size": 50885,
+      "normalized_sha256": "208e4d76b9e82c029a08179706540540acafa7f76cfe7aac962fa806c77d582c"
+    },
+    "apps/windows-client/lib/widgets/card_portrait_avatar.dart": {
+      "role": "index",
+      "sha256": "68284cf90f4bbef4d7c4979c659499d05b836c7cc2fa92e4ba6531910432e5c3",
+      "size": 2554,
+      "normalized_sha256": "1c7b649391529a553b69b6bb11485bdd7def250b4257d8cc0893c0fe85d51fb9"
+    },
+    "apps/windows-client/pubspec.yaml": {
+      "role": "index",
+      "sha256": "f40d84539c6466783ecb3532b188553ffd8a6bccda8b7c7488d06d2723d301c4",
+      "size": 366,
+      "normalized_sha256": "ae909d0e9347b8e025935f3b04cc302ec8f57660aa77463ccb068aeaa4258412"
+    },
+    "crates/core-bridge/Cargo.toml": {
+      "role": "index",
+      "sha256": "7bc58bca12d56a4c831fb75baa8376d6b388aeca065f9f77ecf98ff48b1986b4",
+      "size": 650,
+      "normalized_sha256": "e391c83678d059a5b81a30934ae905b9511bed05ead8085ace2aaedb6f890e16"
+    },
+    "crates/core-bridge/src/lib.rs": {
+      "role": "index",
+      "sha256": "c2096a6a1606f702de0dd8603d792e145bf31c3b513d866c9b2db31af0b2c70e",
+      "size": 9350,
+      "normalized_sha256": "b7389b276262bf7d119fc653755f6f1d61271a08652dc225bdf22209363e0f7b"
+    },
+    "crates/core-engine/Cargo.toml": {
+      "role": "index",
+      "sha256": "7e41dff7e0509ab5f72fe2c06a7bda55a664cfa54059ae5c0959d0062c376967",
+      "size": 604,
+      "normalized_sha256": "a09a6a8c57a80eab27895a1f7f47bf10c0d964b2dc733158917b8dade9d42212"
+    },
+    "crates/core-engine/src/commit_guard.rs": {
+      "role": "index",
+      "sha256": "b818b7a17e173d704cc3c1bff2f67cab3d1093274ed63c67cfa47149bcb691f6",
+      "size": 3209,
+      "normalized_sha256": "87fa242b1b2dbb173934c13f83044402c2b5fd3c0ca707c331c4e09fa6ae5092"
+    },
+    "crates/core-engine/src/drag_guard.rs": {
+      "role": "index",
+      "sha256": "3e248e4d8e17690c4f01b60c0a2d5c9f8d4decc5e0d19fd7e063be8a5bba4de8",
+      "size": 7156,
+      "normalized_sha256": "7beefebd8808982f7d2cd7e9489064b755ff53e5d4edc9d00050125a4f847908"
+    },
+    "crates/core-engine/src/executor.rs": {
+      "role": "index",
+      "sha256": "cc8f9932db362a531c105ad33a2cbf8d64a56dd269befef6585654a2d6ce8524",
+      "size": 13490,
+      "normalized_sha256": "c6c602b1a292355588f1136f68201e1c3e780f28e7d21a9d173431dd191a2281"
+    },
+    "crates/core-engine/src/lib.rs": {
+      "role": "index",
+      "sha256": "f1e3b94616e8f882b2b0f84b1c5275a1e34a32d8ec1e387d0f97e4de6bac954a",
+      "size": 517,
+      "normalized_sha256": "80c2293173d97cd649fff04b887d6be19e4a9ea42f27154580d2ddaf4bbddcf0"
+    },
+    "crates/core-engine/tests/dry_run_stress.rs": {
+      "role": "observe",
+      "sha256": "e42e3058930441d851f9167190310477867a91e4f5094d6b60168d93315b7ba1",
+      "size": 6432,
+      "normalized_sha256": "1a18203e11613201d0606e1ac1aa5a11a96ec9deb31e232de1762de382259c08"
+    },
+    "crates/core-engine/tests/security_adversarial.rs": {
+      "role": "observe",
+      "sha256": "41fcf1bd2d80683b4a8c9772ce9d4878afaba7c674dc19b0c7c93134bd206000",
+      "size": 10495,
+      "normalized_sha256": "9ff1ae80314a229bb43c11d943d74057d31864588fea268046297100c4afb175"
+    },
+    "crates/core-hal/Cargo.toml": {
+      "role": "index",
+      "sha256": "1669ecbae1f45c83eacefdb3bda585be0a1f31725a5759ead5aff244035e2191",
+      "size": 700,
+      "normalized_sha256": "9aa5502a224672c56df58e9981b6ed9b8592469cf2b199c7ef18c39a688d9876"
+    },
+    "crates/core-hal/src/android_direct.rs": {
+      "role": "index",
+      "sha256": "1495a5e8011a5ce582934b7c8895b33e7d09476e4f00cea658337fe92993f5da",
+      "size": 43209,
+      "normalized_sha256": "ebfade8c9c9e2564dc846474b86b65b8d3e92154eff0213b6ff41c21b707bfe1"
+    },
+    "crates/core-hal/src/driver.rs": {
+      "role": "index",
+      "sha256": "7708d10391391a08735c5b193276723463cdf89b47e6e469324b0a70562787ec",
+      "size": 13073,
+      "normalized_sha256": "9335602836d2a2efa3c3e1b0a88afb61b139a11948bf260a6105a6f98811eee7"
+    },
+    "crates/core-hal/src/ldplayer9.rs": {
+      "role": "index",
+      "sha256": "6dfcd6c1436555767d4a21d67d448a3f933ca7bced0c67ee7188c82be760305d",
+      "size": 17811,
+      "normalized_sha256": "f342e1ec8b117c0d4fb14817dc18f526cdae97332df96303287f5e1d646607b3"
+    },
+    "crates/core-hal/src/lib.rs": {
+      "role": "index",
+      "sha256": "687684dbbcbc860fb34aa9a48b1a6568b83e9b899e69e15ec982120c6aa3398d",
+      "size": 1774,
+      "normalized_sha256": "9821fe4541dd028c30ca4b789607fde80fe90cd4025828c96760d14f477395be"
+    },
+    "crates/core-hal/src/mock_replay.rs": {
+      "role": "index",
+      "sha256": "b1f450e4063adc62ecdb6d978be60c7a1c85f6c62ea9aa61c1711da4f6d891ad",
+      "size": 16861,
+      "normalized_sha256": "c146d95269a05c2fa89a0f998ceb8701a9b4d92976624febb12a87f6aff92c86"
+    },
+    "crates/core-hal/src/mumu12.rs": {
+      "role": "index",
+      "sha256": "56d2e11e3ebdd64955fc40918669d74333cb488e5b8578b03ab1c6ef2dcbd14f",
+      "size": 40782,
+      "normalized_sha256": "2df349ad666f52b2b250696c5bf259868b5240f82fdbf96a3b1b55002736ad60"
+    },
+    "crates/core-hal/src/viewport.rs": {
+      "role": "index",
+      "sha256": "f8f890dabc55b57defd9a8ddf4a6ebce8bff1962746009e1c472776deff9157f",
+      "size": 19510,
+      "normalized_sha256": "61eb1237fc73764ac9711b0f1739526db048a1a70d295ed86da403e1e1b28c65"
+    },
+    "crates/core-ipc/Cargo.toml": {
+      "role": "index",
+      "sha256": "2a3d1812dc53b88359388cf0e0c68bdbc9c671ce564ca2be091f63b7a630b12e",
+      "size": 659,
+      "normalized_sha256": "70c3a9cf9400f4117fe1adfc9537394556583cc27f319fd7ea4134590e2f4145"
+    },
+    "crates/core-ipc/src/lib.rs": {
+      "role": "index",
+      "sha256": "1488d0f25bba9260a413c94d26974e84278e17b09f504285680739b3c3979b77",
+      "size": 1795,
+      "normalized_sha256": "b1b56823b8b10c7c4f5656e6246c972b929d6645a82ba4384a1dcacc78dba1be"
+    },
+    "crates/core-ipc/src/protocol.rs": {
+      "role": "index",
+      "sha256": "8f99da40d0a0125bd97dcbeb8604878776012d10b56c1583fbe0ec55ee359acc",
+      "size": 27746,
+      "normalized_sha256": "9f23ca9c3666507cd28cb519c9f6dca3bd2e3465d6d6fd96d2f21e155f876e2f"
+    },
+    "crates/core-ipc/src/shm_ring.rs": {
+      "role": "index",
+      "sha256": "db37a5eabf5af80c29ab7123dad0a5099287dfe541e66062d281747551ee259a",
+      "size": 20760,
+      "normalized_sha256": "aed4f8925e5b34bc44ed51700751e67fe18f4b3944d21590995404a2739d73b4"
+    },
+    "crates/core-ipc/src/transport.rs": {
+      "role": "index",
+      "sha256": "272253ef12c635ecf779122dcfaec32d2ac842243de517ea388466714c2eb643",
+      "size": 14693,
+      "normalized_sha256": "3ea5531290e8959ae6fc9e63938b55b731084c0706464f34bddf4e959f949893"
+    },
+    "crates/core-ledger/Cargo.toml": {
+      "role": "index",
+      "sha256": "3ecfd0daa99678b16618a9918c9f1c3e2325ae26d49dfa2ef37cb4d5d7bbbcf3",
+      "size": 585,
+      "normalized_sha256": "5b68d66a5041d54d31db5ce4aa0d7fdcacaa418a294143fbf8bf1804593a778f"
+    },
+    "crates/core-ledger/migrations/001_initial_schema.sql": {
+      "role": "index",
+      "sha256": "e8b39dfa939c24e7f3054fb1eda7c5fbf814eaa37d054d27245e69e68146c5dd",
+      "size": 7860,
+      "normalized_sha256": "f7945824153571e209e34386a85b286a88e7c53efa3cf752b1beda195ce06f7b"
+    },
+    "crates/core-ledger/src/error.rs": {
+      "role": "index",
+      "sha256": "c42e1f2492588e9c0048cb2bf1d2744d2792d3c996d37eb54d78a24f96249dc9",
+      "size": 916,
+      "normalized_sha256": "1459d9f52e322f520db3b805fdd0a840e57526882db8650c3a5d39e529387b3f"
+    },
+    "crates/core-ledger/src/lib.rs": {
+      "role": "index",
+      "sha256": "604704d91a1f93adcf5b4d55fc27b3e05a9320a33312bac3efbbf70c18548484",
+      "size": 578,
+      "normalized_sha256": "585ac3e4a732d487fb66ae1cee70e785ad4546cfc8af900b2be3591f0cbccfe3"
+    },
+    "crates/core-ledger/src/models.rs": {
+      "role": "index",
+      "sha256": "d115b44aa63d6771b0172620cf08327ebc8676c9afe7bb21dbaf8e2c0777ac62",
+      "size": 10338,
+      "normalized_sha256": "777c2ba85b323fc8c37977b84be534fa44adf8909a0be0602844556740e3361f"
+    },
+    "crates/core-ledger/src/store.rs": {
+      "role": "index",
+      "sha256": "6622c7a8060ce533eaf181150991239558a7ee802560ef6c5ae26453fc0de759",
+      "size": 62363,
+      "normalized_sha256": "ad0f1459085810546b3efda0598ff6e6d50f9344f76c08c597918366aa7627c5"
+    },
+    "crates/core-plugin-host/Cargo.toml": {
+      "role": "index",
+      "sha256": "bde14e23b3925e938e5f00bc4e0bd1c820e4d37cdfd53dd8637d4c6bc7bcb0a9",
+      "size": 663,
+      "normalized_sha256": "1598f58979aa27007b1b1a8776e8194b3e5d26556dfdef7d6501008ecab5aa40"
+    },
+    "crates/core-plugin-host/src/epkg.rs": {
+      "role": "index",
+      "sha256": "89a9bab5dce885a9efc6384e6470911e120007e654e98ea37b5514b9d738331d",
+      "size": 8954,
+      "normalized_sha256": "655c363a563af6eba32365782fa32c775b1a0e349a4c3d4e33c6790b1f18bf20"
+    },
+    "crates/core-plugin-host/src/lib.rs": {
+      "role": "index",
+      "sha256": "c780e37158b14e966bf8e2d0eede39ab720a86d11180ff8ea78297ee25627efb",
+      "size": 470,
+      "normalized_sha256": "9772bf9b0c8cd09e7270c2158f7b71cf593c53248062d6d35b73c516a657d368"
+    },
+    "crates/core-plugin-host/src/sandbox.rs": {
+      "role": "index",
+      "sha256": "0475def8ea2e3b1610a89949be40442d5109f4d2585de045af2b579d6d0bedfc",
+      "size": 12865,
+      "normalized_sha256": "754a8667e89c0358979c7b0160db386b66eff9ad79f92263f5b633d79b8e0b8b"
+    },
+    "crates/core-vision/Cargo.toml": {
+      "role": "index",
+      "sha256": "fcfa341b5ab375184a162f9e05e430a277adc58551c03d38c113969a777a2170",
+      "size": 526,
+      "normalized_sha256": "96bfaddad94d87c7fabed5e41599f363a742b1179354ddd35ae9ae14db4690ec"
+    },
+    "crates/core-vision/src/features.rs": {
+      "role": "index",
+      "sha256": "63f6e8e85f3daedfbac29cad0aaf6d22bd2cae50c89c87e7ab37a0e73450a1d9",
+      "size": 24795,
+      "normalized_sha256": "e39a02e33591dab9dc83c1f4ab4d2f192c84f07b2ba6a4f5bd55e68d27d329b4"
+    },
+    "crates/core-vision/src/grid.rs": {
+      "role": "index",
+      "sha256": "6cb415abf8c7361b5e0c70554ed4af963877a8ffb4c5b81966cc4c3acd827986",
+      "size": 26775,
+      "normalized_sha256": "587c906bc1280fd43c7f8e6fd4a4cefff1b31e8f96d4ccc62ba7236c718db467"
+    },
+    "crates/core-vision/src/lib.rs": {
+      "role": "index",
+      "sha256": "42f1aebb23379e6b1907bd63256d8f0d468b44bf6f06c6bf90b04a74a5cb43f1",
+      "size": 1477,
+      "normalized_sha256": "d54a2dab47480e9e77cae1c2f2595641343f627c2bc3dccb7bfa7aecda569984"
+    },
+    "crates/core-vision/src/pool.rs": {
+      "role": "index",
+      "sha256": "0cb224c1899d0ab199df8f5ccbb6098221eef99772990e4c1c9f6f6fe536bae7",
+      "size": 4885,
+      "normalized_sha256": "362d78dfe060bcd1f4c19de2acd5091da5fdd319fbdd28a577df32ecec1d03c5"
+    },
+    "crates/core-vision/src/roi.rs": {
+      "role": "index",
+      "sha256": "eb28aae94b479c31f4a5d04afa259871c10da8c96910099439548c0c3ff92d6e",
+      "size": 45894,
+      "normalized_sha256": "e505fd2c7b60d8bc955895ba73f28d064a6056bea67d4cae0f5472f891a02eb3"
+    },
+    "crates/core-vision/src/scroll.rs": {
+      "role": "index",
+      "sha256": "f0a77d718a1202046e8af56d1433a393f65c137a85538623741efd72e16f87e8",
+      "size": 21197,
+      "normalized_sha256": "776ab6e74496c5d49a72b5269bc52e637d43a0a0ac23015cce911a68c93b1b03"
+    },
+    "crates/ephemeris-cli/Cargo.toml": {
+      "role": "index",
+      "sha256": "cb0bc1ab16320b010157b7d95d01c2f876331c59780f4f2043c6c86fe1c17243",
+      "size": 608,
+      "normalized_sha256": "10449afa2ccaf2df83978c96a9dfd8846475c588ee624c1b8f504d1c1445cb07"
+    },
+    "crates/ephemeris-cli/src/main.rs": {
+      "role": "index",
+      "sha256": "b498c0592a543f6133d2f9f56b30fdea9d2f991fad5c9c409035c28010357587",
+      "size": 45663,
+      "normalized_sha256": "1439a25ac6f26a86830c9d8a4d3de716e4c9adeed86f5ca3b4351a3845ba2630"
+    },
+    "crates/ephemeris-plugin-sdk/Cargo.toml": {
+      "role": "index",
+      "sha256": "faf298b70b1a43665a749af0562177e98d8ac4bf6983b60bfeb8ff09bdb1ea15",
+      "size": 422,
+      "normalized_sha256": "6041ca12b9c9718ea5a00dbc4364880fd8b2dcd7a0ed5f6c6645980a386d72e7"
+    },
+    "crates/ephemeris-plugin-sdk/LICENSE-APACHE": {
+      "role": "index",
+      "sha256": "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5",
+      "size": 11560,
+      "normalized_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    "crates/ephemeris-plugin-sdk/LICENSE-MIT": {
+      "role": "index",
+      "sha256": "bc5912ae6402f7e5d116fc068ec3f439b60694615fa6e06018e3dd5b7de5b5c5",
+      "size": 1100,
+      "normalized_sha256": "148f810e7a42113bdc4d24c6c163b06c9c9a10c3408d45b0743959f2f3926a43"
+    },
+    "crates/ephemeris-plugin-sdk/src/lib.rs": {
+      "role": "index",
+      "sha256": "0a1ba1f29fcdaa9d30764d842ecc75de33da256c158fc3057e6b64a3264054d6",
+      "size": 4680,
+      "normalized_sha256": "8403d04becac8130870039993c73e03f45127665d1d316f5e4d5674b3aaa18f1"
+    },
+    "crates/ephemeris-plugin-sdk/src/plugin.rs": {
+      "role": "index",
+      "sha256": "6acc3cd830db406ad87420c2f1f7f9f7101b86245eb81d57fd65b8c401fe8959",
+      "size": 5914,
+      "normalized_sha256": "a6820781d1a3279bdc5a36f11adc14c29c238af11fa0d504c42077221b76a957"
+    },
+    "crates/ephemeris-plugin-sdk/src/types.rs": {
+      "role": "index",
+      "sha256": "1b868d974f8f241f0eb27c8a5e40d69734d36882f7b17a19cc72b22359e59789",
+      "size": 15130,
+      "normalized_sha256": "3a3c5fced1a425507595bff7813a0859a669f52640be6442cf756fc014160479"
+    },
+    "crates/ephemerisd/Cargo.toml": {
+      "role": "index",
+      "sha256": "7e422da5c21a3db7895861f58911d6e725873ebea412b873d0f404458eecd714",
+      "size": 1002,
+      "normalized_sha256": "2b3b1b90c6cb70ae3752dbb016cf48525cb5574ae7dca1b5850d0fba1b419ecd"
+    },
+    "crates/ephemerisd/src/ai_assistant.rs": {
+      "role": "index",
+      "sha256": "4a2b5208f682252aa998ca9d6bc253d200a7d226ef7d2f4bc082c8461a30b490",
+      "size": 35517,
+      "normalized_sha256": "3063950847f7fba956d83f85938e2ce7e8b2a0148cb1b648a3ae266ea73a0e64"
+    },
+    "crates/ephemerisd/src/assets_updater.rs": {
+      "role": "index",
+      "sha256": "dbc62093ba1679a9b29f43ecdd89bc1b198495961c10850fbcafca7934f0a833",
+      "size": 3362,
+      "normalized_sha256": "9f755a2fd236152c03a1c44d7cfc7603db78ea0ef10795e75b4b9df58fd6a797"
+    },
+    "crates/ephemerisd/src/cron.rs": {
+      "role": "index",
+      "sha256": "c2d2aff93da95e38b214620e378adc4093b4d572bea1ed25c1f7ff0040c8b438",
+      "size": 6104,
+      "normalized_sha256": "ee06e569959b07a268958962fe43fe536f967f391292ad31a6de45f40e3237fc"
+    },
+    "crates/ephemerisd/src/lib.rs": {
+      "role": "index",
+      "sha256": "4f70d823386afbeed954e9ecbc836e4a26aff05d3ef1230fcbbf67ecd55d2a96",
+      "size": 3734,
+      "normalized_sha256": "30d8acb1fb196a58e3f300c56fa7ac728b227f2aadf3536bda512b748b944a29"
+    },
+    "crates/ephemerisd/src/live_runner.rs": {
+      "role": "index",
+      "sha256": "cf8f28c1a6dcde63c0090a3c0556b3e03a36a228e6a1b7207ec4af111febc8a0",
+      "size": 139456,
+      "normalized_sha256": "cf8f28c1a6dcde63c0090a3c0556b3e03a36a228e6a1b7207ec4af111febc8a0"
+    },
+    "crates/ephemerisd/src/main.rs": {
+      "role": "index",
+      "sha256": "9126010e70ff1795e8a3dcc919a05627ad0f824cbe06ae2e5350816355e11648",
+      "size": 2468,
+      "normalized_sha256": "5e6c6072030d92865b5777aa9756adb3e93651318022748e541ea9e528e6bd63"
+    },
+    "crates/ephemerisd/src/notify.rs": {
+      "role": "index",
+      "sha256": "c67078ba81d26962901edcbf5e719fc030846b2126dd2be50739fae76d820e96",
+      "size": 6843,
+      "normalized_sha256": "e30490beac32d89563f8effb9a9a9cbd3f9b8cafd2a1727e22963579beed6367"
+    },
+    "crates/ephemerisd/src/runtime_log.rs": {
+      "role": "index",
+      "sha256": "8da6364de1baa75bbce41af4d82d886b4b5d1b1c74e52a61de4043a1bf0aea0f",
+      "size": 11622,
+      "normalized_sha256": "54eeda9be9e0d439a2a1661ab1c7b0d56b807fb4d88b178b5093f22121207a96"
+    },
+    "crates/ephemerisd/src/server.rs": {
+      "role": "index",
+      "sha256": "e57a88f49cf50e7d22642eb2030f9e10ef3abcb8923df016e0787adeda0d54d4",
+      "size": 76738,
+      "normalized_sha256": "827dcae1217540ccb721aa2add7706b30e4e8379c5e38520ce8201154d77c03f"
+    },
+    "crates/ephemerisd/src/session.rs": {
+      "role": "index",
+      "sha256": "daf0ef84953ff6d16148756e670c1e3592920c399e918f48470d723f6cb88cf8",
+      "size": 11554,
+      "normalized_sha256": "a6bf8c2176cc7d360480069a6ea8c426941b7284d88aeb28dbc74dac3076d152"
+    },
+    "docs/architecture/adr-decisions.md": {
+      "role": "index",
+      "sha256": "4a7ba953f63dd512ebd004fc8aedde0ce9888dbcff3f04503107ee2f2611ed11",
+      "size": 14049,
+      "normalized_sha256": "510f8a2c678ed2c201d873481ff664a40dcfbff8d6ee379a699a01ac91640c1a"
+    },
+    "docs/architecture/design-spec.md": {
+      "role": "index",
+      "sha256": "3c3247613bdad3ff088dbb159959abcbeff4f718dd399e0812283f08b5ffb4be",
+      "size": 21326,
+      "normalized_sha256": "54da1adb609f736d117a59897a07707bc564753fc27c9b5e93cb947860354a2f"
+    },
+    "docs/plugin-dev-guide.md": {
+      "role": "index",
+      "sha256": "bb1e2d17e7415ea881cf1fe19eec7c0dd9a9c1fa8ce2037e79480698230a7a7b",
+      "size": 2160,
+      "normalized_sha256": "8b1b52dc2125a782de23ed68bbc574eb16b0dec3323c931097a2a6432ae50972"
+    },
+    "docs/specs/ipc-and-plugin-abi.md": {
+      "role": "index",
+      "sha256": "900ef0a4a923405f9f76e6865bc5d15eea1e2a22da62ba90e930e478eee71a8f",
+      "size": 12327,
+      "normalized_sha256": "eb225bfccacb380e2d2609e07485635682dad1ad7f84695b79b3b2369341781a"
+    },
+    "docs/specs/ledger-schema.md": {
+      "role": "index",
+      "sha256": "0e68b2bdc0d5eade98d1451737d99c8cba189bb45d54a1ceded06ea26a524080",
+      "size": 17727,
+      "normalized_sha256": "37150f615d42cf178d04836c99f6094e652b91b50ec9c4e30556f3ea8bcd14bc"
+    },
+    "docs/specs/vision-fgo-cn.md": {
+      "role": "index",
+      "sha256": "1fc3f8c09fffe07184ac87961466ced3f04a921108a1ccb3b82c3ad134753fc9",
+      "size": 10994,
+      "normalized_sha256": "568e52aaf5d1c42c1a3b9c7982546422eef1200d0fb7bdf64015e8dbcd4babdb"
+    },
+    "docs/user-guide.md": {
+      "role": "index",
+      "sha256": "e7b5c1d99e4f242c143bf66144b143698e28b25844fc8a06d0a975a0f49f9a62",
+      "size": 3664,
+      "normalized_sha256": "41e0374374e4f6f84b1ae5741a5ba51d77a7b74ad6714cfcbc9cd03582f05e50"
+    },
+    "examples/sample-plugin/Cargo.toml": {
+      "role": "index",
+      "sha256": "63109fc96d7bff237b5500028bf013507f998e8c862480af735495a42a95328c",
+      "size": 345,
+      "normalized_sha256": "42a76551007f1053514df1837c2b91d0651664bed665351e40ec848440d13283"
+    },
+    "examples/sample-plugin/config.schema.json": {
+      "role": "index",
+      "sha256": "e008f75abed99288170c492e0dab11ac991d5d557868dd315a292592fa5cd2f7",
+      "size": 267,
+      "normalized_sha256": "7b11d158002a34b1813e8c1ab10b3d6debce78de086cf56249b07935e6a3d955"
+    },
+    "examples/sample-plugin/manifest.toml": {
+      "role": "index",
+      "sha256": "497c8d7b76cadbbc720856badee14c1a2bb8eccd4f9eafad4d4cf6ce49052bdf",
+      "size": 471,
+      "normalized_sha256": "3e137b5e62f5c721f227786b53916b2bec495ee277bf9d73bdff5e1f02de8c63"
+    },
+    "examples/sample-plugin/src/lib.rs": {
+      "role": "index",
+      "sha256": "c225e2ab679d4068403557e4a9f8d59fc755f8c182e581a7fc83087dd4b95fba",
+      "size": 2965,
+      "normalized_sha256": "1339bc5e331c66462480c6d4154cbc1ef5a8cb8374bad03cb6ba026dfbbf0359"
+    },
+    "feature.md": {
+      "role": "index",
+      "sha256": "08b47556c422bf3d3462f750da8de06f0b943e2b7d737aa19a3ed8df0f27147a",
+      "size": 18167,
+      "normalized_sha256": "c0086ab1b5c7c42a204905aa39f5555262f3d692f5fc1b14958f485f6592d6ac"
+    },
+    "plugins/fgo-card-enhancer/Cargo.toml": {
+      "role": "index",
+      "sha256": "30fc8db2cc41663c425aa76508a9ec1d46054bd529d27df489db330c6f7c66c9",
+      "size": 450,
+      "normalized_sha256": "c3479fc64c53e43c6497295e867d609b943450a71b258913b01cf15425aef930"
+    },
+    "plugins/fgo-card-enhancer/src/ce_bomb.rs": {
+      "role": "index",
+      "sha256": "455c6eb444b8d189a03ca8a1258e5f07158e63376cfdff2c1824d96d836c96f8",
+      "size": 5856,
+      "normalized_sha256": "8945738c998d5cd9ddc8c3d4adc629626b1b44567a35d99931be10d0c1ad1f0c"
+    },
+    "plugins/fgo-card-enhancer/src/exp_calc.rs": {
+      "role": "index",
+      "sha256": "a1d48f05be785fd19622f611795f4867d2725e26668c858bd5426d957ffa60b4",
+      "size": 8924,
+      "normalized_sha256": "70ead37d58c0542b5b7f66486c89b91a787ac65cdcaeddbe27d0985657e8d3ac"
+    },
+    "plugins/fgo-card-enhancer/src/lib.rs": {
+      "role": "index",
+      "sha256": "10f452513b548b16b87f729b3c927fd90e5b4f7a677c76830cc83d3842700cab",
+      "size": 19557,
+      "normalized_sha256": "641445b170877d4e8848307043bcd988eb61bfea66802df5e5192285c920dc21"
+    },
+    "plugins/fgo-card-seller/Cargo.toml": {
+      "role": "index",
+      "sha256": "df25ba13e08f77529567efde35c23e46503a7a5250aef9a4c3f69b287686ec5e",
+      "size": 448,
+      "normalized_sha256": "7e000b28011dfc6585fa0400db0bf8bfb76e474fe0894acc9ecd3ebcb1ee1eb3"
+    },
+    "plugins/fgo-card-seller/src/lib.rs": {
+      "role": "index",
+      "sha256": "77f0f69c9ba95153485c7b28d3ab6a0fffedec6fc925bc7a283fbe87e26dda76",
+      "size": 27868,
+      "normalized_sha256": "4d8de5325ae3adc68e425715270da7434530c2931f4c94c78408ed32889b7a09"
+    },
+    "plugins/fgo-inventory-scanner/Cargo.toml": {
+      "role": "index",
+      "sha256": "2dc526149e2fca3b761467e1a3e97fec20f6854891790ac2f9ea00de8f7f8692",
+      "size": 444,
+      "normalized_sha256": "00b570b5f22dff2edc256deff3e75bcdaf98bc7b7e859ad7ffe890c451e3dd81"
+    },
+    "plugins/fgo-inventory-scanner/src/lib.rs": {
+      "role": "index",
+      "sha256": "4f2eadfe618ed62f34b608747f9030b80e21f1f79894a102aed23eb2c1d028f9",
+      "size": 10067,
+      "normalized_sha256": "0f9f3bfc23ef67f6caad8dc641ee580ff787b83f570f0acf7ad8f5516e5e6942"
+    },
+    "plugins/game-fgo-cn/Cargo.toml": {
+      "role": "index",
+      "sha256": "3a1565ea9a72e40daa82a7f0e4d1182e169307cefe4958de02ddc552b2fc838a",
+      "size": 460,
+      "normalized_sha256": "d231d394bed3dd2ebaff44a9151b880e71673c2d48da2061b8bfd44a60f265be"
+    },
+    "plugins/game-fgo-cn/src/lib.rs": {
+      "role": "index",
+      "sha256": "851f6951541e5259f2cafabacccd4110849b9b1f2f66ad1f5d286767d15b1564",
+      "size": 15146,
+      "normalized_sha256": "c1b515dde09a4fb1c13236aaeaf337d705494a116650356f4816dda2e677e6d9"
+    },
+    "rustfmt.toml": {
+      "role": "index",
+      "sha256": "c876a37f33b02d201fa02a91f54cf746c3e0f84f8095352cef820d49ae3e66f4",
+      "size": 68,
+      "normalized_sha256": "7c1c7eba80a4b7aa292c77b7ee8acb92d9caf13bf58cd59a9e72a6568ca1c8e0"
+    },
+    "tools/fgo-cn-asset-builder/Cargo.toml": {
+      "role": "index",
+      "sha256": "be27a1cae869b6ff071e31d19b9e4a5da76be6e2648bd249f99105ec6a70511c",
+      "size": 813,
+      "normalized_sha256": "31c72810784b0f00437e1453c7e8d48e044b1b4ce1875fdbe1958cb7938c0b98"
+    },
+    "tools/fgo-cn-asset-builder/src/atlas.rs": {
+      "role": "index",
+      "sha256": "4bbf0c728dca1de0bba2a9a7bdb2d058b28c5524e0df93883ea43982fe3f3e1a",
+      "size": 20116,
+      "normalized_sha256": "0f5e8273501ea4950df33efb92ceda6f95d32db795053d4c6b2cce4f3f60c4a6"
+    },
+    "tools/fgo-cn-asset-builder/src/clairvoyance.rs": {
+      "role": "index",
+      "sha256": "d03f1b214690046d300808fbbf1d02d9d92733c12f29f736c68a626d1fce5f6c",
+      "size": 3219,
+      "normalized_sha256": "e09465f8d4c0d6b2cf72bcd49cd2be7446669a3b11825e343e9731c2192c09d4"
+    },
+    "tools/fgo-cn-asset-builder/src/lib.rs": {
+      "role": "index",
+      "sha256": "54ced86a40bbeb9d03b3606117745d8a8ae69b3f8016b8af269cf438abb185e4",
+      "size": 9475,
+      "normalized_sha256": "f6a02ab320eea9a1d7ce6a2bd4a74e61b4ca3dcd65f68e082a50706621832101"
+    },
+    "tools/fgo-cn-asset-builder/src/main.rs": {
+      "role": "index",
+      "sha256": "48f4d386624c9390f05067ae5777a584f3069955df3ee820452e59c650e795d1",
+      "size": 10144,
+      "normalized_sha256": "853332c11c20384b2260d5302ef9eb3235c66fbec1ecb7fb8314d394e15b4b45"
+    },
+    "tools/fgo-cn-asset-builder/src/pack.rs": {
+      "role": "index",
+      "sha256": "7d1a7bc4f219e28d7a8cb24941c08229112a8d5c0451d12d14cfd3d738eb5ce4",
+      "size": 11722,
+      "normalized_sha256": "ac8749d5adb8fd696a4b20c37e442b083b28f318c663f7a840e3358fea80f420"
+    },
+    "tools/upload-gdrive.sh": {
+      "role": "index",
+      "sha256": "eb0472265ab86b1da47b6aacc473372d928a80621d9bd02e2daeb50f11440649",
+      "size": 936,
+      "normalized_sha256": "4400012e913af029e0052da9cc48ec9fa647e3f616a7820eacddf4bfb8f42224"
+    },
+    "tools/verify-live-fgo.ps1": {
+      "role": "index",
+      "sha256": "b8ff8cacd37273d598c60196e210fc2dc6db621dd4c16a9967c3c1db23999a92",
+      "size": 4503,
+      "normalized_sha256": "3ad58ee9d2927c0b6ce11283bd925b9cdcbe5bbb6c9740708a48bc90fe96956f"
+    }
+  },
+  "managed_scope": {
+    "version": "managed-scope-baseline/v1",
+    "policy_identity": "e0f548d87fe5462c412a1c54409871a60ddf2ae5c30609258ff8739fdfcc8e76",
+    "observe_change_policy": "review_required",
+    "budget_policy_identity": "15e9b37a6c57e9bf03c9df3d0d049eb5b9a7f5540f9d34960408114e2538a32d",
+    "budget_policy": {
+      "version": "cognition-budget-policy/v1",
+      "mode": "enforce",
+      "whole_index": {
+        "target_tokens": 200000,
+        "warning_tokens": 300000,
+        "max_tokens": 400000
+      },
+      "r": [
+        {
+          "min_c": 1,
+          "max_c": 4,
+          "target_tokens": 25,
+          "max_tokens": 50
+        },
+        {
+          "min_c": 5,
+          "max_c": 7,
+          "target_tokens": 45,
+          "max_tokens": 90
+        },
+        {
+          "min_c": 8,
+          "max_c": 8,
+          "target_tokens": 70,
+          "max_tokens": 140
+        },
+        {
+          "min_c": 9,
+          "max_c": 9,
+          "target_tokens": 90,
+          "max_tokens": 180
+        }
+      ],
+      "s": [
+        {
+          "min_c": 1,
+          "max_c": 4,
+          "target_tokens": 20,
+          "max_tokens": 40
+        },
+        {
+          "min_c": 5,
+          "max_c": 7,
+          "target_tokens": 40,
+          "max_tokens": 80
+        },
+        {
+          "min_c": 8,
+          "max_c": 8,
+          "target_tokens": 70,
+          "max_tokens": 140
+        },
+        {
+          "min_c": 9,
+          "max_c": 9,
+          "target_tokens": 100,
+          "max_tokens": 200
+        }
+      ]
+    },
+    "apply_authorization_mode": "auto"
+  }
+}
