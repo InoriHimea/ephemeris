@@ -1,6 +1,6 @@
 # Ephemeris（星历）研发任务规划（TODO & Unified Test Checklist）
 
-- **对应基线**：`spec-v1.1.0` · **当前工程版本**：`v1.0.0-rc.37`（`2026-12-18`）· **活跃规格与红线**：[feature.md](feature.md) · **功能月度归档**：[feature-m.md](feature-m.md) · **任务月度归档**：[TODO-m.md](TODO-m.md)（最新分区：[2026-12](docs/archive/todo/2026-12.md)）
+- **对应基线**：`spec-v1.1.0` · **当前工程版本**：`v1.0.0-rc.38`（`2026-12-18`）· **活跃规格与红线**：[feature.md](feature.md) · **功能月度归档**：[feature-m.md](feature-m.md) · **任务月度归档**：[TODO-m.md](TODO-m.md)（最新分区：[2026-12](docs/archive/todo/2026-12.md)）
 - **当前阶段**：**全部 V1 + V2 功能与特性代码开发已收口**（21 个 Rust crate 全量 `fmt` / `clippy -D warnings` / `cargo test --workspace` 与 15 个 Flutter Dart 文件校验全绿，CI 自动产出 Windows x64 包并归档至 Google Drive），正式进入**统一实机测试与验收阶段**。
 
 ---
@@ -28,6 +28,7 @@
   - 证据：`ephemeris-cli capture --device mumu12://0` 抓到 1600x900 安卓桌面；逻辑 display 2 → 物理 `…8545` 抓到 FGO 主界面；日志 15:54 导航 #1–#4 均 `Unknown`。注意逻辑屏号与物理屏号**不是同一编号**（逻辑 2 ↔ mumuscreen001），必须查 `dumpsys display`。
   - 同源 bug：多屏下 `adb exec-out screencap -p` 先输出 `[Warning] Multiple displays…` 污染 PNG，导致 `Invalid PNG signature`。
   - 修复（rc.37）：`core-hal::app_display` + `MuMu12Driver::bind_app_display`，按游戏前台包名选屏，截图 `screencap -d <物理屏>`、点击 `input -d <逻辑屏>`、长按拖拽 `input -d motionevent`；`mm` 用 MementoMori 提示；`EPHEMERIS_MUMU_DISPLAY=off|<id>` 可关闭/强制。
+  - rc.37 实测（2026-12-18 17:11 日志）：自动导航 `HubWithMenuButton → MenuDockOpen → FormationMenu → Inventory` 成功，从者盘点完成 `pages=9 items=48 matched=48 unknown=0`，说明识别/导航问题已解决；但速度退化，见 `PERF-01`（rc.38 修复）。
   - 验收（待你实测）：① 守护进程日志/识别结果的 `transport` 应为 `mumu12_adb_display2 (FGO on com.bilibili.fatego)`；② 点「实时截图识别」帧内是 FGO 而非桌面；③ 自动导航到灵基一览并出结果。游戏放主窗口（display 0）时应仍为 `mumu12_nemu_ipc`。
   - 未验证项：本机无 MSVC 未本地编译（以 CI 为准）；`input -d … tap/swipe/motionevent` 在 display 2 的实际落点未实测（避免误触游戏）；ADB 路径比 nemu 慢，批量盘点耗时可能增加。
   - 遗留：`adb://` 驱动与 nemu 不可用时的 ADB 回退仍只抓 display 0；MementoMori 在 display 3 与 5 各有一实例，当前取编号最小者；nemu 的 `display_id` 编号语义仍未验证，故虚拟屏一律走 ADB。
@@ -65,6 +66,14 @@
   - 滞后：`baseline.json` 建于 2026-12-15（118 个文件），拉取上游后 33 个文件指纹漂移、30 个已跟踪文件（含 `toolkit.rs`、`fgo_v2.rs`、5 个 V2 插件等）未入 baseline。
   - 待办：需要完整索引时，按 AOCI Guide 走 `aoci_rules` → `aoci_maintain`/bootstrap 补写 Entry 并对齐 baseline；不要手改 baseline 或套模板生成语义。
   - 复验：`aoci_maintain` 返回 aligned，且 `aoci.code.txt` Entry 数覆盖 managed scope。
+- [ ] **PERF-01** **rc.37 多显示屏重定向后实机速度明显变慢（2026-12-18，根因已定位，rc.38 已提交，待实测验收）**
+  - 目标：虚拟屏下盘点速度回到接近 rc.26（约 2.2 s/页）的水平，同时保持截图/点击落在游戏所在屏。
+  - 实测（rc.37 日志）：服务器 41 页，页间隔中位数 24.6 s（视觉处理仅 0.22 s）；rc.18–rc.26 为 2.1–2.2 s/页；约慢 11 倍。导航与识别已正确（`HubWithMenuButton → MenuDockOpen → FormationMenu → Inventory`），说明 RC36-01 的识别问题已修好。
+  - 根因：虚拟屏一律走 `adb exec-out screencap -d <id> -p`，单次 3.3 s（设备端 PNG 软件压缩）；原始像素（不带 `-p`）1.2 s；对比 `nemu_capture_display` 约 15 ms。另外每次截图/点击都会先跑一次 `adb devices -l`（约 0.18 s）解析序列号。
+  - 关键发现（已用 ctypes 加载 `external_renderer_ipc.dll` 逐像素验证）：**nemu 的 `display_id` 就是 Android 逻辑屏号**（nemu 2 ↔ FGO 屏差 0.9，nemu 5 ↔ MementoMori 屏差 0.0，nemu 0 ↔ 桌面差 4.2）；但个别屏 nemu 读不了（探测时 display 3 返回 rc=4），所以仍需 ADB 兜底。
+  - 修复（rc.38）：虚拟屏优先 `nemu_ipc`（按逻辑屏号开会话），失败才走 ADB；ADB 回退改用原始像素并解析头；缓存 adb 序列号；nemu 可用时不再为标定多截一帧。
+  - 备注：同一 FGO 的 `ActivityRecord` 可能在两个 display 下各出现一条（本机 display 2 与 6 同为 `82671976`），按编号最小取，与 `mTopFocusedDisplayId=2` 一致。
+  - 验收：同一盘点任务页间隔中位数 < 5 s（截图约 15 ms，点击仍走 ADB 约 0.2–0.5 s，不会精确等于 rc.26 的 2.2 s）；transport 显示 `mumu12_nemu_ipc_display2 (FGO on com.bilibili.fatego)`（nemu 不支持该屏时为 `mumu12_adb_screencap_display2 (…)`，约 1.2 s/帧）；nemu 失败时自动降级到 ADB 且仍能完成盘点。
 - [ ] **REPO-01** **`Cargo.toml` 的 `repository` 与真实远程不一致（2026-12-18）**：
   - 现状：`[workspace.package] repository = "https://github.com/ephemeris-project/ephemeris"`，真实远程是 `https://github.com/InoriHimea/ephemeris`。
   - 待办：改成真实地址；只改元数据，随下次发版一并带上（不单独发版）。

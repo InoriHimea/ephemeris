@@ -4,6 +4,25 @@
 
 ---
 
+## [v1.0.0-rc.38] - 2026-12-18
+
+修复 rc.37 多显示屏重定向后的严重性能退化（盘点从约 2.2 秒/页变为约 24.6 秒/页）。
+
+### Fixed
+- **虚拟屏截图优先走 `nemu_ipc`，不再一律 `adb screencap`（`MuMu12Driver::bind_app_display`）**：
+  - 实测：`adb exec-out screencap -d <id> -p` 单次约 3.3 秒（设备端软件 PNG 压缩），每页盘点要截多帧；`nemu_capture_display` 仅约 15 毫秒。
+  - 已用 `external_renderer_ipc.dll` 逐像素验证：**nemu 的 `display_id` 就是 Android 逻辑屏号**（nemu 2 ↔ FGO 屏，nemu 5 ↔ MementoMori 屏）。绑定虚拟屏时按该屏号开 nemu 会话并用一次真实抓帧验证；个别屏 nemu 不支持时自动退回 ADB。
+  - 点击/滑动仍走 `adb input -d <逻辑屏>`（nemu 触控只作用于 display 0，且 MuMu V6 的 `touch_up` 本就会失败）。
+- **ADB 截图回退改用原始像素**：不带 `-p` 的 `screencap` 输出 RGBA 原始数据（约 1.2 秒，对比 PNG 的 3.3 秒），解析 12/16 字节头并严格校验长度，格式不符时再回退 PNG。
+- **缓存 ADB 序列号**：此前每次截图、点击、滑动都会先跑一次 `adb devices -l`（约 0.18 秒）；现在首次解析后缓存，ADB 命令失败时失效重取。
+- **绑定失败不再污染驱动状态**：虚拟屏绑定只在确认有可用截图通道后一次性提交；失败时驱动保持原样（display 0），与 `transport` 文案一致。
+- `transport` 现在会显示实际通道，如 `mumu12_nemu_ipc_display2 (FGO on com.bilibili.fatego)` 或 `mumu12_adb_screencap_display2 (…)`。
+
+### Known limits
+- 本机无 MSVC，未做本地编译；以 CI 与实机验收为准。
+- 点击/滑动在虚拟屏上仍走 ADB（每次约 0.2–0.5 秒），与 rc.36 的行为一致。
+- 同一 App 的 `ActivityRecord` 偶尔会在两个 display 下各出现一次，取编号最小者（与 `mTopFocusedDisplayId` 一致）。
+
 ## [v1.0.0-rc.37] - 2026-12-18
 
 修复 MuMu 12「应用独立窗口」多显示屏模式下实时识别/盘点/点击落在安卓桌面的问题（rc.36 实测首跑即报 `auto-navigation did not reach the target warehouse screen`）。

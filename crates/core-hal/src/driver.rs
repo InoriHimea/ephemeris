@@ -314,8 +314,11 @@ pub async fn open_live_driver_for(
                     let transport = match &binding {
                         AppDisplayBinding::MainDisplay => "mumu12_nemu_ipc".to_owned(),
                         AppDisplayBinding::Bound(t) => format!(
-                            "mumu12_adb_display{} ({} on {})",
-                            t.display_id, hint.label, t.package
+                            "mumu12_{}_display{} ({} on {})",
+                            drv.app_display_capture_channel(),
+                            t.display_id,
+                            hint.label,
+                            t.package
                         ),
                         AppDisplayBinding::Failed(why) => {
                             tracing::warn!(

@@ -138,6 +138,26 @@ pub fn is_wireless_adb_serial(serial: &str) -> bool {
     serial.contains(':') || serial.contains("_adb-tls-connect")
 }
 
+/// Parses `adb exec-out screencap` (no `-p`) output: little-endian `width, height, format`
+/// (+ a colorspace word on Android 9+), followed by top-down pixels. Only `RGBA_8888`
+/// (`format == 1`) with an exactly matching payload length is accepted.
+pub fn parse_raw_screencap(bytes: &[u8], ts_ms: u64) -> Option<crate::driver::RgbaFrame> {
+    let word = |i: usize| -> Option<u32> {
+        bytes
+            .get(i..i + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let (width, height, format) = (word(0)?, word(4)?, word(8)?);
+    if format != 1 || width == 0 || height == 0 || width > 16_384 || height > 16_384 {
+        return None;
+    }
+    let pixels = (width as usize) * (height as usize) * 4;
+    let header = [16usize, 12]
+        .into_iter()
+        .find(|h| bytes.len() == h + pixels)?;
+    crate::driver::RgbaFrame::new(width, height, bytes[header..].to_vec(), ts_ms).ok()
+}
+
 /// Drops any text that precedes the PNG signature in `adb exec-out screencap -p` output.
 ///
 /// On multi-display Android builds (MuMu 12 app windows) `screencap` without `-d` first writes
@@ -277,6 +297,14 @@ impl AndroidDirectDriver {
         physical_display: Option<u64>,
     ) -> Result<crate::driver::RgbaFrame, HalError> {
         let display_arg = physical_display.map(|id| id.to_string());
+        // Fast path: raw RGBA (no `-p`) skips the on-device software PNG compression, which costs
+        // ~3.3 s per 1600x900 frame on MuMu 12 versus ~1.2 s raw. Only used with an explicit
+        // display, because without `-d` multi-display builds prepend a text warning to stdout.
+        if let Some(id) = display_arg.as_deref() {
+            if let Some(frame) = Self::adb_screencap_raw_rgba(adb_override, serial, id).await {
+                return Ok(frame);
+            }
+        }
         let mut last_err = None;
         for candidate in resolve_adb_candidates(adb_override) {
             let mut cmd = tokio::process::Command::new(&candidate);
@@ -322,6 +350,45 @@ impl AndroidDirectDriver {
             "no working adb binary found for screencap ({})",
             last_err.unwrap_or_else(|| "none".into())
         )))
+    }
+
+    /// Captures `screencap -d <physical_id>` as raw RGBA8888 and parses its header. Returns `None`
+    /// on any failure or unexpected layout so the caller can fall back to the PNG path.
+    async fn adb_screencap_raw_rgba(
+        adb_override: Option<&str>,
+        serial: &str,
+        physical_display: &str,
+    ) -> Option<crate::driver::RgbaFrame> {
+        for candidate in resolve_adb_candidates(adb_override) {
+            let mut cmd = tokio::process::Command::new(&candidate);
+            cmd.args([
+                "-s",
+                serial,
+                "exec-out",
+                "screencap",
+                "-d",
+                physical_display,
+            ]);
+            #[cfg(windows)]
+            {
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let Ok(Ok(output)) =
+                tokio::time::timeout(std::time::Duration::from_secs(12), cmd.output()).await
+            else {
+                continue;
+            };
+            if !output.status.success() {
+                continue;
+            }
+            let ts_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            return parse_raw_screencap(&output.stdout, ts_ms);
+        }
+        None
     }
 
     /// Pushes a bundled `scrcpy-server` jar to `/data/local/tmp` on the Android device.
@@ -1084,6 +1151,42 @@ impl DeviceEnumerator for AndroidDirectEnumerator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn raw_screencap(header: usize, w: u32, h: u32, format: u32) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&w.to_le_bytes());
+        v.extend_from_slice(&h.to_le_bytes());
+        v.extend_from_slice(&format.to_le_bytes());
+        v.resize(header, 0);
+        v.extend((0..(w * h * 4)).map(|i| (i % 251) as u8));
+        v
+    }
+
+    #[test]
+    fn parses_raw_screencap_with_either_header_size() {
+        for header in [16usize, 12] {
+            let frame = parse_raw_screencap(&raw_screencap(header, 4, 2, 1), 7).expect("frame");
+            assert_eq!((frame.width, frame.height), (4, 2));
+            assert_eq!(frame.data.len(), 4 * 2 * 4);
+            assert_eq!(frame.data[0], 0);
+            assert_eq!(frame.data[1], 1);
+        }
+    }
+
+    #[test]
+    fn rejects_raw_screencap_with_wrong_format_or_length() {
+        // Unsupported pixel format.
+        assert!(parse_raw_screencap(&raw_screencap(16, 4, 2, 4), 0).is_none());
+        // Truncated payload.
+        let mut cut = raw_screencap(16, 4, 2, 1);
+        cut.pop();
+        assert!(parse_raw_screencap(&cut, 0).is_none());
+        // Text warning in front (multi-display without `-d`) must not be parsed as pixels.
+        let mut noisy = b"[Warning] Multiple displays were found".to_vec();
+        noisy.extend_from_slice(&raw_screencap(16, 4, 2, 1));
+        assert!(parse_raw_screencap(&noisy, 0).is_none());
+        assert!(parse_raw_screencap(&[], 0).is_none());
+    }
 
     #[test]
     fn strips_multi_display_warning_before_png_signature() {
