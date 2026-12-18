@@ -44,8 +44,10 @@
 
 | 文档路径 | 说明 |
 | :--- | :--- |
-| [`feature.md`](feature.md) | **产品功能规格清单（`FEAT-*`）**（平台核心、Fail-Closed 安全宪法、FGO 国服初版两级功能边界与 V2 规划） |
-| [`TODO.md`](TODO.md) | **分阶段研发任务规划（Phase 0 + M1 ~ M4）**（双向关联 `FEAT-*`、标明 Linux / Windows CI 分工与阶段放行门禁） |
+| [`feature.md`](feature.md) | **产品功能规格与红线清单（`FEAT-*`）**（核心安全宪法、Non-Goals 与活跃规划入口） |
+| [`feature-m.md`](feature-m.md) | **已完成功能规格按年月归档总索引**（按 `docs/archive/feature/YYYY-MM.md` 分区管理） |
+| [`TODO.md`](TODO.md) | **当前活跃待办与统一实机验收清单**（双向关联 `FEAT-*`、聚焦当前测试与验收门禁） |
+| [`TODO-m.md`](TODO-m.md) | **已完成研发任务按年月归档总索引**（按 `docs/archive/todo/YYYY-MM.md` 分区管理） |
 | [`docs/architecture/design-spec.md`](docs/architecture/design-spec.md) | **Ephemeris 架构设计规格书全文（`spec-v1.1.0`）**（五层前后台解耦架构、真多开并发模型、三通道 HAL、两级执行模型与 9 类卡牌安全总表） |
 | [`docs/architecture/adr-decisions.md`](docs/architecture/adr-decisions.md) | **架构决策记录（ADR-001 ~ ADR-014）**（完整记录 GUI 评测、命名立项、守护进程解耦、多开隔离、两级安全执行与 AGPL/MIT 双协议决议） |
 | [`CHANGELOG.md`](CHANGELOG.md) | **版本迭代与演进日志**（记录 `spec-v0.1.0` ➔ `spec-v1.1.0` 及后续研发里程碑） |
