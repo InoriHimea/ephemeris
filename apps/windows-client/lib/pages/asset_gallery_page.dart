@@ -688,6 +688,10 @@ class _AssetGalleryPageState extends State<AssetGalleryPage> {
                     value: _auditCategory,
                     items: const [
                       DropdownMenuItem(
+                        value: 'servant',
+                        child: Text('从者（灵基变还 · 自动剔除种火/芙芙）'),
+                      ),
+                      DropdownMenuItem(
                         value: 'craft_essence',
                         child: Text('概念礼装（灵基变还）'),
                       ),
@@ -776,7 +780,7 @@ class _AssetGalleryPageState extends State<AssetGalleryPage> {
                       Expanded(
                         child: Text(
                           res.matches
-                              ? '完全一致 (matches=true) · ${res.assetCategory == "command_code" ? "指令纹章" : "概念礼装"} 账本与变还页 100% 吻合'
+                              ? '完全一致 (matches=true) · ${res.assetCategory == "servant" ? "从者" : (res.assetCategory == "command_code" ? "指令纹章" : "概念礼装")} 账本与变还页 100% 吻合'
                               : '存在差异或未完结 · 差异项 ${res.items.length} 条 · 未识别 ${res.shopUnknownCount}',
                           style: TextStyle(
                             fontWeight: FontWeight.w600,
@@ -812,7 +816,7 @@ class _AssetGalleryPageState extends State<AssetGalleryPage> {
                       ),
                       Chip(
                         label: Text(
-                          '滑动 ${res.steps} 步 · 未识别 ${res.shopUnknownCount}',
+                          '滑动 ${res.steps} 步 · 未识别 ${res.shopUnknownCount}${res.shopSkippedMaterials > 0 ? " · 跳过素材 ${res.shopSkippedMaterials}" : ""}',
                           style: const TextStyle(fontSize: 12),
                         ),
                       ),

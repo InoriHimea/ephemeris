@@ -3,8 +3,10 @@
 pub mod ai_assistant;
 pub mod assets_updater;
 pub mod auto_lock;
+pub mod backup;
 pub mod cron;
 pub mod fgo_planner;
+pub mod fgo_v2;
 pub mod live_runner;
 pub mod lock_audit;
 pub mod mm_runner;

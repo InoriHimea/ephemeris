@@ -36,6 +36,24 @@ fn default_max_locks() -> u32 {
 fn default_auto_lock_pages() -> u32 {
     60
 }
+fn default_max_present_claims() -> u32 {
+    50
+}
+fn default_max_fp_rolls() -> u32 {
+    50
+}
+fn default_max_lottery_boxes() -> u32 {
+    20
+}
+fn default_currency_per_box() -> u64 {
+    600
+}
+fn default_max_battle_runs() -> u32 {
+    5
+}
+fn default_ap_cost() -> u32 {
+    40
+}
 
 /// Top-level versioned declarative automation task script (`FEAT-CORE-07`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +177,77 @@ pub enum ScriptStep {
         #[serde(default)]
         max_arena_battles: u32,
     },
+    PresentBoxClaim {
+        #[serde(default)]
+        label: String,
+        #[serde(default = "default_true")]
+        enabled: bool,
+        #[serde(default = "default_true")]
+        dry_run: bool,
+        #[serde(default = "default_true")]
+        claim_exp: bool,
+        #[serde(default = "default_keep_five")]
+        max_exp_stack_size: u32,
+        #[serde(default = "default_true")]
+        protect_saint_quartz_and_tickets: bool,
+        #[serde(default = "default_max_present_claims")]
+        max_claims_per_run: u32,
+    },
+    FpGachaPipeline {
+        #[serde(default)]
+        label: String,
+        #[serde(default = "default_true")]
+        enabled: bool,
+        #[serde(default = "default_true")]
+        dry_run: bool,
+        #[serde(default = "default_max_fp_rolls")]
+        max_ten_rolls: u32,
+        #[serde(default)]
+        min_fp_reserve: u64,
+        /// One of: `stop_only`, `ce_bomb_then_resume`, `burn_low_star_then_resume`, `ce_bomb_and_burn_then_resume`.
+        #[serde(default)]
+        overflow_handler: String,
+        #[serde(default = "default_keep_five")]
+        max_cleanup_cycles: u32,
+    },
+    LotteryOpen {
+        #[serde(default)]
+        label: String,
+        #[serde(default = "default_true")]
+        enabled: bool,
+        #[serde(default = "default_true")]
+        dry_run: bool,
+        #[serde(default = "default_currency_per_box")]
+        currency_per_box: u64,
+        #[serde(default = "default_keep_one")]
+        current_box_index: u32,
+        #[serde(default = "default_max_lottery_boxes")]
+        max_boxes_per_run: u32,
+        #[serde(default)]
+        available_currency: u64,
+    },
+    BattleLoop {
+        #[serde(default)]
+        label: String,
+        #[serde(default = "default_true")]
+        enabled: bool,
+        #[serde(default = "default_true")]
+        dry_run: bool,
+        #[serde(default)]
+        script_name: String,
+        #[serde(default = "default_max_battle_runs")]
+        max_runs: u32,
+        #[serde(default = "default_ap_cost")]
+        ap_cost_per_run: u32,
+        /// Hard safety lock: MUST stay `false` (Saint Quartz AP refill is forbidden).
+        #[serde(default)]
+        allow_saint_quartz_refill: bool,
+        /// One of: `none_natural_ap_only`, `cobalt_sapling`, `bronze_apple`, `silver_apple`, `gold_apple`.
+        #[serde(default)]
+        apple_kind: String,
+        #[serde(default)]
+        max_apples_per_run: u32,
+    },
     Wait {
         #[serde(default)]
         label: String,
@@ -184,6 +273,10 @@ impl ScriptStep {
             Self::PlanMaintenance { .. } => "plan_maintenance",
             Self::AutoLock { .. } => "auto_lock",
             Self::MmDailyHarvest { .. } => "mm_daily_harvest",
+            Self::PresentBoxClaim { .. } => "present_box_claim",
+            Self::FpGachaPipeline { .. } => "fp_gacha_pipeline",
+            Self::LotteryOpen { .. } => "lottery_open",
+            Self::BattleLoop { .. } => "battle_loop",
             Self::Wait { .. } => "wait",
             Self::Note { .. } => "note",
         }
@@ -197,6 +290,10 @@ impl ScriptStep {
             | Self::PlanMaintenance { label, .. }
             | Self::AutoLock { label, .. }
             | Self::MmDailyHarvest { label, .. }
+            | Self::PresentBoxClaim { label, .. }
+            | Self::FpGachaPipeline { label, .. }
+            | Self::LotteryOpen { label, .. }
+            | Self::BattleLoop { label, .. }
             | Self::Wait { label, .. }
             | Self::Note { label, .. } => label,
         }
@@ -210,6 +307,10 @@ impl ScriptStep {
             | Self::PlanMaintenance { enabled, .. }
             | Self::AutoLock { enabled, .. }
             | Self::MmDailyHarvest { enabled, .. }
+            | Self::PresentBoxClaim { enabled, .. }
+            | Self::FpGachaPipeline { enabled, .. }
+            | Self::LotteryOpen { enabled, .. }
+            | Self::BattleLoop { enabled, .. }
             | Self::Wait { enabled, .. }
             | Self::Note { enabled, .. } => *enabled,
         }
@@ -483,6 +584,133 @@ pub fn validate_script(script: &TaskScript) -> ScriptValidationReport {
                     });
                 }
             }
+            ScriptStep::PresentBoxClaim {
+                dry_run,
+                enabled,
+                max_claims_per_run,
+                protect_saint_quartz_and_tickets,
+                ..
+            } => {
+                if *max_claims_per_run == 0 || *max_claims_per_run > 200 {
+                    issues.push(ScriptValidationIssue {
+                        severity: ValidationSeverity::Error,
+                        step_index: Some(idx),
+                        code: "INVALID_PRESENT_BOX_CLAIMS".into(),
+                        message: "present_box_claim 的 max_claims_per_run 须在 1..=200 之间".into(),
+                    });
+                }
+                if *enabled && !*protect_saint_quartz_and_tickets {
+                    issues.push(ScriptValidationIssue {
+                        severity: ValidationSeverity::Warning,
+                        step_index: Some(idx),
+                        code: "PRESENT_BOX_QUARTZ_UNPROTECTED".into(),
+                        message: "已关闭圣晶石/呼符留存保护，礼物箱中的圣晶石与呼符可能被一并领取"
+                            .into(),
+                    });
+                }
+                if *enabled && !*dry_run {
+                    requires_write_confirmation = true;
+                }
+            }
+            ScriptStep::FpGachaPipeline {
+                dry_run,
+                enabled,
+                max_ten_rolls,
+                max_cleanup_cycles,
+                ..
+            } => {
+                if *max_ten_rolls == 0 || *max_ten_rolls > 500 {
+                    issues.push(ScriptValidationIssue {
+                        severity: ValidationSeverity::Error,
+                        step_index: Some(idx),
+                        code: "INVALID_FP_TEN_ROLLS".into(),
+                        message: "fp_gacha_pipeline 的 max_ten_rolls 须在 1..=500 之间".into(),
+                    });
+                }
+                if *max_cleanup_cycles > 25 {
+                    issues.push(ScriptValidationIssue {
+                        severity: ValidationSeverity::Error,
+                        step_index: Some(idx),
+                        code: "INVALID_CLEANUP_CYCLES".into(),
+                        message: "fp_gacha_pipeline 的 max_cleanup_cycles 上限为 25".into(),
+                    });
+                }
+                if *enabled && !*dry_run {
+                    requires_write_confirmation = true;
+                }
+            }
+            ScriptStep::LotteryOpen {
+                dry_run,
+                enabled,
+                currency_per_box,
+                max_boxes_per_run,
+                ..
+            } => {
+                if *currency_per_box < 100 {
+                    issues.push(ScriptValidationIssue {
+                        severity: ValidationSeverity::Error,
+                        step_index: Some(idx),
+                        code: "INVALID_LOTTERY_CURRENCY".into(),
+                        message: "lottery_open 的 currency_per_box 不能小于 100".into(),
+                    });
+                }
+                if *max_boxes_per_run == 0 || *max_boxes_per_run > 200 {
+                    issues.push(ScriptValidationIssue {
+                        severity: ValidationSeverity::Error,
+                        step_index: Some(idx),
+                        code: "INVALID_LOTTERY_BOXES".into(),
+                        message: "lottery_open 的 max_boxes_per_run 须在 1..=200 之间".into(),
+                    });
+                }
+                if *enabled && !*dry_run {
+                    requires_write_confirmation = true;
+                }
+            }
+            ScriptStep::BattleLoop {
+                dry_run,
+                enabled,
+                max_runs,
+                ap_cost_per_run,
+                allow_saint_quartz_refill,
+                max_apples_per_run,
+                ..
+            } => {
+                if *allow_saint_quartz_refill {
+                    issues.push(ScriptValidationIssue {
+                        severity: ValidationSeverity::Error,
+                        step_index: Some(idx),
+                        code: "QUARTZ_AP_REFILL_FORBIDDEN".into(),
+                        message: "安全拦截：battle_loop 严禁启用圣晶石回体（allow_saint_quartz_refill 必须为 false）".into(),
+                    });
+                }
+                if *max_runs == 0 || *max_runs > 100 {
+                    issues.push(ScriptValidationIssue {
+                        severity: ValidationSeverity::Error,
+                        step_index: Some(idx),
+                        code: "INVALID_BATTLE_RUNS".into(),
+                        message: "battle_loop 的 max_runs 须在 1..=100 之间".into(),
+                    });
+                }
+                if *ap_cost_per_run == 0 || *ap_cost_per_run > 120 {
+                    issues.push(ScriptValidationIssue {
+                        severity: ValidationSeverity::Error,
+                        step_index: Some(idx),
+                        code: "INVALID_BATTLE_AP_COST".into(),
+                        message: "battle_loop 的 ap_cost_per_run 须在 1..=120 之间".into(),
+                    });
+                }
+                if *max_apples_per_run > 50 {
+                    issues.push(ScriptValidationIssue {
+                        severity: ValidationSeverity::Error,
+                        step_index: Some(idx),
+                        code: "INVALID_APPLE_QUOTA".into(),
+                        message: "battle_loop 的 max_apples_per_run 上限为 50".into(),
+                    });
+                }
+                if *enabled && !*dry_run {
+                    requires_write_confirmation = true;
+                }
+            }
             ScriptStep::Wait { ms, .. } => {
                 if *ms > MAX_WAIT_STEP_MS {
                     issues.push(ScriptValidationIssue {
@@ -663,6 +891,73 @@ pub fn builtin_fgo_cn_scripts() -> Vec<TaskScript> {
                     max_pages: 60,
                     auto_navigate: true,
                     asset_ids_filter: vec![],
+                },
+            ],
+        },
+        TaskScript {
+            schema_version: SCRIPT_SCHEMA_VERSION.to_owned(),
+            id: "fgo-cn-fp-gacha-cleanup-dryrun".to_owned(),
+            name: "FGO 友情池连抽 + 满仓搓丸子/变还一条龙（Dry-Run）".to_owned(),
+            version: "1.0.0".to_owned(),
+            game_id: "game-fgo-cn".to_owned(),
+            description: "先规划友情池连续 10 连与满仓搓丸子/一级低星变还循环（硬锁定友情池、硬保护友情稀有从者），随后衔接双仓维护计划核算。".to_owned(),
+            builtin: true,
+            steps: vec![
+                ScriptStep::FpGachaPipeline {
+                    label: "友情池 50 次 10 连 + 满仓搓丸子/变还规划（Dry-Run）".to_owned(),
+                    enabled: true,
+                    dry_run: true,
+                    max_ten_rolls: 50,
+                    min_fp_reserve: 0,
+                    overflow_handler: "ce_bomb_and_burn_then_resume".to_owned(),
+                    max_cleanup_cycles: 5,
+                },
+                ScriptStep::PlanMaintenance {
+                    label: "衔接核算一级自动强化/变还与二级高阶待办".to_owned(),
+                    enabled: true,
+                    include_enhancer: true,
+                    include_seller: true,
+                    enqueue_high_tier: false,
+                },
+            ],
+        },
+        TaskScript {
+            schema_version: SCRIPT_SCHEMA_VERSION.to_owned(),
+            id: "fgo-cn-lottery-and-present-box-dryrun".to_owned(),
+            name: "FGO 无限池抽箱 + 礼物箱条件清理 + 3T 周回演练（Dry-Run）".to_owned(),
+            version: "1.0.0".to_owned(),
+            game_id: "game-fgo-cn".to_owned(),
+            description: "演练 3T 周回战斗脚本（严禁圣晶石回体）、无限池自动抽箱（礼物箱水位护栏）与礼物箱条件领取（保护圣晶石与大包种火）。".to_owned(),
+            builtin: true,
+            steps: vec![
+                ScriptStep::BattleLoop {
+                    label: "标准 3T 周回战斗脚本预演（仅自然体力）".to_owned(),
+                    enabled: true,
+                    dry_run: true,
+                    script_name: "标准 3T 周回模板".to_owned(),
+                    max_runs: 3,
+                    ap_cost_per_run: 40,
+                    allow_saint_quartz_refill: false,
+                    apple_kind: "none_natural_ap_only".to_owned(),
+                    max_apples_per_run: 0,
+                },
+                ScriptStep::LotteryOpen {
+                    label: "无限池自动抽箱规划（第 1~10 箱）".to_owned(),
+                    enabled: true,
+                    dry_run: true,
+                    currency_per_box: 600,
+                    current_box_index: 1,
+                    max_boxes_per_run: 10,
+                    available_currency: 6_000,
+                },
+                ScriptStep::PresentBoxClaim {
+                    label: "礼物箱条件领取（种火≤4、保护圣晶石/呼符）".to_owned(),
+                    enabled: true,
+                    dry_run: true,
+                    claim_exp: true,
+                    max_exp_stack_size: 4,
+                    protect_saint_quartz_and_tickets: true,
+                    max_claims_per_run: 50,
                 },
             ],
         },

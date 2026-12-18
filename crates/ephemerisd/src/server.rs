@@ -4,8 +4,13 @@ use crate::ai_assistant::{
     advise_box_with_ai, analyze_live_screen_with_ai, load_ai_config, save_ai_config,
 };
 use crate::auto_lock::run_live_auto_lock;
+use crate::backup::{export_config_bundle, import_config_bundle};
 use crate::cron::CronSpec;
 use crate::fgo_planner::run_fgo_maintenance_planner;
+use crate::fgo_v2::{
+    run_fgo_battle_loop_planner, run_fgo_fp_gacha_planner, run_fgo_lottery_planner,
+    run_fgo_present_box_planner,
+};
 use crate::live_runner::{
     auto_discover_default_ephpack, build_ledger_gallery, capture_device_to_png,
     compute_and_export_duplicate_stats, ensure_account_profile, export_inventory_from_ledger,
@@ -41,19 +46,21 @@ use core_ipc::{
     error_codes, read_frame, write_frame, AccountDeleteParams, AccountProfileDto,
     AccountUpsertParams, AdbActionResult, AdbConnectParams, AdbDisconnectParams, AdbPairParams,
     AdbTcpipParams, AiAnalyzeScreenParams, AiBoxAdvisorParams, AiConfigDto, AssetsSyncParams,
-    AssetsSyncResult, AuditLogItemDto, CronScheduleIdParams, DaemonPingResult,
-    DaemonShutdownParams, DeviceCaptureParams, DeviceScrollTopParams, FgoPlanMaintenanceParams,
-    InventoryAutoLockParams, InventoryExportParams, InventoryLockAuditParams, InventoryScanParams,
-    IpcEndpoint, IpcListener, IpcStream, LedgerAuditLogsParams, LedgerDuplicateStatsParams,
-    LedgerGalleryParams, LedgerUpdateRetentionParams, LogsExportParams, LogsRecentParams,
-    ManagedProcessInfo, MmAnchorProfileSaveParams, MmAnchorSetParams, MmDailyHarvestParams,
-    MmInspectParams, NotifyConfigDto, NotifyTestParams, NotifyTestResult, PanicStopAllParams,
-    PanicStopAllResult, PanicStopEvent, PluginGetConfigParams, PluginSaveConfigParams,
-    PreviewSubscribeParams, ProcessListResult, ProcessStopAllParams, ProcessStopAllResult,
-    RpcNotification, RpcRequest, RpcResponse, ScriptIdParams, ScriptRunParams, ScriptSaveParams,
-    ScriptValidateParams, SessionIdParams, SessionStartParams, SessionState, SessionSummary,
-    ToolkitActionParams, ToolkitDeviceParams, ToolkitInstallPackageParams,
-    ToolkitInstallPresetParams, ToolkitProxyParams, VisionInspectParams, PROTOCOL_VERSION,
+    AssetsSyncResult, AuditLogItemDto, ConfigExportBundleParams, ConfigImportBundleParams,
+    CronScheduleIdParams, DaemonPingResult, DaemonShutdownParams, DeviceCaptureParams,
+    DeviceScrollTopParams, FgoBattleLoopPlanParams, FgoFpGachaPlanParams, FgoLotteryPlanParams,
+    FgoPlanMaintenanceParams, FgoPresentBoxPlanParams, InventoryAutoLockParams,
+    InventoryExportParams, InventoryLockAuditParams, InventoryScanParams, IpcEndpoint, IpcListener,
+    IpcStream, LedgerAuditLogsParams, LedgerDuplicateStatsParams, LedgerGalleryParams,
+    LedgerUpdateRetentionParams, LogsExportParams, LogsRecentParams, ManagedProcessInfo,
+    MmAnchorProfileSaveParams, MmAnchorSetParams, MmDailyHarvestParams, MmInspectParams,
+    NotifyConfigDto, NotifyTestParams, NotifyTestResult, PanicStopAllParams, PanicStopAllResult,
+    PanicStopEvent, PluginGetConfigParams, PluginSaveConfigParams, PreviewSubscribeParams,
+    ProcessListResult, ProcessStopAllParams, ProcessStopAllResult, RpcNotification, RpcRequest,
+    RpcResponse, ScriptIdParams, ScriptRunParams, ScriptSaveParams, ScriptValidateParams,
+    SessionIdParams, SessionStartParams, SessionState, SessionSummary, ToolkitActionParams,
+    ToolkitDeviceParams, ToolkitInstallPackageParams, ToolkitInstallPresetParams,
+    ToolkitProxyParams, VisionInspectParams, PROTOCOL_VERSION,
 };
 use core_ledger::{
     now_epoch_ms, AccountProfile, ActionPolicy, AuditEventType, CronSchedule, LedgerStore,
@@ -1835,6 +1842,84 @@ async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse 
             },
             Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
         },
+        "fgo.plan_present_box" => {
+            match serde_json::from_value::<FgoPresentBoxPlanParams>(req.params) {
+                Ok(p) => match run_fgo_present_box_planner(&p, &state.ledger) {
+                    Ok(res) => {
+                        RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                    }
+                    Err(err) => {
+                        RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                    }
+                },
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None)
+                }
+            }
+        }
+        "fgo.plan_fp_gacha" => match serde_json::from_value::<FgoFpGachaPlanParams>(req.params) {
+            Ok(p) => match run_fgo_fp_gacha_planner(&p, &state.ledger) {
+                Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null)),
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                }
+            },
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "fgo.plan_lottery" => match serde_json::from_value::<FgoLotteryPlanParams>(req.params) {
+            Ok(p) => match run_fgo_lottery_planner(&p, &state.ledger) {
+                Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null)),
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                }
+            },
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "fgo.plan_battle_loop" => {
+            match serde_json::from_value::<FgoBattleLoopPlanParams>(req.params) {
+                Ok(p) => match run_fgo_battle_loop_planner(&p, &state.ledger) {
+                    Ok(res) => {
+                        RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                    }
+                    Err(err) => {
+                        RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                    }
+                },
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None)
+                }
+            }
+        }
+        "config.export_bundle" => {
+            match serde_json::from_value::<ConfigExportBundleParams>(req.params) {
+                Ok(p) => match export_config_bundle(&p, &state.ledger) {
+                    Ok(res) => {
+                        RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                    }
+                    Err(err) => {
+                        RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                    }
+                },
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None)
+                }
+            }
+        }
+        "config.import_bundle" => {
+            match serde_json::from_value::<ConfigImportBundleParams>(req.params) {
+                Ok(p) => match import_config_bundle(&p, &state.ledger) {
+                    Ok(res) => {
+                        RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                    }
+                    Err(err) => {
+                        RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                    }
+                },
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None)
+                }
+            }
+        }
         other => RpcResponse::err(
             id,
             error_codes::METHOD_NOT_FOUND,
@@ -1942,17 +2027,50 @@ async fn execute_cron_schedule(
                 stage_notes.push("mm_harvest=skipped(no_online_device)".to_owned());
                 continue;
             };
+            let mm_saved = profile
+                .as_ref()
+                .and_then(|p| p.plugin_configs_json.get("mm-daily-routine"));
             let mm_params = MmDailyHarvestParams {
                 account_profile_id: sched.account_profile_id.clone(),
                 device_uri: dev_uri.clone(),
-                tasks: vec![],
-                dry_run: true,
-                only_when_red_dot_present: false,
+                tasks: mm_saved
+                    .and_then(|v| v.get("tasks"))
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                dry_run: mm_saved
+                    .and_then(|v| v.get("dry_run"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                only_when_red_dot_present: mm_saved
+                    .and_then(|v| v.get("only_when_red_dot_present"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
                 allow_uncalibrated_live: false,
-                max_fast_battle_runs: 1,
-                max_tower_sweeps: 3,
-                max_arena_battles: 5,
-                step_delay_ms: 950,
+                max_fast_battle_runs: mm_saved
+                    .and_then(|v| v.get("max_fast_battle_runs"))
+                    .and_then(|v| v.as_u64())
+                    .map(|n| (n as u32).clamp(1, 1))
+                    .unwrap_or(1),
+                max_tower_sweeps: mm_saved
+                    .and_then(|v| v.get("max_tower_sweeps"))
+                    .and_then(|v| v.as_u64())
+                    .map(|n| (n as u32).clamp(1, 3))
+                    .unwrap_or(3),
+                max_arena_battles: mm_saved
+                    .and_then(|v| v.get("max_arena_battles"))
+                    .and_then(|v| v.as_u64())
+                    .map(|n| (n as u32).clamp(1, 5))
+                    .unwrap_or(5),
+                step_delay_ms: mm_saved
+                    .and_then(|v| v.get("step_delay_ms"))
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n.clamp(450, 5_000))
+                    .unwrap_or(950),
             };
             match run_live_mm_daily_harvest(&mm_params, &state.ledger, None, |_, _| {}).await {
                 Ok(res) => {
@@ -1967,6 +2085,83 @@ async fn execute_cron_schedule(
                 Err(err) => {
                     had_error = true;
                     stage_notes.push(format!("mm_harvest=err({err})"));
+                }
+            }
+        } else if step_name == "fgo-present-box" {
+            match run_fgo_present_box_planner(
+                &FgoPresentBoxPlanParams {
+                    account_profile_id: sched.account_profile_id.clone(),
+                    game_id: profile
+                        .as_ref()
+                        .map(|p| p.game_id.clone())
+                        .unwrap_or_else(|| "game-fgo-cn".to_owned()),
+                    config_override: None,
+                    sample_entries: vec![],
+                    dry_run: true,
+                },
+                &state.ledger,
+            ) {
+                Ok(res) => {
+                    stage_notes.push(format!(
+                        "present_box=ok(claim={},skip={})",
+                        res.planned_claim_count, res.skipped_count
+                    ));
+                }
+                Err(err) => {
+                    had_error = true;
+                    stage_notes.push(format!("present_box=err({err})"));
+                }
+            }
+        } else if step_name == "fgo-fp-gacha" {
+            match run_fgo_fp_gacha_planner(
+                &FgoFpGachaPlanParams {
+                    account_profile_id: sched.account_profile_id.clone(),
+                    game_id: profile
+                        .as_ref()
+                        .map(|p| p.game_id.clone())
+                        .unwrap_or_else(|| "game-fgo-cn".to_owned()),
+                    current_fp: None,
+                    daily_free_roll_available: None,
+                    config_override: None,
+                    dry_run: true,
+                },
+                &state.ledger,
+            ) {
+                Ok(res) => {
+                    stage_notes.push(format!(
+                        "fp_gacha=ok(rolls={},cleanups={})",
+                        res.planned_ten_rolls, res.planned_cleanup_cycles
+                    ));
+                }
+                Err(err) => {
+                    had_error = true;
+                    stage_notes.push(format!("fp_gacha=err({err})"));
+                }
+            }
+        } else if step_name == "fgo-lottery-farmer" {
+            match run_fgo_lottery_planner(
+                &FgoLotteryPlanParams {
+                    account_profile_id: sched.account_profile_id.clone(),
+                    game_id: profile
+                        .as_ref()
+                        .map(|p| p.game_id.clone())
+                        .unwrap_or_else(|| "game-fgo-cn".to_owned()),
+                    available_currency: None,
+                    current_present_box_entries: None,
+                    config_override: None,
+                    dry_run: true,
+                },
+                &state.ledger,
+            ) {
+                Ok(res) => {
+                    stage_notes.push(format!(
+                        "lottery=ok(boxes={},handoffs={})",
+                        res.planned_boxes, res.present_box_handoffs
+                    ));
+                }
+                Err(err) => {
+                    had_error = true;
+                    stage_notes.push(format!("lottery=err({err})"));
                 }
             }
         } else if step_name == "fgo-maintenance-planner" {

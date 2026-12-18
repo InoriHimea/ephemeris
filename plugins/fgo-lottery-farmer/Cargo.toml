@@ -1,0 +1,17 @@
+[package]
+name = "fgo-lottery-farmer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "MIT OR Apache-2.0"
+description = "FGO CN infinite lottery box opener and deterministic 3T battle-loop assistant plugin (FEAT-V2-02)"
+
+[lints]
+workspace = true
+
+[dependencies]
+ephemeris-plugin-sdk.workspace = true
+serde.workspace = true
+serde_json.workspace = true

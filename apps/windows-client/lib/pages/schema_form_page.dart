@@ -15,6 +15,17 @@ class _SchemaFormPageState extends State<SchemaFormPage> {
   String _selectedPlugin = 'fgo-card-seller';
   final TextEditingController _epkgPathCtrl = TextEditingController();
   final TextEditingController _proxyCtrl = TextEditingController();
+  final TextEditingController _bundlePathCtrl = TextEditingController();
+  final TextEditingController _bundleShaCtrl = TextEditingController();
+
+  static const Map<String, String> _pluginLabels = {
+    'fgo-card-seller': '灵基变还',
+    'fgo-card-enhancer': '强化与搓丸子',
+    'fgo-present-box': '礼物箱领取',
+    'fgo-fp-gacha': '友情池连抽',
+    'fgo-lottery-farmer': '无限池抽箱',
+    'mm-daily-routine': 'MM 日常收菜',
+  };
 
   static const Map<String, Map<String, dynamic>> _schemas = {
     'fgo-card-seller': {
@@ -85,6 +96,170 @@ class _SchemaFormPageState extends State<SchemaFormPage> {
         },
       },
     },
+    'fgo-present-box': {
+      'title': 'fgo-present-box（礼物箱条件领取 · FEAT-V2-01）配置',
+      'properties': {
+        'dry_run': {
+          'type': 'boolean',
+          'title': '默认 Dry-Run 仅预览待领清单（关闭才允许实机点击）',
+          'default': true,
+        },
+        'claim_exp': {
+          'type': 'boolean',
+          'title': '按堆叠上限自动领取经验值种火',
+          'default': true,
+        },
+        'max_exp_stack_size': {
+          'type': 'integer',
+          'title': '单条种火领取堆叠上限（超出则保留在礼物箱屯仓）',
+          'minimum': 1,
+          'maximum': 25,
+          'default': 4,
+        },
+        'claim_non_slot_currencies': {
+          'type': 'boolean',
+          'title': '领取绿方 / 友情点 / QP / 素材（不占卡槽）',
+          'default': true,
+        },
+        'protect_saint_quartz_and_tickets': {
+          'type': 'boolean',
+          'title': '圣晶石与呼符硬保护（默认留存礼物箱绝不自动领取）',
+          'default': true,
+        },
+        'min_free_servant_slots': {
+          'type': 'integer',
+          'title': '现行所持从者/种火安全预留空位（低于即 Fail-Closed 停机）',
+          'minimum': 5,
+          'maximum': 100,
+          'default': 15,
+        },
+        'max_claims_per_run': {
+          'type': 'integer',
+          'title': '单轮最多领取条数上限',
+          'minimum': 1,
+          'maximum': 200,
+          'default': 50,
+        },
+      },
+    },
+    'fgo-fp-gacha': {
+      'title': 'fgo-fp-gacha（友情池连抽与满仓清理 · FEAT-V2-01）配置',
+      'properties': {
+        'dry_run': {
+          'type': 'boolean',
+          'title': '默认 Dry-Run 仅演练抽卡与清理流水线',
+          'default': true,
+        },
+        'include_daily_free_roll': {
+          'type': 'boolean',
+          'title': '优先消耗每日免费 10 连',
+          'default': true,
+        },
+        'max_ten_rolls': {
+          'type': 'integer',
+          'title': '单轮最多执行 10 连次数（硬锁定友情池，严禁碰圣晶石池）',
+          'minimum': 1,
+          'maximum': 200,
+          'default': 50,
+        },
+        'overflow_handler': {
+          'type': 'string',
+          'title': '满仓后自动清理交接策略',
+          'enum': [
+            'ce_bomb_and_burn_then_resume',
+            'ce_bomb_then_resume',
+            'burn_low_star_then_resume',
+            'stop_only',
+          ],
+          'default': 'ce_bomb_and_burn_then_resume',
+        },
+        'max_cleanup_cycles': {
+          'type': 'integer',
+          'title': '单轮最大满仓自动清理循环次数',
+          'minimum': 0,
+          'maximum': 25,
+          'default': 5,
+        },
+        'protect_fp_rare_servants': {
+          'type': 'boolean',
+          'title': '永久硬保护友情池稀有从者（安哥拉曼纽/莉莉/哈贝喵/织田信胜/玛丽·安宁）',
+          'default': true,
+        },
+      },
+    },
+    'fgo-lottery-farmer': {
+      'title': 'fgo-lottery-farmer（无限池抽箱与周回 · FEAT-V2-02）配置',
+      'properties': {
+        'dry_run': {
+          'type': 'boolean',
+          'title': '默认 Dry-Run 仅演练抽箱规划',
+          'default': true,
+        },
+        'current_box_index': {
+          'type': 'integer',
+          'title': '当前所在箱号（1~10 箱允许大奖重置，11+ 箱抽空重置支持百连）',
+          'minimum': 1,
+          'maximum': 200,
+          'default': 1,
+        },
+        'early_reset_until_box': {
+          'type': 'integer',
+          'title': '大奖提前重置截至箱号（0=全箱抽空）',
+          'minimum': 0,
+          'maximum': 10,
+          'default': 10,
+        },
+        'max_boxes_per_run': {
+          'type': 'integer',
+          'title': '单轮最多抽箱数上限',
+          'minimum': 1,
+          'maximum': 100,
+          'default': 20,
+        },
+        'max_present_box_entries_before_pause': {
+          'type': 'integer',
+          'title': '礼物箱安全水位上限（最高 390 / 400）',
+          'minimum': 100,
+          'maximum': 390,
+          'default': 350,
+        },
+        'on_box_full': {
+          'type': 'string',
+          'title': '礼物箱触及水位时的处理策略',
+          'enum': ['stop_fail_closed', 'handoff_present_box_and_ce_bomb'],
+          'default': 'stop_fail_closed',
+        },
+      },
+    },
+    'mm-daily-routine': {
+      'title': 'mm-daily-routine（MementoMori 每日收菜 · FEAT-V2-03）配置',
+      'properties': {
+        'dry_run': {
+          'type': 'boolean',
+          'title': 'Cron 定时触发时默认 Dry-Run 试运行（零花钻护栏永久锁定）',
+          'default': true,
+        },
+        'only_when_red_dot_present': {
+          'type': 'boolean',
+          'title': '仅在检测到红点徽标时进入对应模块',
+          'default': false,
+        },
+        'max_tower_sweeps': {
+          'type': 'integer',
+          'title': '无穷之塔每日免费扫荡上限',
+          'minimum': 1,
+          'maximum': 3,
+          'default': 3,
+        },
+        'max_arena_battles': {
+          'type': 'integer',
+          'title': '竞技场每日免费挑战上限',
+          'minimum': 1,
+          'maximum': 5,
+          'default': 5,
+        },
+      },
+    },
   };
 
   Map<String, dynamic> _values = {};
@@ -100,6 +275,8 @@ class _SchemaFormPageState extends State<SchemaFormPage> {
   void dispose() {
     _epkgPathCtrl.dispose();
     _proxyCtrl.dispose();
+    _bundlePathCtrl.dispose();
+    _bundleShaCtrl.dispose();
     super.dispose();
   }
 
@@ -159,22 +336,22 @@ class _SchemaFormPageState extends State<SchemaFormPage> {
                 '插件策略配置与扩展管理 (${daemon.activeAccountId})',
                 style: Theme.of(context).textTheme.headlineSmall,
               ),
-              SegmentedButton<String>(
-                segments: const [
-                  ButtonSegment(
-                    value: 'fgo-card-seller',
-                    label: Text('灵基变还'),
-                  ),
-                  ButtonSegment(
-                    value: 'fgo-card-enhancer',
-                    label: Text('强化与搓丸子'),
-                  ),
-                ],
-                selected: {_selectedPlugin},
-                onSelectionChanged: (s) {
-                  setState(() => _selectedPlugin = s.first);
-                  _loadCurrentConfig();
-                },
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: _pluginLabels.entries
+                    .map(
+                      (e) => ChoiceChip(
+                        label: Text(e.value),
+                        selected: _selectedPlugin == e.key,
+                        onSelected: (sel) {
+                          if (!sel) return;
+                          setState(() => _selectedPlugin = e.key);
+                          _loadCurrentConfig();
+                        },
+                      ),
+                    )
+                    .toList(),
               ),
               FilledButton.icon(
                 onPressed: (daemon.connected && !_loading)
@@ -299,6 +476,189 @@ class _SchemaFormPageState extends State<SchemaFormPage> {
                             : null,
                         icon: const Icon(Icons.sync, size: 18),
                         label: const Text('触发同步/重建'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          // V2 FGO Extension Planners Dry-Run Sandbox (`FEAT-V2-01` / `FEAT-V2-02`)
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'FGO V2 扩展插件规划演练台（Dry-Run · 零圣晶石红线保护）',
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      FilledButton.tonalIcon(
+                        onPressed: (daemon.connected && !daemon.v2PlannerBusy)
+                            ? () => daemon.runFgoV2Planner('fgo-present-box')
+                            : null,
+                        icon: const Icon(Icons.card_giftcard, size: 18),
+                        label: const Text('演练礼物箱领取'),
+                      ),
+                      FilledButton.tonalIcon(
+                        onPressed: (daemon.connected && !daemon.v2PlannerBusy)
+                            ? () => daemon.runFgoV2Planner('fgo-fp-gacha')
+                            : null,
+                        icon: const Icon(Icons.auto_awesome, size: 18),
+                        label: const Text('演练友情池连抽'),
+                      ),
+                      FilledButton.tonalIcon(
+                        onPressed: (daemon.connected && !daemon.v2PlannerBusy)
+                            ? () => daemon.runFgoV2Planner('fgo-lottery-open')
+                            : null,
+                        icon: const Icon(Icons.inventory_2_outlined, size: 18),
+                        label: const Text('演练无限池抽箱'),
+                      ),
+                      FilledButton.tonalIcon(
+                        onPressed: (daemon.connected && !daemon.v2PlannerBusy)
+                            ? () => daemon.runFgoV2Planner('fgo-battle-loop')
+                            : null,
+                        icon: const Icon(Icons.sports_martial_arts, size: 18),
+                        label: const Text('演练 3T 周回脚本'),
+                      ),
+                    ],
+                  ),
+                  if (daemon.lastV2PlanSummary != null) ...[
+                    const SizedBox(height: 10),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: Colors.blueGrey.shade50,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: Colors.blueGrey.shade200),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '${daemon.lastV2PlanSummary!.title}：${daemon.lastV2PlanSummary!.summary}',
+                            style: const TextStyle(fontWeight: FontWeight.w600),
+                          ),
+                          for (final note
+                              in daemon.lastV2PlanSummary!.safetyNotes)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 4),
+                              child: Text(
+                                '· $note',
+                                style: const TextStyle(fontSize: 12),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          // Portable Local-First Config & Scripts Bundle (`FEAT-V2-04`)
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '本地便携配置、策略与脚本快照备份 / 恢复 (FEAT-V2-04)',
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      FilledButton.icon(
+                        onPressed: (daemon.connected && !daemon.v2PlannerBusy)
+                            ? () async {
+                                final exported =
+                                    await daemon.exportConfigBundle();
+                                if (exported != null && mounted) {
+                                  _bundlePathCtrl.text = exported.bundlePath;
+                                  _bundleShaCtrl.text = exported.sha256;
+                                }
+                              }
+                            : null,
+                        icon: const Icon(Icons.backup_outlined, size: 18),
+                        label: const Text('一键导出脱敏配置包'),
+                      ),
+                      if (daemon.lastBundleExport != null)
+                        Text(
+                          '已导出：账号 ${daemon.lastBundleExport!.accountCount} · 策略 ${daemon.lastBundleExport!.retentionPolicyCount} · 定时 ${daemon.lastBundleExport!.cronScheduleCount} · 自定义脚本 ${daemon.lastBundleExport!.customScriptCount}',
+                          style: const TextStyle(
+                              fontSize: 12, color: Colors.green),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        flex: 3,
+                        child: TextField(
+                          controller: _bundlePathCtrl,
+                          decoration: const InputDecoration(
+                            labelText: '配置快照包路径 (ephemeris-bundle-*.json)',
+                            isDense: true,
+                            border: OutlineInputBorder(),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        flex: 2,
+                        child: TextField(
+                          controller: _bundleShaCtrl,
+                          decoration: const InputDecoration(
+                            labelText: '可选 SHA-256 校验值',
+                            isDense: true,
+                            border: OutlineInputBorder(),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      OutlinedButton(
+                        onPressed: (daemon.connected && !daemon.v2PlannerBusy)
+                            ? () {
+                                final p = _bundlePathCtrl.text.trim();
+                                if (p.isEmpty) return;
+                                daemon.importConfigBundle(
+                                  bundlePath: p,
+                                  dryRun: true,
+                                  expectedSha256: _bundleShaCtrl.text,
+                                );
+                              }
+                            : null,
+                        child: const Text('预检'),
+                      ),
+                      const SizedBox(width: 6),
+                      FilledButton.tonal(
+                        onPressed: (daemon.connected && !daemon.v2PlannerBusy)
+                            ? () {
+                                final p = _bundlePathCtrl.text.trim();
+                                if (p.isEmpty) return;
+                                daemon.importConfigBundle(
+                                  bundlePath: p,
+                                  dryRun: false,
+                                  expectedSha256: _bundleShaCtrl.text,
+                                );
+                              }
+                            : null,
+                        child: const Text('导入恢复'),
                       ),
                     ],
                   ),

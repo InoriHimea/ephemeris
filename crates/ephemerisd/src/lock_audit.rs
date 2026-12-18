@@ -63,6 +63,9 @@ struct SeenCard {
     locked: bool,
     /// Empty grid slot after the last card of the list (neither locked nor unlocked).
     empty: bool,
+    /// Unlocked enhancement material (`exp:*` / `fou:*`) seen on the `servant` tab and excluded
+    /// from the servant-only ledger comparison.
+    skipped_material: bool,
     asset_id: Option<String>,
 }
 
@@ -334,10 +337,11 @@ where
     let t0 = Instant::now();
     let is_cancelled = || cancel_rx.is_some_and(|rx| *rx.borrow());
     let max_steps = params.max_steps.clamp(1, MAX_STEPS_CAP);
-    let (allowed_prefixes, expected_tab): (&[&str], ReturnShopTab) =
+    let (allowed_prefixes, expected_tab, skip_materials): (&[&str], ReturnShopTab, bool) =
         match params.asset_category.as_str() {
-            "craft_essence" => (&["ce:"], ReturnShopTab::CraftEssence),
-            "command_code" => (&["cc:"], ReturnShopTab::CommandCode),
+            "servant" => (&["svt:", "exp:", "fou:"], ReturnShopTab::Servant, true),
+            "craft_essence" => (&["ce:"], ReturnShopTab::CraftEssence, false),
+            "command_code" => (&["cc:"], ReturnShopTab::CommandCode, false),
             other => bail!("lock audit does not support asset category `{other}`"),
         };
     let geometry = RETURN_SHOP_GEOMETRY;
@@ -431,12 +435,20 @@ where
                 geometry,
             );
             let mut empty = false;
+            let mut skipped_material = false;
             let asset_id = if locked {
                 locked_seen += 1;
                 None
             } else {
                 match identify(&prev, card.bounds, pack, allowed_prefixes) {
-                    Identified::Card(id) => Some(id),
+                    Identified::Card(id) => {
+                        if skip_materials && (id.starts_with("exp:") || id.starts_with("fou:")) {
+                            skipped_material = true;
+                            None
+                        } else {
+                            Some(id)
+                        }
+                    }
                     Identified::Empty => {
                         empty = true;
                         None
@@ -453,6 +465,7 @@ where
                     index,
                     locked,
                     empty,
+                    skipped_material,
                     asset_id,
                 },
             );
@@ -560,11 +573,15 @@ fn build_result(
 ) -> InventoryLockAuditResult {
     let mut shop: BTreeMap<String, u32> = BTreeMap::new();
     let mut shop_unlocked_total = 0u32;
+    let mut shop_skipped_materials = 0u32;
     let mut first_locked: Option<usize> = None;
     let mut last_unlocked: Option<usize> = None;
     for card in seen.values().filter(|c| !c.empty) {
         if card.locked {
             first_locked = first_locked.or(Some(card.index));
+        } else if card.skipped_material {
+            shop_skipped_materials += 1;
+            last_unlocked = Some(card.index);
         } else {
             shop_unlocked_total += 1;
             last_unlocked = Some(card.index);
@@ -628,6 +645,7 @@ fn build_result(
         ledger_captured_at_ms: ledger_rows.first().map(|r| r.captured_at),
         steps,
         shop_unlocked_total,
+        shop_skipped_materials,
         shop_unknown_count: unknown,
         shop_locked_seen: locked_seen,
         ledger_unlocked_total,
@@ -652,9 +670,97 @@ mod tests {
                 index,
                 locked,
                 empty: false,
+                skipped_material: false,
                 asset_id: (!locked).then(|| format!("ce:{index}")),
             },
         )
+    }
+
+    #[test]
+    fn servant_audit_skips_unlocked_enhancement_materials_in_ledger_comparison() {
+        let mut seen = BTreeMap::new();
+        seen.insert(
+            0,
+            SeenCard {
+                index: 0,
+                locked: false,
+                empty: false,
+                skipped_material: true,
+                asset_id: None,
+            },
+        );
+        seen.insert(
+            1,
+            SeenCard {
+                index: 1,
+                locked: false,
+                empty: false,
+                skipped_material: false,
+                asset_id: Some("svt:100100".into()),
+            },
+        );
+        for i in 5..10 {
+            seen.insert(
+                i,
+                SeenCard {
+                    index: i,
+                    locked: true,
+                    empty: false,
+                    skipped_material: false,
+                    asset_id: None,
+                },
+            );
+        }
+        let ledger_rows = vec![AssetRecord {
+            instance_uid: "uid-1".into(),
+            snapshot_id: "snap-1".into(),
+            account_profile_id: ephemeris_plugin_sdk::AccountProfileId::new("acc-test"),
+            game_id: "game-fgo-cn".into(),
+            container_id: "inventory".into(),
+            asset_id: "svt:100100".into(),
+            asset_category: "servant".into(),
+            rarity: 3,
+            is_locked: false,
+            confidence: 0.999,
+            grid_order_index: 0,
+            attrs_json: serde_json::json!({}),
+            captured_at: 1,
+        }];
+        let pack = LoadedFeaturePack {
+            pack_version: "test".into(),
+            path: std::path::PathBuf::from("test.ephpack"),
+            catalog: std::collections::HashMap::new(),
+            catalog_order: Vec::new(),
+            feature_index: core_vision::FeatureIndex::new(Vec::new(), Vec::new()),
+            thumbs: BTreeMap::new(),
+        };
+        let params = InventoryLockAuditParams {
+            account_profile_id: ephemeris_plugin_sdk::AccountProfileId::new("acc-test"),
+            game_id: "game-fgo-cn".into(),
+            device_uri: "mock://test".into(),
+            container_id: "inventory".into(),
+            asset_category: "servant".into(),
+            max_steps: 20,
+            pack_path: None,
+        };
+        let res = build_result(
+            seen,
+            &ledger_rows,
+            &pack,
+            &params,
+            "snap-1".into(),
+            1,
+            5,
+            0,
+            true,
+            false,
+            10,
+        );
+        assert!(res.matches);
+        assert_eq!(res.shop_unlocked_total, 1);
+        assert_eq!(res.shop_skipped_materials, 1);
+        assert_eq!(res.ledger_unlocked_total, 1);
+        assert!(res.items.is_empty());
     }
 
     #[test]

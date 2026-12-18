@@ -1661,6 +1661,7 @@ class InventoryLockAuditResultModel {
   final int? ledgerCapturedAtMs;
   final int steps;
   final int shopUnlockedTotal;
+  final int shopSkippedMaterials;
   final int shopUnknownCount;
   final int shopLockedSeen;
   final int ledgerUnlockedTotal;
@@ -1681,6 +1682,7 @@ class InventoryLockAuditResultModel {
     required this.ledgerCapturedAtMs,
     required this.steps,
     required this.shopUnlockedTotal,
+    this.shopSkippedMaterials = 0,
     required this.shopUnknownCount,
     required this.shopLockedSeen,
     required this.ledgerUnlockedTotal,
@@ -1703,6 +1705,8 @@ class InventoryLockAuditResultModel {
       ledgerCapturedAtMs: (j['ledger_captured_at_ms'] as num?)?.toInt(),
       steps: (j['steps'] as num?)?.toInt() ?? 0,
       shopUnlockedTotal: (j['shop_unlocked_total'] as num?)?.toInt() ?? 0,
+      shopSkippedMaterials:
+          (j['shop_skipped_materials'] as num?)?.toInt() ?? 0,
       shopUnknownCount: (j['shop_unknown_count'] as num?)?.toInt() ?? 0,
       shopLockedSeen: (j['shop_locked_seen'] as num?)?.toInt() ?? 0,
       ledgerUnlockedTotal: (j['ledger_unlocked_total'] as num?)?.toInt() ?? 0,
@@ -1716,6 +1720,109 @@ class InventoryLockAuditResultModel {
           .toList(),
       matches: (j['matches'] as bool?) ?? false,
       elapsedMs: (j['elapsed_ms'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class FgoV2PlanSummaryModel {
+  final String pluginId;
+  final String title;
+  final bool dryRun;
+  final String summary;
+  final List<String> safetyNotes;
+  final Map<String, dynamic> rawPlan;
+
+  const FgoV2PlanSummaryModel({
+    required this.pluginId,
+    required this.title,
+    required this.dryRun,
+    required this.summary,
+    required this.safetyNotes,
+    required this.rawPlan,
+  });
+}
+
+class ConfigExportBundleModel {
+  final String bundlePath;
+  final String schemaVersion;
+  final String sha256;
+  final int accountCount;
+  final int retentionPolicyCount;
+  final int cronScheduleCount;
+  final int customScriptCount;
+  final bool includesMmAnchors;
+  final bool secretsRedacted;
+
+  const ConfigExportBundleModel({
+    required this.bundlePath,
+    required this.schemaVersion,
+    required this.sha256,
+    required this.accountCount,
+    required this.retentionPolicyCount,
+    required this.cronScheduleCount,
+    required this.customScriptCount,
+    required this.includesMmAnchors,
+    required this.secretsRedacted,
+  });
+
+  factory ConfigExportBundleModel.fromJson(Map<String, dynamic> j) {
+    return ConfigExportBundleModel(
+      bundlePath: (j['bundle_path'] as String?) ?? '',
+      schemaVersion: (j['schema_version'] as String?) ?? '',
+      sha256: (j['sha256'] as String?) ?? '',
+      accountCount: (j['account_count'] as num?)?.toInt() ?? 0,
+      retentionPolicyCount:
+          (j['retention_policy_count'] as num?)?.toInt() ?? 0,
+      cronScheduleCount: (j['cron_schedule_count'] as num?)?.toInt() ?? 0,
+      customScriptCount: (j['custom_script_count'] as num?)?.toInt() ?? 0,
+      includesMmAnchors: (j['includes_mm_anchors'] as bool?) ?? false,
+      secretsRedacted: (j['secrets_redacted'] as bool?) ?? true,
+    );
+  }
+}
+
+class ConfigImportBundleModel {
+  final bool ok;
+  final bool dryRun;
+  final String bundlePath;
+  final String sha256;
+  final int accountsImported;
+  final int retentionPoliciesImported;
+  final int cronSchedulesImported;
+  final int customScriptsImported;
+  final bool mmAnchorsImported;
+  final List<String> warnings;
+
+  const ConfigImportBundleModel({
+    required this.ok,
+    required this.dryRun,
+    required this.bundlePath,
+    required this.sha256,
+    required this.accountsImported,
+    required this.retentionPoliciesImported,
+    required this.cronSchedulesImported,
+    required this.customScriptsImported,
+    required this.mmAnchorsImported,
+    required this.warnings,
+  });
+
+  factory ConfigImportBundleModel.fromJson(Map<String, dynamic> j) {
+    return ConfigImportBundleModel(
+      ok: (j['ok'] as bool?) ?? false,
+      dryRun: (j['dry_run'] as bool?) ?? true,
+      bundlePath: (j['bundle_path'] as String?) ?? '',
+      sha256: (j['sha256'] as String?) ?? '',
+      accountsImported: (j['accounts_imported'] as num?)?.toInt() ?? 0,
+      retentionPoliciesImported:
+          (j['retention_policies_imported'] as num?)?.toInt() ?? 0,
+      cronSchedulesImported:
+          (j['cron_schedules_imported'] as num?)?.toInt() ?? 0,
+      customScriptsImported:
+          (j['custom_scripts_imported'] as num?)?.toInt() ?? 0,
+      mmAnchorsImported: (j['mm_anchors_imported'] as bool?) ?? false,
+      warnings: (j['warnings'] as List<dynamic>? ?? const [])
+          .map((e) => e.toString())
+          .toList(),
     );
   }
 }

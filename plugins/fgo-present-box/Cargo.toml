@@ -1,0 +1,17 @@
+[package]
+name = "fgo-present-box"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "MIT OR Apache-2.0"
+description = "FGO CN conditional present box claimer plugin with warehouse capacity guards (FEAT-V2-01)"
+
+[lints]
+workspace = true
+
+[dependencies]
+ephemeris-plugin-sdk.workspace = true
+serde.workspace = true
+serde_json.workspace = true

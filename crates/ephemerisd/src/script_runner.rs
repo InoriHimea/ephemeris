@@ -4,6 +4,10 @@
 use crate::ai_assistant::configured_ai_recovery_budget;
 use crate::auto_lock::run_live_auto_lock;
 use crate::fgo_planner::run_fgo_maintenance_planner;
+use crate::fgo_v2::{
+    run_fgo_battle_loop_planner, run_fgo_fp_gacha_planner, run_fgo_lottery_planner,
+    run_fgo_present_box_planner,
+};
 use crate::live_runner::{
     auto_discover_default_ephpack, compute_and_export_duplicate_stats,
     ensure_target_container_and_tab, scan_live_inventory, LoadedFeaturePack, NavOutcome,
@@ -16,7 +20,8 @@ use core_engine::{
 };
 use core_hal::open_live_driver;
 use core_ipc::{
-    FgoPlanMaintenanceParams, InventoryAutoLockParams, InventoryScanParams,
+    FgoBattleLoopPlanParams, FgoFpGachaPlanParams, FgoLotteryPlanParams, FgoPlanMaintenanceParams,
+    FgoPresentBoxPlanParams, InventoryAutoLockParams, InventoryScanParams,
     LedgerDuplicateStatsParams, MmDailyHarvestParams, ScriptListResult, ScriptRunParams,
     ScriptRunResult, ScriptStepOutcomeDto, ScriptSummaryDto, ScriptValidateResult,
     ScriptValidationIssueDto,
@@ -404,6 +409,149 @@ where
                     if *max_tower_sweeps == 0 { 3 } else { *max_tower_sweeps },
                     if *max_arena_battles == 0 { 5 } else { *max_arena_battles },
                 ),
+                ScriptStep::PresentBoxClaim {
+                    claim_exp,
+                    max_exp_stack_size,
+                    protect_saint_quartz_and_tickets,
+                    max_claims_per_run,
+                    ..
+                } => {
+                    let preview = run_fgo_present_box_planner(
+                        &FgoPresentBoxPlanParams {
+                            account_profile_id: params.account_profile_id.clone(),
+                            game_id: script.game_id.clone(),
+                            config_override: Some(serde_json::json!({
+                                "dry_run": true,
+                                "claim_exp": claim_exp,
+                                "max_exp_stack_size": max_exp_stack_size,
+                                "protect_saint_quartz_and_tickets": protect_saint_quartz_and_tickets,
+                                "max_claims_per_run": max_claims_per_run
+                            })),
+                            sample_entries: vec![],
+                            dry_run: true,
+                        },
+                        ledger,
+                    );
+                    match preview {
+                        Ok(r) => format!(
+                            "[Dry-Run] 礼物箱领取预览：计划领取 {} 条 · 跳过 {} 条（空位 从者={}, 礼装={}）",
+                            r.planned_claim_count, r.skipped_count, r.free_servant_slots, r.free_ce_slots
+                        ),
+                        Err(err) => format!("[Dry-Run] 礼物箱规划失败: {err}"),
+                    }
+                }
+                ScriptStep::FpGachaPipeline {
+                    max_ten_rolls,
+                    min_fp_reserve,
+                    overflow_handler,
+                    max_cleanup_cycles,
+                    ..
+                } => {
+                    let handler = if overflow_handler.trim().is_empty() {
+                        "ce_bomb_and_burn_then_resume"
+                    } else {
+                        overflow_handler.as_str()
+                    };
+                    let preview = run_fgo_fp_gacha_planner(
+                        &FgoFpGachaPlanParams {
+                            account_profile_id: params.account_profile_id.clone(),
+                            game_id: script.game_id.clone(),
+                            current_fp: None,
+                            daily_free_roll_available: None,
+                            config_override: Some(serde_json::json!({
+                                "dry_run": true,
+                                "allow_paid_banner": false,
+                                "max_ten_rolls": max_ten_rolls,
+                                "min_fp_reserve": min_fp_reserve,
+                                "overflow_handler": handler,
+                                "max_cleanup_cycles": max_cleanup_cycles
+                            })),
+                            dry_run: true,
+                        },
+                        ledger,
+                    );
+                    match preview {
+                        Ok(r) => format!(
+                            "[Dry-Run] 友情池流水线预览：锁定 {} · 计划 {} 次 10 连 · 消耗 {} FP · 满仓清理 {} 轮",
+                            r.banner_locked_to, r.planned_ten_rolls, r.total_fp_cost, r.planned_cleanup_cycles
+                        ),
+                        Err(err) => format!("[Dry-Run] 友情池规划失败: {err}"),
+                    }
+                }
+                ScriptStep::LotteryOpen {
+                    currency_per_box,
+                    current_box_index,
+                    max_boxes_per_run,
+                    available_currency,
+                    ..
+                } => {
+                    let preview = run_fgo_lottery_planner(
+                        &FgoLotteryPlanParams {
+                            account_profile_id: params.account_profile_id.clone(),
+                            game_id: script.game_id.clone(),
+                            available_currency: (*available_currency > 0).then_some(*available_currency),
+                            current_present_box_entries: None,
+                            config_override: Some(serde_json::json!({
+                                "dry_run": true,
+                                "currency_per_box": currency_per_box,
+                                "current_box_index": current_box_index,
+                                "max_boxes_per_run": max_boxes_per_run
+                            })),
+                            dry_run: true,
+                        },
+                        ledger,
+                    );
+                    match preview {
+                        Ok(r) => format!(
+                            "[Dry-Run] 无限池抽箱预览：第 {}~{} 箱（共 {} 箱 · 消耗 {} 代币 · 预估绿方 {} / FP {}）",
+                            r.start_box, r.end_box, r.planned_boxes, r.total_currency_cost, r.estimated_mana_prisms, r.estimated_friend_points
+                        ),
+                        Err(err) => format!("[Dry-Run] 无限池规划失败: {err}"),
+                    }
+                }
+                ScriptStep::BattleLoop {
+                    script_name,
+                    max_runs,
+                    ap_cost_per_run,
+                    allow_saint_quartz_refill,
+                    apple_kind,
+                    max_apples_per_run,
+                    ..
+                } => {
+                    let apple = if apple_kind.trim().is_empty() {
+                        "none_natural_ap_only"
+                    } else {
+                        apple_kind.as_str()
+                    };
+                    let preview = run_fgo_battle_loop_planner(
+                        &FgoBattleLoopPlanParams {
+                            account_profile_id: params.account_profile_id.clone(),
+                            game_id: script.game_id.clone(),
+                            current_ap: 140,
+                            max_ap_pool: 140,
+                            config_override: Some(serde_json::json!({
+                                "dry_run": true,
+                                "script_name": if script_name.trim().is_empty() { "标准 3T 周回模板" } else { script_name.as_str() },
+                                "max_runs": max_runs,
+                                "ap_cost_per_run": ap_cost_per_run,
+                                "ap_refill": {
+                                    "allow_saint_quartz_refill": allow_saint_quartz_refill,
+                                    "apple_kind": apple,
+                                    "max_apples_per_run": max_apples_per_run
+                                }
+                            })),
+                            dry_run: true,
+                        },
+                        ledger,
+                    );
+                    match preview {
+                        Ok(r) => format!(
+                            "[Dry-Run] 周回战斗预览：「{}」{} 轮 · {} Wave · 需 {} AP（预估苹果 {} 颗，零圣晶石回体）",
+                            r.script_name, r.planned_runs, r.wave_count, r.total_ap_required, r.estimated_apples_needed
+                        ),
+                        Err(err) => format!("[Dry-Run] 周回战斗规划失败: {err}"),
+                    }
+                }
                 ScriptStep::Wait { ms, .. } => format!("[Dry-Run] 计划等待 {ms}ms"),
                 ScriptStep::Note { message, .. } => format!("[Dry-Run] 备注：{message}"),
             };
@@ -645,6 +793,172 @@ where
                     res.total_executed_taps,
                     res.total_planned_taps,
                     res.diamond_guard_blocks
+                ))
+            }
+            ScriptStep::PresentBoxClaim {
+                dry_run,
+                claim_exp,
+                max_exp_stack_size,
+                protect_saint_quartz_and_tickets,
+                max_claims_per_run,
+                ..
+            } => {
+                let res = run_fgo_present_box_planner(
+                    &FgoPresentBoxPlanParams {
+                        account_profile_id: params.account_profile_id.clone(),
+                        game_id: script.game_id.clone(),
+                        config_override: Some(serde_json::json!({
+                            "dry_run": dry_run,
+                            "claim_exp": claim_exp,
+                            "max_exp_stack_size": max_exp_stack_size,
+                            "protect_saint_quartz_and_tickets": protect_saint_quartz_and_tickets,
+                            "max_claims_per_run": max_claims_per_run
+                        })),
+                        sample_entries: vec![],
+                        dry_run: *dry_run,
+                    },
+                    ledger,
+                )?;
+                Ok(format!(
+                    "礼物箱条件领取({})完成：计划领取 {} · 跳过 {} · 容量护栏触发={}",
+                    if res.dry_run {
+                        "Dry-Run"
+                    } else {
+                        "规划就绪"
+                    },
+                    res.planned_claim_count,
+                    res.skipped_count,
+                    res.stopped_by_capacity_guard
+                ))
+            }
+            ScriptStep::FpGachaPipeline {
+                dry_run,
+                max_ten_rolls,
+                min_fp_reserve,
+                overflow_handler,
+                max_cleanup_cycles,
+                ..
+            } => {
+                let handler = if overflow_handler.trim().is_empty() {
+                    "ce_bomb_and_burn_then_resume"
+                } else {
+                    overflow_handler.as_str()
+                };
+                let res = run_fgo_fp_gacha_planner(
+                    &FgoFpGachaPlanParams {
+                        account_profile_id: params.account_profile_id.clone(),
+                        game_id: script.game_id.clone(),
+                        current_fp: None,
+                        daily_free_roll_available: None,
+                        config_override: Some(serde_json::json!({
+                            "dry_run": dry_run,
+                            "allow_paid_banner": false,
+                            "max_ten_rolls": max_ten_rolls,
+                            "min_fp_reserve": min_fp_reserve,
+                            "overflow_handler": handler,
+                            "max_cleanup_cycles": max_cleanup_cycles
+                        })),
+                        dry_run: *dry_run,
+                    },
+                    ledger,
+                )?;
+                Ok(format!(
+                    "友情池连抽流水线({})完成：{} 次 10 连 · 消耗 {} FP · 满仓清理 {} 轮",
+                    if res.dry_run {
+                        "Dry-Run"
+                    } else {
+                        "规划就绪"
+                    },
+                    res.planned_ten_rolls,
+                    res.total_fp_cost,
+                    res.planned_cleanup_cycles
+                ))
+            }
+            ScriptStep::LotteryOpen {
+                dry_run,
+                currency_per_box,
+                current_box_index,
+                max_boxes_per_run,
+                available_currency,
+                ..
+            } => {
+                let res = run_fgo_lottery_planner(
+                    &FgoLotteryPlanParams {
+                        account_profile_id: params.account_profile_id.clone(),
+                        game_id: script.game_id.clone(),
+                        available_currency: (*available_currency > 0)
+                            .then_some(*available_currency),
+                        current_present_box_entries: None,
+                        config_override: Some(serde_json::json!({
+                            "dry_run": dry_run,
+                            "currency_per_box": currency_per_box,
+                            "current_box_index": current_box_index,
+                            "max_boxes_per_run": max_boxes_per_run
+                        })),
+                        dry_run: *dry_run,
+                    },
+                    ledger,
+                )?;
+                Ok(format!(
+                    "无限池抽箱({})完成：第 {}~{} 箱（共 {} 箱 · 消耗 {} 代币）",
+                    if res.dry_run {
+                        "Dry-Run"
+                    } else {
+                        "规划就绪"
+                    },
+                    res.start_box,
+                    res.end_box,
+                    res.planned_boxes,
+                    res.total_currency_cost
+                ))
+            }
+            ScriptStep::BattleLoop {
+                dry_run,
+                script_name,
+                max_runs,
+                ap_cost_per_run,
+                allow_saint_quartz_refill,
+                apple_kind,
+                max_apples_per_run,
+                ..
+            } => {
+                let apple = if apple_kind.trim().is_empty() {
+                    "none_natural_ap_only"
+                } else {
+                    apple_kind.as_str()
+                };
+                let res = run_fgo_battle_loop_planner(
+                    &FgoBattleLoopPlanParams {
+                        account_profile_id: params.account_profile_id.clone(),
+                        game_id: script.game_id.clone(),
+                        current_ap: 140,
+                        max_ap_pool: 140,
+                        config_override: Some(serde_json::json!({
+                            "dry_run": dry_run,
+                            "script_name": if script_name.trim().is_empty() { "标准 3T 周回模板" } else { script_name.as_str() },
+                            "max_runs": max_runs,
+                            "ap_cost_per_run": ap_cost_per_run,
+                            "ap_refill": {
+                                "allow_saint_quartz_refill": allow_saint_quartz_refill,
+                                "apple_kind": apple,
+                                "max_apples_per_run": max_apples_per_run
+                            }
+                        })),
+                        dry_run: *dry_run,
+                    },
+                    ledger,
+                )?;
+                Ok(format!(
+                    "周回战斗({})完成：「{}」{} 轮 · {} Wave · 预估苹果 {} 颗",
+                    if res.dry_run {
+                        "Dry-Run"
+                    } else {
+                        "规划就绪"
+                    },
+                    res.script_name,
+                    res.planned_runs,
+                    res.wave_count,
+                    res.estimated_apples_needed
                 ))
             }
             ScriptStep::Wait { ms, .. } => {

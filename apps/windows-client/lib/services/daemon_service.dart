@@ -1639,7 +1639,9 @@ class DaemonService extends ChangeNotifier {
     if (!connected || lockAuditBusy) return null;
     lockAuditBusy = true;
     lastError = null;
-    final catLabel = assetCategory == 'command_code' ? '指令纹章' : '概念礼装';
+    final catLabel = assetCategory == 'servant'
+        ? '从者'
+        : (assetCategory == 'command_code' ? '指令纹章' : '概念礼装');
     statusMessage = '正在对「灵基变还 · $catLabel」执行只读锁定态比对（仅滚动不点卡）...';
     notifyListeners();
     try {
@@ -1667,6 +1669,152 @@ class DaemonService extends ChangeNotifier {
       return null;
     } finally {
       lockAuditBusy = false;
+      notifyListeners();
+    }
+  }
+
+  // ============================================================================
+  // V2 FGO Extension Planners (`FEAT-V2-01/02`) & Portable Backup (`FEAT-V2-04`)
+  // ============================================================================
+
+  FgoV2PlanSummaryModel? lastV2PlanSummary;
+  ConfigExportBundleModel? lastBundleExport;
+  ConfigImportBundleModel? lastBundleImport;
+  bool v2PlannerBusy = false;
+
+  Future<FgoV2PlanSummaryModel?> runFgoV2Planner(String pluginId) async {
+    if (!connected || v2PlannerBusy) return null;
+    v2PlannerBusy = true;
+    lastError = null;
+    statusMessage = '正在执行 $pluginId Dry-Run 规划...';
+    notifyListeners();
+    try {
+      Map<String, dynamic> raw;
+      String title;
+      String summary;
+      if (pluginId == 'fgo-present-box') {
+        raw = await _call('fgo.plan_present_box', {
+          'account_profile_id': activeAccountId,
+          'game_id': defaultGameId,
+          'dry_run': true,
+        }) as Map<String, dynamic>;
+        title = '礼物箱条件领取 Dry-Run';
+        summary =
+            '计划领取 ${raw['planned_claim_count'] ?? 0} 条 · 跳过 ${raw['skipped_count'] ?? 0} 条 · 空位(从者 ${raw['free_servant_slots'] ?? 0} / 礼装 ${raw['free_ce_slots'] ?? 0})';
+      } else if (pluginId == 'fgo-fp-gacha') {
+        raw = await _call('fgo.plan_fp_gacha', {
+          'account_profile_id': activeAccountId,
+          'game_id': defaultGameId,
+          'dry_run': true,
+        }) as Map<String, dynamic>;
+        title = '友情池连抽 + 满仓清理 Dry-Run';
+        summary =
+            '锁定 ${raw['banner_locked_to'] ?? 'friend_point_summon'} · 计划 ${raw['planned_ten_rolls'] ?? 0} 次 10 连 · 消耗 ${raw['total_fp_cost'] ?? 0} FP · 清理循环 ${raw['planned_cleanup_cycles'] ?? 0} 轮';
+      } else if (pluginId == 'fgo-lottery-open') {
+        raw = await _call('fgo.plan_lottery', {
+          'account_profile_id': activeAccountId,
+          'game_id': defaultGameId,
+          'dry_run': true,
+        }) as Map<String, dynamic>;
+        title = '无限池自动抽箱 Dry-Run';
+        summary =
+            '第 ${raw['start_box'] ?? 1}~${raw['end_box'] ?? 1} 箱（共 ${raw['planned_boxes'] ?? 0} 箱 · 消耗 ${raw['total_currency_cost'] ?? 0} 代币 · 预估绿方 ${raw['estimated_mana_prisms'] ?? 0}）';
+      } else {
+        raw = await _call('fgo.plan_battle_loop', {
+          'account_profile_id': activeAccountId,
+          'game_id': defaultGameId,
+          'current_ap': 140,
+          'max_ap_pool': 140,
+          'dry_run': true,
+        }) as Map<String, dynamic>;
+        title = '3T 周回战斗脚本 Dry-Run';
+        summary =
+            '「${raw['script_name'] ?? '标准模板'}」${raw['planned_runs'] ?? 0} 轮 · ${raw['wave_count'] ?? 0} Wave · 需 ${raw['total_ap_required'] ?? 0} AP · 预估苹果 ${raw['estimated_apples_needed'] ?? 0} 颗';
+      }
+      final notes = (raw['safety_notes'] as List<dynamic>? ?? const [])
+          .map((e) => e.toString())
+          .toList();
+      lastV2PlanSummary = FgoV2PlanSummaryModel(
+        pluginId: pluginId,
+        title: title,
+        dryRun: (raw['dry_run'] as bool?) ?? true,
+        summary: summary,
+        safetyNotes: notes,
+        rawPlan: (raw['plan_json'] as Map<String, dynamic>?) ?? raw,
+      );
+      statusMessage = '$title 完成：$summary';
+      return lastV2PlanSummary;
+    } catch (e) {
+      lastError = '$pluginId 规划失败：$e';
+      statusMessage = '$pluginId 规划失败';
+      return null;
+    } finally {
+      v2PlannerBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<ConfigExportBundleModel?> exportConfigBundle({
+    String? outputPath,
+    bool redactSecrets = true,
+  }) async {
+    if (!connected || v2PlannerBusy) return null;
+    v2PlannerBusy = true;
+    lastError = null;
+    statusMessage = '正在导出便携配置与脚本快照包...';
+    notifyListeners();
+    try {
+      final raw = await _call('config.export_bundle', {
+        if (outputPath != null && outputPath.trim().isNotEmpty)
+          'output_path': outputPath.trim(),
+        'redact_secrets': redactSecrets,
+      }) as Map<String, dynamic>;
+      lastBundleExport = ConfigExportBundleModel.fromJson(raw);
+      statusMessage = '配置快照已导出至 ${lastBundleExport!.bundlePath}';
+      return lastBundleExport;
+    } catch (e) {
+      lastError = '导出配置快照失败：$e';
+      statusMessage = '导出配置快照失败';
+      return null;
+    } finally {
+      v2PlannerBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<ConfigImportBundleModel?> importConfigBundle({
+    required String bundlePath,
+    bool dryRun = true,
+    String? expectedSha256,
+  }) async {
+    if (!connected || v2PlannerBusy) return null;
+    v2PlannerBusy = true;
+    lastError = null;
+    statusMessage = dryRun ? '正在预检配置快照包...' : '正在导入恢复配置快照包...';
+    notifyListeners();
+    try {
+      final raw = await _call('config.import_bundle', {
+        'bundle_path': bundlePath.trim(),
+        'dry_run': dryRun,
+        if (expectedSha256 != null && expectedSha256.trim().isNotEmpty)
+          'expected_sha256': expectedSha256.trim(),
+      }) as Map<String, dynamic>;
+      lastBundleImport = ConfigImportBundleModel.fromJson(raw);
+      if (!dryRun) {
+        await refreshAccounts();
+        await refreshCronSchedules();
+        await refreshScripts();
+      }
+      statusMessage = dryRun
+          ? '配置快照预检通过（账号 ${lastBundleImport!.accountsImported} · 策略 ${lastBundleImport!.retentionPoliciesImported} · 脚本 ${lastBundleImport!.customScriptsImported}）'
+          : '配置快照已成功恢复导入！';
+      return lastBundleImport;
+    } catch (e) {
+      lastError = '配置快照导入失败：$e';
+      statusMessage = '配置快照导入失败';
+      return null;
+    } finally {
+      v2PlannerBusy = false;
       notifyListeners();
     }
   }

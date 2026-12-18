@@ -5,9 +5,12 @@ use clap::{Parser, Subcommand};
 use core_ipc::{
     read_frame, write_frame, AccountDeleteParams, AccountProfileDto, AccountUpsertParams,
     AdbActionResult, AdbConnectParams, AdbDisconnectParams, AdbPairParams, AdbTcpipParams,
-    AssetsSyncParams, AssetsSyncResult, DaemonPingResult, DeviceCaptureParams, DeviceCaptureResult,
-    FgoPlanMaintenanceParams, FgoPlanMaintenanceResult, InventoryAutoLockParams,
-    InventoryAutoLockResult, InventoryExportParams, InventoryExportResult,
+    AssetsSyncParams, AssetsSyncResult, ConfigExportBundleParams, ConfigExportBundleResult,
+    ConfigImportBundleParams, ConfigImportBundleResult, DaemonPingResult, DeviceCaptureParams,
+    DeviceCaptureResult, FgoBattleLoopPlanParams, FgoBattleLoopPlanResult, FgoFpGachaPlanParams,
+    FgoFpGachaPlanResult, FgoLotteryPlanParams, FgoLotteryPlanResult, FgoPlanMaintenanceParams,
+    FgoPlanMaintenanceResult, FgoPresentBoxPlanParams, FgoPresentBoxPlanResult,
+    InventoryAutoLockParams, InventoryAutoLockResult, InventoryExportParams, InventoryExportResult,
     InventoryLockAuditParams, InventoryLockAuditResult, InventoryScanParams, InventoryScanResult,
     IpcClient, IpcEndpoint, LedgerDuplicateStatsParams, LedgerDuplicateStatsResult,
     MmAnchorProfileResult, MmAnchorProfileSaveParams, MmAnchorSetParams, MmDailyHarvestParams,
@@ -255,6 +258,68 @@ enum Commands {
     Toolkit {
         #[command(subcommand)]
         action: ToolkitAction,
+    },
+    /// Plan FGO Present Box conditional claiming (`T5-01` / `FEAT-V2-01`).
+    PresentBox {
+        #[arg(long, default_value = "acc-main")]
+        account: String,
+        #[arg(long, default_value_t = false)]
+        execute: bool,
+    },
+    /// Plan FGO Friend Point 10-roll + full-box CE bomb / low-star burn pipeline (`T5-01` / `FEAT-V2-01`).
+    FpGacha {
+        #[arg(long, default_value = "acc-main")]
+        account: String,
+        #[arg(long)]
+        current_fp: Option<u64>,
+        #[arg(long, default_value_t = false)]
+        execute: bool,
+    },
+    /// Plan FGO infinite lottery box opening with Present Box capacity guard (`T5-02` / `FEAT-V2-02`).
+    Lottery {
+        #[arg(long, default_value = "acc-main")]
+        account: String,
+        #[arg(long)]
+        currency: Option<u64>,
+        #[arg(long)]
+        present_box_entries: Option<u32>,
+        #[arg(long, default_value_t = false)]
+        execute: bool,
+    },
+    /// Validate & plan FGO 3T battle-loop farming script with zero-quartz AP guard (`T5-02` / `FEAT-V2-02`).
+    BattleLoop {
+        #[arg(long, default_value = "acc-main")]
+        account: String,
+        #[arg(long, default_value_t = 140)]
+        current_ap: u32,
+        #[arg(long, default_value_t = 140)]
+        max_ap: u32,
+        #[arg(long, default_value_t = false)]
+        execute: bool,
+    },
+    /// Export or import a portable SHA-256 verified configuration & scripts bundle (`FEAT-V2-04`).
+    Bundle {
+        #[command(subcommand)]
+        action: BundleAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BundleAction {
+    /// Export accounts, retention policies, Cron schedules, custom scripts, and MM anchors to JSON.
+    Export {
+        #[arg(long)]
+        out: Option<String>,
+        #[arg(long, default_value_t = false)]
+        include_secrets: bool,
+    },
+    /// Validate (default dry-run) or restore a portable Ephemeris configuration bundle.
+    Import {
+        path: String,
+        #[arg(long)]
+        sha256: Option<String>,
+        #[arg(long, default_value_t = false)]
+        apply: bool,
     },
 }
 
@@ -1131,10 +1196,11 @@ async fn main() -> anyhow::Result<()> {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
                 println!(
-                    "Lock audit {}/{}: 页面未锁={} (未识别 {}), 账本未锁={} 已锁={}, 步数={}, 用时={}ms",
+                    "Lock audit {}/{}: 页面未锁={} (跳过强化素材 {}, 未识别 {}), 账本未锁={} 已锁={}, 步数={}, 用时={}ms",
                     res.container_id,
                     res.asset_category,
                     res.shop_unlocked_total,
+                    res.shop_skipped_materials,
                     res.shop_unknown_count,
                     res.ledger_unlocked_total,
                     res.ledger_locked_total,
@@ -1695,6 +1761,210 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         },
+        Commands::PresentBox { account, execute } => {
+            let res: FgoPresentBoxPlanResult = client
+                .call(
+                    "fgo.plan_present_box",
+                    &FgoPresentBoxPlanParams {
+                        account_profile_id: AccountProfileId::new(account),
+                        game_id: "game-fgo-cn".into(),
+                        config_override: None,
+                        sample_entries: vec![],
+                        dry_run: !execute,
+                    },
+                )
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "FGO 礼物箱条件领取 ({}): 计划领取={} 跳过={} 空位(从者={}, 礼装={}) 容量护栏触发={}",
+                    if res.dry_run { "Dry-Run" } else { "就绪" },
+                    res.planned_claim_count,
+                    res.skipped_count,
+                    res.free_servant_slots,
+                    res.free_ce_slots,
+                    res.stopped_by_capacity_guard
+                );
+                for note in &res.safety_notes {
+                    println!("  · {note}");
+                }
+            }
+        }
+        Commands::FpGacha {
+            account,
+            current_fp,
+            execute,
+        } => {
+            let res: FgoFpGachaPlanResult = client
+                .call(
+                    "fgo.plan_fp_gacha",
+                    &FgoFpGachaPlanParams {
+                        account_profile_id: AccountProfileId::new(account),
+                        game_id: "game-fgo-cn".into(),
+                        current_fp,
+                        daily_free_roll_available: None,
+                        config_override: None,
+                        dry_run: !execute,
+                    },
+                )
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "FGO 友情池连抽流水线 ({}): 锁定={} 计划10连={} 消耗={} FP (余 {}) 满仓清理循环={}",
+                    if res.dry_run { "Dry-Run" } else { "就绪" },
+                    res.banner_locked_to,
+                    res.planned_ten_rolls,
+                    res.total_fp_cost,
+                    res.remaining_fp_after,
+                    res.planned_cleanup_cycles
+                );
+                for note in &res.safety_notes {
+                    println!("  · {note}");
+                }
+            }
+        }
+        Commands::Lottery {
+            account,
+            currency,
+            present_box_entries,
+            execute,
+        } => {
+            let res: FgoLotteryPlanResult = client
+                .call(
+                    "fgo.plan_lottery",
+                    &FgoLotteryPlanParams {
+                        account_profile_id: AccountProfileId::new(account),
+                        game_id: "game-fgo-cn".into(),
+                        available_currency: currency,
+                        current_present_box_entries: present_box_entries,
+                        config_override: None,
+                        dry_run: !execute,
+                    },
+                )
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "FGO 无限池抽箱 ({}): 第 {}~{} 箱（共 {} 箱 · 消耗 {} 代币 · 预估绿方 {} / FP {} · 礼物箱交接 {}）",
+                    if res.dry_run { "Dry-Run" } else { "就绪" },
+                    res.start_box,
+                    res.end_box,
+                    res.planned_boxes,
+                    res.total_currency_cost,
+                    res.estimated_mana_prisms,
+                    res.estimated_friend_points,
+                    res.present_box_handoffs
+                );
+                for note in &res.safety_notes {
+                    println!("  · {note}");
+                }
+            }
+        }
+        Commands::BattleLoop {
+            account,
+            current_ap,
+            max_ap,
+            execute,
+        } => {
+            let res: FgoBattleLoopPlanResult = client
+                .call(
+                    "fgo.plan_battle_loop",
+                    &FgoBattleLoopPlanParams {
+                        account_profile_id: AccountProfileId::new(account),
+                        game_id: "game-fgo-cn".into(),
+                        current_ap,
+                        max_ap_pool: max_ap,
+                        config_override: None,
+                        dry_run: !execute,
+                    },
+                )
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "FGO 周回战斗脚本 ({}): 「{}」{} 轮 · {} Wave / {} 动作 · 总需 {} AP · 预估苹果 {} 颗",
+                    if res.dry_run { "Dry-Run" } else { "就绪" },
+                    res.script_name,
+                    res.planned_runs,
+                    res.wave_count,
+                    res.total_actions_per_run,
+                    res.total_ap_required,
+                    res.estimated_apples_needed
+                );
+                for note in &res.safety_notes {
+                    println!("  · {note}");
+                }
+            }
+        }
+        Commands::Bundle { action } => match action {
+            BundleAction::Export {
+                out,
+                include_secrets,
+            } => {
+                let res: ConfigExportBundleResult = client
+                    .call(
+                        "config.export_bundle",
+                        &ConfigExportBundleParams {
+                            output_path: out,
+                            redact_secrets: !include_secrets,
+                        },
+                    )
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!(
+                        "已导出配置备份包: {}\n  SHA-256: {}\n  账号={}, 策略={}, 定时={}, 自定义脚本={}, MM锚点={}",
+                        res.bundle_path,
+                        res.sha256,
+                        res.account_count,
+                        res.retention_policy_count,
+                        res.cron_schedule_count,
+                        res.custom_script_count,
+                        res.includes_mm_anchors
+                    );
+                }
+            }
+            BundleAction::Import {
+                path,
+                sha256,
+                apply,
+            } => {
+                let res: ConfigImportBundleResult = client
+                    .call(
+                        "config.import_bundle",
+                        &ConfigImportBundleParams {
+                            bundle_path: path,
+                            dry_run: !apply,
+                            expected_sha256: sha256,
+                        },
+                    )
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!(
+                        "配置备份包{}通过: {}\n  SHA-256: {}\n  账号={}, 策略={}, 定时={}, 自定义脚本={}, MM锚点={}",
+                        if res.dry_run { " Dry-Run 校验" } else { "导入" },
+                        res.bundle_path,
+                        res.sha256,
+                        res.accounts_imported,
+                        res.retention_policies_imported,
+                        res.cron_schedules_imported,
+                        res.custom_scripts_imported,
+                        res.mm_anchors_imported
+                    );
+                    for w in &res.warnings {
+                        println!("  [WARN] {w}");
+                    }
+                }
+            }
+        },
         Commands::PackInfo { .. } => unreachable!("handled before daemon connect"),
     }
 
@@ -2214,6 +2484,38 @@ mod tests {
             "192.168.1.10:7890"
         ])
         .is_ok());
+        assert!(
+            Cli::try_parse_from(["ephemeris-cli", "present-box", "--account", "acc-main"]).is_ok()
+        );
+        assert!(Cli::try_parse_from([
+            "ephemeris-cli",
+            "fp-gacha",
+            "--account",
+            "acc-main",
+            "--current-fp",
+            "200000"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "ephemeris-cli",
+            "lottery",
+            "--account",
+            "acc-main",
+            "--currency",
+            "12000"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "ephemeris-cli",
+            "battle-loop",
+            "--account",
+            "acc-main",
+            "--current-ap",
+            "140"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from(["ephemeris-cli", "bundle", "export"]).is_ok());
+        assert!(Cli::try_parse_from(["ephemeris-cli", "bundle", "import", "b.json"]).is_ok());
         let qr = render_qr_for_dark_terminal(&build_adb_qr_payload("ADB_WIFI_test", "abc1234567"))
             .unwrap();
         // Top row is quiet zone -> must be white foreground blocks ('█') on dark terminals

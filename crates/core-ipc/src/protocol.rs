@@ -1067,7 +1067,7 @@ pub struct InventoryLockAuditParams {
     /// Ledger container to compare against (`灵基一览` = `inventory`).
     #[serde(default = "default_container_inventory")]
     pub container_id: String,
-    /// `craft_essence` or `command_code`; the audited sell-page tab must match.
+    /// `servant`, `craft_essence` or `command_code`; the audited sell-page tab must match.
     pub asset_category: String,
     /// Hard cap on drag steps (clamped to `1..=200`).
     #[serde(default = "default_lock_audit_max_steps")]
@@ -1104,6 +1104,10 @@ pub struct InventoryLockAuditResult {
     pub steps: u32,
     /// Cards seen on the sell page without a padlock (sellable).
     pub shop_unlocked_total: u32,
+    /// Unlocked enhancement materials (`exp:*` / `fou:*`) skipped on the `servant` sell tab so the
+    /// comparison matches the ledger's servant-only snapshot.
+    #[serde(default)]
+    pub shop_skipped_materials: u32,
     /// Sellable cards whose artwork could not be identified (excluded from `items`).
     pub shop_unknown_count: u32,
     /// Cards seen with a padlock before the audit stopped.
@@ -1679,4 +1683,177 @@ pub struct ToolkitProgressEvent {
     pub status: String,
     pub steps: Vec<ToolkitStageStepDto>,
     pub updated_at_ms: i64,
+}
+
+// ============================================================================
+// V2 FGO Extension Plugins (`FEAT-V2-01` / `FEAT-V2-02`) & Portable Backup (`FEAT-V2-04`)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FgoPresentBoxPlanParams {
+    pub account_profile_id: AccountProfileId,
+    #[serde(default = "default_fgo_game_id")]
+    pub game_id: String,
+    /// Optional explicit config override (falls back to saved `fgo-present-box` plugin config).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_override: Option<Value>,
+    /// Optional explicit entries snapshot (if omitted, synthesizes a safe ledger capacity preview).
+    #[serde(default)]
+    pub sample_entries: Vec<Value>,
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FgoPresentBoxPlanResult {
+    pub account_profile_id: AccountProfileId,
+    pub dry_run: bool,
+    pub free_servant_slots: u32,
+    pub free_ce_slots: u32,
+    pub planned_claim_count: usize,
+    pub skipped_count: usize,
+    pub stopped_by_capacity_guard: bool,
+    pub plan_json: Value,
+    pub safety_notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FgoFpGachaPlanParams {
+    pub account_profile_id: AccountProfileId,
+    #[serde(default = "default_fgo_game_id")]
+    pub game_id: String,
+    #[serde(default)]
+    pub current_fp: Option<u64>,
+    #[serde(default)]
+    pub daily_free_roll_available: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_override: Option<Value>,
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FgoFpGachaPlanResult {
+    pub account_profile_id: AccountProfileId,
+    pub dry_run: bool,
+    pub banner_locked_to: String,
+    pub planned_ten_rolls: u32,
+    pub total_fp_cost: u64,
+    pub remaining_fp_after: u64,
+    pub planned_cleanup_cycles: u32,
+    pub plan_json: Value,
+    pub safety_notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FgoLotteryPlanParams {
+    pub account_profile_id: AccountProfileId,
+    #[serde(default = "default_fgo_game_id")]
+    pub game_id: String,
+    #[serde(default)]
+    pub available_currency: Option<u64>,
+    #[serde(default)]
+    pub current_present_box_entries: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_override: Option<Value>,
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FgoLotteryPlanResult {
+    pub account_profile_id: AccountProfileId,
+    pub dry_run: bool,
+    pub start_box: u32,
+    pub end_box: u32,
+    pub planned_boxes: u32,
+    pub total_currency_cost: u64,
+    pub remaining_currency: u64,
+    pub estimated_mana_prisms: u64,
+    pub estimated_friend_points: u64,
+    pub present_box_handoffs: u32,
+    pub paused_by_present_box_guard: bool,
+    pub plan_json: Value,
+    pub safety_notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FgoBattleLoopPlanParams {
+    pub account_profile_id: AccountProfileId,
+    #[serde(default = "default_fgo_game_id")]
+    pub game_id: String,
+    #[serde(default = "default_current_ap")]
+    pub current_ap: u32,
+    #[serde(default = "default_current_ap")]
+    pub max_ap_pool: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_override: Option<Value>,
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+}
+
+fn default_current_ap() -> u32 {
+    140
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FgoBattleLoopPlanResult {
+    pub account_profile_id: AccountProfileId,
+    pub dry_run: bool,
+    pub script_name: String,
+    pub planned_runs: u32,
+    pub total_ap_required: u32,
+    pub estimated_apples_needed: u32,
+    pub wave_count: usize,
+    pub total_actions_per_run: usize,
+    pub plan_json: Value,
+    pub safety_notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigExportBundleParams {
+    /// Output JSON path (if omitted, saves under `~/.ephemeris/exports/ephemeris-bundle-<ts>.json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_path: Option<String>,
+    /// Redact webhook secrets/URLs and API keys by default (`true`).
+    #[serde(default = "default_true")]
+    pub redact_secrets: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigExportBundleResult {
+    pub bundle_path: String,
+    pub schema_version: String,
+    pub sha256: String,
+    pub account_count: usize,
+    pub retention_policy_count: usize,
+    pub cron_schedule_count: usize,
+    pub custom_script_count: usize,
+    pub includes_mm_anchors: bool,
+    pub secrets_redacted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigImportBundleParams {
+    pub bundle_path: String,
+    /// When `true` (default), validates integrity & scripts without mutating SQLite or disk files.
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+    /// Optional SHA-256 verification override (if set, must match bundle file SHA-256).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigImportBundleResult {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub bundle_path: String,
+    pub sha256: String,
+    pub accounts_imported: usize,
+    pub retention_policies_imported: usize,
+    pub cron_schedules_imported: usize,
+    pub custom_scripts_imported: usize,
+    pub mm_anchors_imported: bool,
+    pub warnings: Vec<String>,
 }

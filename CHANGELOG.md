@@ -4,6 +4,27 @@
 
 ---
 
+## [v1.0.0-rc.35] - 2026-12-18
+
+全功能与 V2 扩展特性开发闭环完成，正式进入统一实机测试阶段。
+
+### Added
+- **`T5-01` (`FEAT-V2-01`) `plugins/fgo-present-box` & `plugins/fgo-fp-gacha`**：
+  - `fgo-present-box`：礼物箱条件筛选领取插件，内置圣晶石/呼符硬保护、种火单条堆叠上限、临期优先与现行所持剩余空位 Fail-Closed 门禁，默认 `dry_run = true`。
+  - `fgo-fp-gacha`：友情池连续 10 连 + 满仓自动交接 `fgo-card-enhancer`（搓丸子）/ `fgo-card-seller`（低星变还）清理流水线，物理锁定友情池并永久保护友情稀有从者。
+- **`T5-02` (`FEAT-V2-02`) `plugins/fgo-lottery-farmer`**：
+  - 无限池自动抽箱引擎（前 10 箱大奖提前重置 / 第 11 箱起抽空百连重置 + 礼物箱 400 上限水位守卫与自动交接）。
+  - 声明式 3T 周回战斗辅助引擎（Wave 技能/御主换人/宝具序列校验、严禁圣晶石回体硬护栏、苹果种类与配额上限控制、翻车 Fail-Closed 停机）。
+- **`FEAT-V2-04` 便携配置与脚本快照备份/恢复（`ephemerisd::backup` / `config.{export,import}_bundle` / `ephemeris-cli bundle`）**：支持导出账号配置、保留策略、Cron 计划、自定义脚本与 MementoMori 校准锚点至带 SHA-256 校验的 `ephemeris.bundle.v1` JSON，默认脱敏凭证，导入前强制执行全量脚本安全静态校验与 Dry-Run 预检。
+- **锁定态比对扩展从者页签（`ephemerisd::lock_audit` / `windows-client`）**：支持 `asset_category = "servant"`，自动识别并跳过 `exp:*`/`fou:*` 强化素材卡（`shop_skipped_materials`），严格对齐账本从者口径。
+- **全链路贯通（`core-engine::script` / `ephemerisd` / `ephemeris-cli` / Flutter Desktop）**：任务脚本引擎新增 `present_box_claim`、`fp_gacha_pipeline`、`lottery_open`、`battle_loop` 步骤原语与 2 套官方内置 V2 脚本模板；Cron 调度支持 `mm-daily-routine` 持久化配置与全部 FGO V2 插件；Flutter「插件配置」页新增 6 插件动态配置表单、V2 Dry-Run 演练台与配置备份恢复入口。
+
+## [v1.0.0-rc.34] - 2026-12-17
+
+### Added
+- **MementoMori 实机 10 帧标定（`game-mementomori` / `mm-daily-routine`）**：基于 10 张 MuMu 12 国际服繁中 `1920x1080` 实机截图标定全部 8 页签底栏、大厅/弹窗/子页锚点与 4 个付费/抽卡禁止区，`inspect_mm_frame` 10/10 精确分类。
+- **FGO 桌面端「锁定态比对」页签 & `auto_lock` 外侧挂锁探针升级**。
+
 ## [Unreleased] - 2026-12-16
 
 ### Added

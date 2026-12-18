@@ -224,6 +224,56 @@ class _ScriptEditorPageState extends State<ScriptEditorPage> {
           'max_arena_battles': 5,
         };
         break;
+      case 'present_box_claim':
+        step = {
+          'kind': 'present_box_claim',
+          'label': '礼物箱条件领取 (默认保护圣晶石)',
+          'enabled': true,
+          'dry_run': true,
+          'claim_exp': true,
+          'max_exp_stack_size': 4,
+          'protect_saint_quartz_and_tickets': true,
+          'max_claims_per_run': 50,
+        };
+        break;
+      case 'fp_gacha_pipeline':
+        step = {
+          'kind': 'fp_gacha_pipeline',
+          'label': '友情池连抽 + 满仓清理流水线',
+          'enabled': true,
+          'dry_run': true,
+          'max_ten_rolls': 50,
+          'min_fp_reserve': 0,
+          'overflow_handler': 'ce_bomb_and_burn_then_resume',
+          'max_cleanup_cycles': 5,
+        };
+        break;
+      case 'lottery_open':
+        step = {
+          'kind': 'lottery_open',
+          'label': '无限池自动抽箱',
+          'enabled': true,
+          'dry_run': true,
+          'currency_per_box': 600,
+          'current_box_index': 1,
+          'max_boxes_per_run': 10,
+          'available_currency': 6000,
+        };
+        break;
+      case 'battle_loop':
+        step = {
+          'kind': 'battle_loop',
+          'label': '3T 周回战斗辅助 (零圣晶石回体)',
+          'enabled': true,
+          'dry_run': true,
+          'script_name': '标准 3T 周回模板',
+          'max_runs': 3,
+          'ap_cost_per_run': 40,
+          'allow_saint_quartz_refill': false,
+          'apple_kind': 'none_natural_ap_only',
+          'max_apples_per_run': 0,
+        };
+        break;
       case 'wait':
         step = {
           'kind': 'wait',
@@ -776,6 +826,22 @@ class _ScriptEditorPageState extends State<ScriptEditorPage> {
               onPressed: () => _addStep('mm_daily_harvest'),
             ),
             ActionChip(
+              label: const Text('+ 礼物箱'),
+              onPressed: () => _addStep('present_box_claim'),
+            ),
+            ActionChip(
+              label: const Text('+ 友情池'),
+              onPressed: () => _addStep('fp_gacha_pipeline'),
+            ),
+            ActionChip(
+              label: const Text('+ 无限池'),
+              onPressed: () => _addStep('lottery_open'),
+            ),
+            ActionChip(
+              label: const Text('+ 3T周回'),
+              onPressed: () => _addStep('battle_loop'),
+            ),
+            ActionChip(
               label: const Text('+ 导航'),
               onPressed: () => _addStep('navigate'),
             ),
@@ -900,6 +966,14 @@ class _ScriptEditorPageState extends State<ScriptEditorPage> {
         return '容器=${st['container_id']} · 分类=${st['asset_category']} · dry_run=${st['dry_run'] ?? true} · 上限=${st['max_locks_per_run'] ?? 30}';
       case 'mm_daily_harvest':
         return 'MementoMori 收菜 · dry_run=${st['dry_run'] ?? true} · 红点过滤=${st['only_when_red_dot_present'] ?? false} · 零花钻锁定';
+      case 'present_box_claim':
+        return '礼物箱条件领取 · dry_run=${st['dry_run'] ?? true} · 种火≤${st['max_exp_stack_size'] ?? 4} · 圣晶石保护=${st['protect_saint_quartz_and_tickets'] ?? true}';
+      case 'fp_gacha_pipeline':
+        return '友情池连抽 · dry_run=${st['dry_run'] ?? true} · 最多 ${st['max_ten_rolls'] ?? 50}×10连 · 满仓=${st['overflow_handler'] ?? 'ce_bomb_and_burn_then_resume'}';
+      case 'lottery_open':
+        return '无限池抽箱 · dry_run=${st['dry_run'] ?? true} · 起始第 ${st['current_box_index'] ?? 1} 箱 · 上限 ${st['max_boxes_per_run'] ?? 10} 箱';
+      case 'battle_loop':
+        return '周回战斗 · dry_run=${st['dry_run'] ?? true} · ${st['max_runs'] ?? 3} 轮 · 苹果=${st['apple_kind'] ?? 'none_natural_ap_only'} · 零圣晶石回体';
       case 'wait':
         return '等待 ${st['ms'] ?? 0} ms';
       default:
