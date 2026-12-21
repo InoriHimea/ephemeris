@@ -179,6 +179,18 @@ pub struct MmTapAction {
     /// If true, skips this tap gracefully when button appears greyed-out/disabled.
     #[serde(default)]
     pub skip_if_button_disabled: bool,
+    /// If true, a tap that leaves the screen unchanged is normal (closing a popup that is not open,
+    /// "confirming" the tab the game is already on) and must not count as a failed step.
+    #[serde(default)]
+    pub tolerate_no_change: bool,
+}
+
+/// Anchors whose tap is legitimately a no-op when the screen is already in the target state.
+fn anchor_tolerates_no_change(anchor_key: &str) -> bool {
+    matches!(
+        anchor_key,
+        "reward_dismiss_tap" | "modal_close" | "back_button"
+    ) || anchor_key.starts_with("nav_")
 }
 
 /// Complete execution plan for one Tier-1 harvest task stage.
@@ -226,6 +238,7 @@ fn push_action(
         settle_ms,
         diamond_guard_roi_key: diamond_guard_roi_key.map(str::to_owned),
         skip_if_button_disabled,
+        tolerate_no_change: anchor_tolerates_no_change(anchor_key),
     });
     Ok(())
 }

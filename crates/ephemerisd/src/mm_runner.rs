@@ -14,7 +14,7 @@
 //! 5. Panic-stop (`cancel_rx`) checked before every stage and every tap, plus SQLite audit trail.
 
 use crate::live_runner::ensure_account_profile;
-use crate::runtime_log::{log_error, log_info, log_warn};
+use crate::runtime_log::{log_debug, log_error, log_info, log_warn};
 use anyhow::{Context, Result};
 use core_hal::{
     decode_png_to_rgba, encode_rgba_to_png, open_live_driver_for, AppDisplayHint, DeviceDriver,
@@ -34,7 +34,7 @@ use game_mementomori::{
     inspect_mm_frame, is_login_bonus_claim_active, MmAnchorProfile, MmFrameDiagnostic,
     MmScreenState, GAME_ID,
 };
-use mm_daily_routine::{plan_daily_harvest, MmDailyConfig, MmDailyTaskId, PLUGIN_ID};
+use mm_daily_routine::{plan_daily_harvest, MmDailyConfig, MmDailyTaskId, MmTapAction, PLUGIN_ID};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -319,8 +319,25 @@ where
 /// have had no visible effect. Page transitions measured on a real device change ~60% of the frame;
 /// the lobby's idle animation alone stays far below this.
 const MM_TAP_EFFECT_MIN_DIFF: f32 = 0.015;
-/// Consecutive taps without a visible effect after which a live run is aborted (`MM-01`).
-const MM_MAX_UNCHANGED_TAPS: u32 = 5;
+/// Consecutive failed stages after which a live run is aborted (`MM-02`). A single failed stage is
+/// isolated: its remaining taps are skipped (they would be blind), the game is brought back to the
+/// lobby, and the next stage runs.
+const MM_MAX_FAILED_STAGES: u32 = 2;
+/// Poll interval while waiting for a page to finish loading after a tap.
+const MM_SETTLE_POLL_MS: u64 = 300;
+/// Longest a single tap may wait for its page to load before the step is declared failed.
+const MM_SETTLE_MAX_MS: u64 = 10_000;
+/// Whole-frame changed-pixel ratio between two consecutive polls below which the page is "stable".
+const MM_SETTLE_STABLE_DIFF: f32 = 0.01;
+/// A frame whose content band is at least this bright (median luma) and this flat is the game's
+/// blank cream `Loading` page. Calibrated on live frames: loading page flat 0.87 / grad 0.32,
+/// lobby 0.11-0.15, title screen 0.17; popups over a dark backdrop are excluded by the brightness.
+/// Only one loading frame has been measured, so the threshold sits between it and the sparsest
+/// real page seen; sparse cream sub-pages are untested.
+const MM_LOADING_MIN_MEDIAN_LUMA: u8 = 225;
+const MM_LOADING_MIN_FLAT_RATIO: f32 = 0.80;
+/// Failure-evidence screenshot pairs saved per run (before/after PNG of the step that failed).
+const MM_MAX_EVIDENCE_FAILURES: usize = 6;
 /// Mean luma (0-255) below which a frame counts as a blank/black screen — what a vanished or
 /// background virtual display captures as.
 const MM_BLANK_FRAME_MAX_LUMA: f32 = 6.0;
@@ -350,6 +367,214 @@ fn frame_change_ratio(before: &RgbaFrame, after: &RgbaFrame) -> f32 {
         LogicalRect::new(0.0, 0.0, after.width as f32, after.height as f32),
         18,
     )
+}
+
+/// `(median luma, share of content-band pixels within ±12 of that median)` of a normalized frame.
+/// The band is rows 130..930 of the 1080p frame (between the title bar and the bottom nav).
+fn frame_flatness(frame: &RgbaFrame) -> (u8, f32) {
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    if w == 0 || h < 931 || frame.data.len() < w * h * 4 {
+        return (0, 0.0);
+    }
+    let (y0, y1) = (130 * h / 1080, 930 * h / 1080);
+    let mut hist = [0u32; 256];
+    let mut total = 0u32;
+    for y in (y0..y1).step_by(2) {
+        let row = y * w * 4;
+        for x in (0..w).step_by(4) {
+            let i = row + x * 4;
+            let luma = (299 * u32::from(frame.data[i])
+                + 587 * u32::from(frame.data[i + 1])
+                + 114 * u32::from(frame.data[i + 2]))
+                / 1000;
+            hist[luma.min(255) as usize] += 1;
+            total += 1;
+        }
+    }
+    if total == 0 {
+        return (0, 0.0);
+    }
+    let (mut acc, mut median) = (0u32, 0usize);
+    for (v, n) in hist.iter().enumerate() {
+        acc += n;
+        if acc * 2 >= total {
+            median = v;
+            break;
+        }
+    }
+    let lo = median.saturating_sub(12);
+    let hi = (median + 12).min(255);
+    let flat: u32 = hist[lo..=hi].iter().sum();
+    (median as u8, flat as f32 / total as f32)
+}
+
+/// `true` while the game shows its blank cream `Loading` page (or a black frame between scenes):
+/// a tap's target page has not rendered yet, so the frame must not be judged or tapped on.
+fn frame_looks_loading(frame: &RgbaFrame) -> bool {
+    if frame_is_blank(frame) {
+        return true;
+    }
+    let (median, flat) = frame_flatness(frame);
+    median >= MM_LOADING_MIN_MEDIAN_LUMA && flat >= MM_LOADING_MIN_FLAT_RATIO
+}
+
+async fn capture_norm_frame(driver: &dyn DeviceDriver) -> Result<RgbaFrame> {
+    let raw = driver.capture_rgba_frame().await?;
+    let cal = ViewportCalibrator::calibrate_frame(&raw)?;
+    ViewportCalibrator::normalize_frame_to_1080p(&raw, &cal.transform).map_err(anyhow::Error::from)
+}
+
+/// Polls the screen until it is neither loading nor still changing, or `max_ms` elapsed.
+/// Returns `(frame, settled, waited_ms)`; `settled == false` means the wait timed out.
+///
+/// Replaces fixed post-tap sleeps (`MM-02`): MementoMori's sub-pages take seconds to load behind a
+/// blank `Loading` screen, and a tap sequence planned for the loaded page lands on nothing.
+async fn wait_for_settled_frame(
+    driver: &dyn DeviceDriver,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+    poll_ms: u64,
+    max_ms: u64,
+) -> Result<(RgbaFrame, bool, u64)> {
+    let t0 = Instant::now();
+    let mut last: Option<RgbaFrame> = None;
+    loop {
+        if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+            anyhow::bail!("等待頁面載入時收到急停信號");
+        }
+        let frame = capture_norm_frame(driver).await?;
+        let stable = last
+            .as_ref()
+            .is_some_and(|prev| frame_change_ratio(prev, &frame) < MM_SETTLE_STABLE_DIFF);
+        let waited = t0.elapsed().as_millis() as u64;
+        if stable && !frame_looks_loading(&frame) {
+            return Ok((frame, true, waited));
+        }
+        if waited >= max_ms {
+            return Ok((frame, false, waited));
+        }
+        last = Some(frame);
+        tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+    }
+}
+
+enum TapVerdict {
+    /// The screen changed after the tap and settled.
+    Effect,
+    /// Nothing changed, which is fine for this kind of tap (closing a popup that is not open).
+    TolerableNoChange,
+    /// The tap did not do what it should; the string says why.
+    Failed(String),
+}
+
+/// Taps `point`, waits for the page to load and settle, and judges the result against `before`.
+/// A non-tolerant tap that changed nothing is repeated once (swallowed taps happen on virtual
+/// displays), except buttons guarded against spending diamonds. Returns the verdict, the settled
+/// frame and the number of physical taps sent.
+async fn tap_and_verify(
+    driver: &dyn DeviceDriver,
+    action: &MmTapAction,
+    point: LogicalPoint,
+    before: &RgbaFrame,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+    poll_ms: u64,
+    max_ms: u64,
+) -> Result<(TapVerdict, RgbaFrame, usize)> {
+    let max_attempts = if action.tolerate_no_change || action.diamond_guard_roi_key.is_some() {
+        1
+    } else {
+        2
+    };
+    let mut taps = 0usize;
+    let mut last_after: Option<RgbaFrame> = None;
+    loop {
+        driver.tap(point, Duration::from_millis(75)).await?;
+        taps += 1;
+        tokio::time::sleep(Duration::from_millis(action.settle_ms)).await;
+        let (after, settled, waited_ms) =
+            wait_for_settled_frame(driver, cancel_rx, poll_ms, max_ms)
+                .await
+                .with_context(|| {
+                    format!(
+                        "點擊「{}」後無法重新截圖，遊戲所在的虛擬螢幕可能已變更；已安全中止",
+                        action.label_zh_tw
+                    )
+                })?;
+        if !settled {
+            if frame_is_blank(&after) {
+                anyhow::bail!(
+                    "點擊「{}」後畫面持續黑屏（{waited_ms}ms），遊戲所在的虛擬螢幕可能已變更；已安全中止",
+                    action.label_zh_tw
+                );
+            }
+            return Ok((
+                TapVerdict::Failed(format!(
+                    "頁面在 {waited_ms}ms 內未載入完成（仍是加載中畫面）"
+                )),
+                after,
+                taps,
+            ));
+        }
+        if waited_ms >= 2_500 {
+            log_info(
+                "mementomori",
+                format!(
+                    "點擊「{}」後等待 {waited_ms}ms 頁面才載入穩定",
+                    action.label_zh_tw
+                ),
+            );
+        }
+        let reference = last_after.as_ref().unwrap_or(before);
+        let change = frame_change_ratio(reference, &after);
+        log_debug(
+            "mementomori",
+            format!(
+                "點擊「{}」：等待 {waited_ms}ms，變化比例={change:.4}",
+                action.label_zh_tw
+            ),
+        );
+        if change >= MM_TAP_EFFECT_MIN_DIFF {
+            return Ok((TapVerdict::Effect, after, taps));
+        }
+        if action.tolerate_no_change {
+            return Ok((TapVerdict::TolerableNoChange, after, taps));
+        }
+        if taps < max_attempts {
+            log_warn(
+                "mementomori",
+                format!(
+                    "點擊「{}」後畫面無變化 (變化比例={change:.4})，重試一次",
+                    action.label_zh_tw
+                ),
+            );
+            last_after = Some(after);
+            continue;
+        }
+        return Ok((
+            TapVerdict::Failed(format!(
+                "點擊 {taps} 次後畫面仍無變化 (變化比例={change:.4})"
+            )),
+            after,
+            taps,
+        ));
+    }
+}
+
+/// Saves the frames around a failed step so the next iteration can see what the screen really was.
+fn save_failure_evidence(
+    debug_dir: &Path,
+    ts: i64,
+    stage_idx: usize,
+    before: &RgbaFrame,
+    after: &RgbaFrame,
+) -> Vec<String> {
+    let mut saved = Vec::new();
+    for (tag, frame) in [("before", before), ("after", after)] {
+        let path = debug_dir.join(format!("mm_fail_{ts}_s{stage_idx}_{tag}.png"));
+        if encode_rgba_to_png(frame, &path).is_ok() {
+            saved.push(path.to_string_lossy().into_owned());
+        }
+    }
+    saved
 }
 
 /// Returns `<data_root>/mm_anchors.json`.
@@ -660,11 +885,15 @@ where
 /// Core testable MementoMori daily harvest engine over any `DeviceDriver`.
 ///
 /// With `verify_tap_effect` (live runs) the screen must be non-blank before the first tap, and
-/// after every tap the frame is re-captured and compared with the previous one: the run aborts
-/// when the screen cannot be captured, goes blank, or [`MM_MAX_UNCHANGED_TAPS`] consecutive taps
-/// leave it unchanged. Without it a stale virtual display (the game's display id changes whenever
-/// it is restarted) or a swallowed tap turned the whole 70-tap plan into silent no-ops that were
-/// still reported as completed (`MM-01`).
+/// every tap is followed by a wait until the page has finished loading and settled
+/// (`wait_for_settled_frame`), after which the result is judged against the frame before the tap:
+/// a tap that should change the screen but did not is repeated once, and if it still does nothing
+/// (or the page never finishes loading) the *stage* is marked `FAILED_NO_EFFECT`, evidence frames
+/// are saved, the game is steered back to the lobby and the next stage runs. Two failed stages in
+/// a row, a persistent black screen, or a capture failure abort the run. Without verification a
+/// stale virtual display (the game's display id changes whenever it is restarted) or swallowed taps
+/// turned the whole 70-tap plan into silent no-ops that were still reported as completed (`MM-01`),
+/// and fixed delays tapped blind on pages that were still loading (`MM-02`).
 pub async fn run_mm_daily_harvest_checked<F>(
     driver: &dyn DeviceDriver,
     params: &MmDailyHarvestParams,
@@ -736,7 +965,8 @@ where
     } else {
         None
     };
-    let mut unchanged_taps = 0u32;
+    let mut failed_stage_streak = 0u32;
+    let mut evidence_failures = 0usize;
 
     let debug_dir = data_root.join("mm_debug");
     let _ = std::fs::create_dir_all(&debug_dir);
@@ -796,7 +1026,6 @@ where
     // harvest tap against the frame it starts from, not against the frame before clearing.
     if tap_ref_norm.is_some() {
         tap_ref_norm = Some(working_norm.clone());
-        unchanged_taps = 0;
     }
 
     for (idx, stage) in planned_stages.iter().enumerate() {
@@ -891,6 +1120,7 @@ where
         let mut stage_skipped_disabled = 0usize;
         let mut stage_blocked_diamond = 0usize;
         let mut stage_notes = Vec::new();
+        let mut stage_failure: Option<String> = None;
 
         for action in &stage.actions {
             if is_cancelled() {
@@ -898,14 +1128,22 @@ where
                 break;
             }
 
-            // Capture a fresh 1080p frame whenever a diamond guard or button-enabled guard is attached.
+            // Guards read a frame right before the tap. When verifying, the previous step already
+            // left a settled frame (at most one poll old); otherwise capture a fresh one.
             let need_guard_frame =
                 action.diamond_guard_roi_key.is_some() || action.skip_if_button_disabled;
             if need_guard_frame {
-                let live_raw = driver.capture_rgba_frame().await?;
-                let live_cal = ViewportCalibrator::calibrate_frame(&live_raw)?;
-                let live_norm =
-                    ViewportCalibrator::normalize_frame_to_1080p(&live_raw, &live_cal.transform)?;
+                let live_norm = match tap_ref_norm.as_ref() {
+                    Some(settled) => settled.clone(),
+                    None => {
+                        let live_raw = driver.capture_rgba_frame().await?;
+                        let live_cal = ViewportCalibrator::calibrate_frame(&live_raw)?;
+                        ViewportCalibrator::normalize_frame_to_1080p(
+                            &live_raw,
+                            &live_cal.transform,
+                        )?
+                    }
+                };
 
                 if let Some(guard_key) = action.diamond_guard_roi_key.as_deref() {
                     if let Some(&guard_rect) = profile.anchors.get(guard_key) {
@@ -946,9 +1184,6 @@ where
                         }
                     }
                 }
-                if tap_ref_norm.is_some() {
-                    tap_ref_norm = Some(live_norm);
-                }
             }
 
             tap_seq += 1;
@@ -965,61 +1200,114 @@ where
                 continue;
             }
 
-            driver.tap(jittered, Duration::from_millis(75)).await?;
-            stage_executed += 1;
-            total_executed_taps += 1;
-            tokio::time::sleep(Duration::from_millis(action.settle_ms)).await;
-
             if let Some(before) = tap_ref_norm.as_ref() {
-                let after_raw = driver.capture_rgba_frame().await.with_context(|| {
-                    format!(
-                        "點擊「{}」後無法重新截圖，遊戲所在的虛擬螢幕可能已變更；已安全中止（已執行 {total_executed_taps} 次點擊）",
-                        action.label_zh_tw
-                    )
-                })?;
-                let after_cal = ViewportCalibrator::calibrate_frame(&after_raw)?;
-                let after_norm =
-                    ViewportCalibrator::normalize_frame_to_1080p(&after_raw, &after_cal.transform)?;
-                if frame_is_blank(&after_norm) {
-                    log_error(
-                        "mementomori",
-                        format!(
-                            "點擊「{}」後畫面變為黑屏，安全中止收菜（已執行 {total_executed_taps} 次點擊）",
-                            action.label_zh_tw
-                        ),
-                    );
-                    anyhow::bail!(
-                        "點擊「{}」後畫面變為黑屏，遊戲所在的虛擬螢幕可能已變更；已安全中止（已執行 {total_executed_taps} 次點擊）",
-                        action.label_zh_tw
-                    );
-                }
-                let change = frame_change_ratio(before, &after_norm);
-                if change < MM_TAP_EFFECT_MIN_DIFF {
-                    unchanged_taps += 1;
+                let (verdict, after, taps) = tap_and_verify(
+                    driver,
+                    action,
+                    jittered,
+                    before,
+                    cancel_rx,
+                    MM_SETTLE_POLL_MS,
+                    MM_SETTLE_MAX_MS,
+                )
+                .await?;
+                stage_executed += taps;
+                total_executed_taps += taps;
+                if let TapVerdict::Failed(reason) = verdict {
+                    let mut evidence = Vec::new();
+                    if evidence_failures < MM_MAX_EVIDENCE_FAILURES {
+                        evidence_failures += 1;
+                        evidence = save_failure_evidence(&debug_dir, ts, idx, before, &after);
+                    }
                     log_warn(
                         "mementomori",
                         format!(
-                            "點擊「{}」後畫面無明顯變化 (變化比例={change:.4}，連續 {unchanged_taps}/{MM_MAX_UNCHANGED_TAPS})",
-                            action.label_zh_tw
+                            "階段「{}」在「{}」失敗：{reason}{}",
+                            stage.title_zh_tw,
+                            action.label_zh_tw,
+                            if evidence.is_empty() {
+                                String::new()
+                            } else {
+                                format!("（證據截圖：{}）", evidence.join(" / "))
+                            }
                         ),
                     );
-                } else {
-                    unchanged_taps = 0;
+                    stage_failure = Some(format!("「{}」{reason}", action.label_zh_tw));
+                    tap_ref_norm = Some(after);
+                    break;
                 }
-                tap_ref_norm = Some(after_norm);
-                if unchanged_taps >= MM_MAX_UNCHANGED_TAPS {
-                    log_error(
-                        "mementomori",
-                        format!(
-                            "連續 {MM_MAX_UNCHANGED_TAPS} 次點擊後畫面均無變化，判定點擊無效並中止收菜（已執行 {total_executed_taps} 次點擊）"
-                        ),
-                    );
-                    anyhow::bail!(
-                        "點擊無效：連續 {MM_MAX_UNCHANGED_TAPS} 次點擊後畫面均無變化（已執行 {total_executed_taps} 次點擊）；請確認遊戲未被重新開啟、沒有被其他視窗遮擋後重試"
-                    );
-                }
+                tap_ref_norm = Some(after);
+            } else {
+                driver.tap(jittered, Duration::from_millis(75)).await?;
+                stage_executed += 1;
+                total_executed_taps += 1;
+                tokio::time::sleep(Duration::from_millis(action.settle_ms)).await;
             }
         }
+
+        if let Some(reason) = stage_failure {
+            failed_stage_streak += 1;
+            stage_outcomes.push(MmStageOutcomeDto {
+                task_id: stage.task_id.as_str().to_owned(),
+                title_zh_tw: stage.title_zh_tw.clone(),
+                status: "FAILED_NO_EFFECT".into(),
+                planned_taps: stage.actions.len(),
+                executed_taps: stage_executed,
+                skipped_disabled_taps: stage_skipped_disabled,
+                blocked_diamond_guard_taps: stage_blocked_diamond,
+                red_dot_seen,
+                detail: format!(
+                    "已執行 {stage_executed}/{} 步後中止本階段：{reason}",
+                    stage.actions.len()
+                ),
+            });
+            if failed_stage_streak >= MM_MAX_FAILED_STAGES {
+                log_error(
+                    "mementomori",
+                    format!(
+                        "連續 {MM_MAX_FAILED_STAGES} 個階段點擊無效，中止收菜（已執行 {total_executed_taps} 次點擊）"
+                    ),
+                );
+                anyhow::bail!(
+                    "點擊無效：連續 {MM_MAX_FAILED_STAGES} 個階段的點擊均未生效（最後一個：{reason}；已執行 {total_executed_taps} 次點擊）；請確認遊戲未被重新開啟、沒有被其他視窗遮擋，並查看 mm_debug 內的 mm_fail_*.png 證據截圖"
+                );
+            }
+            // Bring the game back to the lobby so the next stage starts from a known screen.
+            if let Some(current) = tap_ref_norm.as_ref() {
+                let diag = inspect_mm_frame(&current.data, current.width, current.height, &profile);
+                if diag.screen_state != MmScreenState::Lobby {
+                    log_info(
+                        "mementomori",
+                        format!(
+                            "復原：目前畫面為「{}」，嘗試關閉彈窗並返回主頁後繼續下一階段",
+                            diag.screen_label_zh_tw
+                        ),
+                    );
+                    for (key, label) in [
+                        ("modal_close", "復原・關閉彈窗"),
+                        ("nav_lobby", "復原・返回主頁"),
+                    ] {
+                        tap_guarded_anchor(
+                            driver,
+                            &profile,
+                            key,
+                            label,
+                            cfg.jitter_radius_px,
+                            cfg.step_delay_ms,
+                            &mut tap_seq,
+                            &mut total_executed_taps,
+                        )
+                        .await?;
+                    }
+                }
+                let (settled, _, _) =
+                    wait_for_settled_frame(driver, cancel_rx, MM_SETTLE_POLL_MS, MM_SETTLE_MAX_MS)
+                        .await?;
+                tap_ref_norm = Some(settled);
+            }
+            continue;
+        }
+        failed_stage_streak = 0;
 
         completed_stages += 1;
         let status = if stage_blocked_diamond > 0 {
@@ -1594,8 +1882,25 @@ mod tests {
         frame
     }
 
+    fn loading_page_frame() -> RgbaFrame {
+        // The game's blank cream `Loading` page: bright and almost perfectly flat.
+        RgbaFrame::solid(1920, 1080, [252, 250, 244, 255], 0)
+    }
+
+    fn tap_action(anchor: &str, tolerate: bool, guarded: bool) -> MmTapAction {
+        MmTapAction {
+            label_zh_tw: format!("測試點擊 {anchor}"),
+            anchor_key: anchor.to_owned(),
+            target: LogicalPoint::new(960.0, 540.0),
+            settle_ms: 5,
+            diamond_guard_roi_key: guarded.then(|| "adventure_fast_battle_price_roi".to_owned()),
+            skip_if_button_disabled: false,
+            tolerate_no_change: tolerate,
+        }
+    }
+
     #[test]
-    fn blank_and_change_helpers_tell_black_screens_and_page_changes_apart() {
+    fn blank_loading_and_change_helpers_tell_pages_apart() {
         let black = RgbaFrame::solid(1920, 1080, [0, 0, 0, 255], 0);
         let lobby = synthetic_mm_lobby_frame(false);
         let other = recolored_lobby_frame();
@@ -1604,11 +1909,142 @@ mod tests {
         assert!(!frame_is_blank(&other));
         assert!(frame_change_ratio(&lobby, &lobby) < MM_TAP_EFFECT_MIN_DIFF);
         assert!(frame_change_ratio(&lobby, &other) > 0.5);
+        // `Loading` page and black frames between scenes are "not loaded yet"; real pages, including
+        // a dark-backdrop popup page, are not.
+        assert!(frame_looks_loading(&loading_page_frame()));
+        assert!(frame_looks_loading(&black));
+        assert!(!frame_looks_loading(&lobby));
+        assert!(!frame_looks_loading(&other));
     }
 
     #[tokio::test]
-    async fn verified_live_run_aborts_when_taps_have_no_visible_effect() {
-        // MM-01: a stale display / swallowed taps must not be reported as a completed run.
+    async fn settle_wait_rides_out_the_loading_page_and_returns_the_loaded_one() {
+        // Loading, loading, page, page: two stable loading frames must not count as settled.
+        let page = recolored_lobby_frame();
+        let driver = MockReplayDriver::from_frames(
+            "mock://mm-settle",
+            "MM Settle",
+            vec![
+                loading_page_frame(),
+                loading_page_frame(),
+                page.clone(),
+                page.clone(),
+            ],
+            false,
+        )
+        .unwrap();
+        let (frame, settled, _) = wait_for_settled_frame(&driver, None, 1, 5_000)
+            .await
+            .unwrap();
+        assert!(settled);
+        assert!(!frame_looks_loading(&frame));
+        assert!(frame_change_ratio(&frame, &page) < 0.001);
+    }
+
+    #[tokio::test]
+    async fn settle_wait_times_out_on_a_page_that_never_finishes_loading() {
+        let driver = MockReplayDriver::from_frames(
+            "mock://mm-never",
+            "MM Never",
+            vec![loading_page_frame()],
+            true,
+        )
+        .unwrap();
+        let (frame, settled, waited) = wait_for_settled_frame(&driver, None, 5, 120).await.unwrap();
+        assert!(!settled);
+        assert!(frame_looks_loading(&frame));
+        assert!(waited >= 120);
+    }
+
+    #[tokio::test]
+    async fn verified_tap_reports_effect_when_the_screen_changes() {
+        let (a, b) = (synthetic_mm_lobby_frame(false), recolored_lobby_frame());
+        let driver = MockReplayDriver::from_frames(
+            "mock://mm-effect",
+            "MM Effect",
+            vec![a.clone(), b],
+            true,
+        )
+        .unwrap()
+        .with_advance_on_tap();
+        let action = tap_action("lobby_gift_box", false, false);
+        let (verdict, _, taps) =
+            tap_and_verify(&driver, &action, action.target, &a, None, 1, 2_000)
+                .await
+                .unwrap();
+        assert!(matches!(verdict, TapVerdict::Effect));
+        assert_eq!(taps, 1);
+    }
+
+    #[tokio::test]
+    async fn verified_tap_tolerates_no_change_for_dismiss_style_taps() {
+        let a = synthetic_mm_lobby_frame(false);
+        let driver =
+            MockReplayDriver::from_frames("mock://mm-tol", "MM Tolerate", vec![a.clone()], true)
+                .unwrap();
+        let action = tap_action("modal_close", true, false);
+        let (verdict, _, taps) =
+            tap_and_verify(&driver, &action, action.target, &a, None, 1, 2_000)
+                .await
+                .unwrap();
+        assert!(matches!(verdict, TapVerdict::TolerableNoChange));
+        assert_eq!(taps, 1);
+    }
+
+    #[tokio::test]
+    async fn verified_tap_retries_once_then_fails_on_a_dead_button() {
+        let a = synthetic_mm_lobby_frame(false);
+        let driver =
+            MockReplayDriver::from_frames("mock://mm-dead", "MM Dead", vec![a.clone()], true)
+                .unwrap();
+        let action = tap_action("lobby_gift_box", false, false);
+        let (verdict, _, taps) =
+            tap_and_verify(&driver, &action, action.target, &a, None, 1, 2_000)
+                .await
+                .unwrap();
+        assert!(matches!(verdict, TapVerdict::Failed(_)));
+        assert_eq!(taps, 2, "a swallowed tap is repeated exactly once");
+    }
+
+    #[tokio::test]
+    async fn verified_tap_never_repeats_a_diamond_guarded_button() {
+        let a = synthetic_mm_lobby_frame(false);
+        let driver =
+            MockReplayDriver::from_frames("mock://mm-guarded", "MM Guarded", vec![a.clone()], true)
+                .unwrap();
+        let action = tap_action("adventure_fast_battle_execute", false, true);
+        let (verdict, _, taps) =
+            tap_and_verify(&driver, &action, action.target, &a, None, 1, 2_000)
+                .await
+                .unwrap();
+        assert!(matches!(verdict, TapVerdict::Failed(_)));
+        assert_eq!(taps, 1);
+    }
+
+    #[tokio::test]
+    async fn verified_tap_fails_a_step_whose_page_never_loads() {
+        let a = synthetic_mm_lobby_frame(false);
+        let driver = MockReplayDriver::from_frames(
+            "mock://mm-slowpage",
+            "MM Slow Page",
+            vec![loading_page_frame()],
+            true,
+        )
+        .unwrap();
+        let action = tap_action("nav_guild", true, false);
+        let (verdict, _, taps) = tap_and_verify(&driver, &action, action.target, &a, None, 5, 150)
+            .await
+            .unwrap();
+        match verdict {
+            TapVerdict::Failed(reason) => assert!(reason.contains("未載入完成"), "{reason}"),
+            _ => panic!("a page stuck on Loading must fail the step"),
+        }
+        assert_eq!(taps, 1);
+    }
+
+    #[tokio::test]
+    async fn verified_live_run_aborts_after_two_consecutive_failed_stages() {
+        // MM-01 / MM-02: taps that never change the screen must not be reported as a completed run.
         let (ledger, dir) = temp_ledger("noeffect");
         mark_calibrated(&ledger);
         let driver = MockReplayDriver::from_frames(
@@ -1629,10 +2065,9 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("點擊無效"), "{err}");
-        assert_eq!(
-            driver.recorded_inputs().len(),
-            MM_MAX_UNCHANGED_TAPS as usize
-        );
+        // Far fewer than the full 70-tap plan: two failed stages, then abort.
+        let taps = driver.recorded_inputs().len();
+        assert!((4..=16).contains(&taps), "unexpected tap count {taps}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1666,13 +2101,15 @@ mod tests {
     async fn verified_live_run_completes_when_every_tap_changes_the_screen() {
         let (ledger, dir) = temp_ledger("effect");
         mark_calibrated(&ledger);
+        // Every tap flips between two pages, so every step has a visible effect.
         let driver = MockReplayDriver::from_frames(
-            "mock://mm-effect",
-            "MM Effect",
+            "mock://mm-effect-run",
+            "MM Effect Run",
             vec![synthetic_mm_lobby_frame(false), recolored_lobby_frame()],
             true,
         )
-        .unwrap();
+        .unwrap()
+        .with_advance_on_tap();
         let res = run_mm_daily_harvest_checked(
             &driver,
             &live_params(vec!["gift_box_claim".into()]),
@@ -1686,6 +2123,7 @@ mod tests {
         assert!(!res.dry_run);
         assert!(res.total_executed_taps > 0);
         assert_eq!(driver.recorded_inputs().len(), res.total_executed_taps);
+        assert!(res.stages.iter().all(|s| s.status != "FAILED_NO_EFFECT"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -78,6 +78,8 @@ pub struct MockReplayDriver {
     viewport: ViewportTransform,
     loop_frames: bool,
     advance_on_capture: bool,
+    /// Test helper: advance the cursor on every `tap` instead of on every capture.
+    advance_on_tap: bool,
     state: Arc<Mutex<ReplayState>>,
 }
 
@@ -102,11 +104,21 @@ impl MockReplayDriver {
             viewport: calibration.transform,
             loop_frames,
             advance_on_capture: true,
+            advance_on_tap: false,
             state: Arc::new(Mutex::new(ReplayState {
                 cursor: 0,
                 recorded_inputs: Vec::new(),
             })),
         })
+    }
+
+    /// Makes the replayed screen react to input: captures no longer advance the cursor, and every
+    /// `tap` moves it to the next recorded frame (wrapping around). Lets tests model "a tap changes
+    /// the page" without having to count how many captures a consumer performs.
+    pub fn with_advance_on_tap(mut self) -> Self {
+        self.advance_on_capture = false;
+        self.advance_on_tap = true;
+        self
     }
 
     /// Loads a replay fixture directory containing `frames/*.png` (or `*.png` directly in `dir`)
@@ -235,6 +247,9 @@ impl DeviceDriver for MockReplayDriver {
             hold_ms: hold.as_millis() as u64,
             frame_index,
         });
+        if self.advance_on_tap {
+            guard.cursor = (guard.cursor + 1) % self.frames.len();
+        }
         Ok(())
     }
 
