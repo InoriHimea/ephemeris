@@ -34,7 +34,9 @@ skips the sweep, so a missing cleared-floor selection never starts a battle.
 
 `start_battle` and `battle_skip` are the only templates not cut from frames captured by this tool:
 the formation dialog and the battle screen are only reachable by tapping `挑戰` (a battle), which the
-calibration did not do. Their scores on a live frame are unknown until the first real run.
+calibration did not do. Their scores on a live frame are unknown until the first real run. What is
+known: `戰鬥開始` shares `戰鬥` with the fast-battle dialog's `高速戰鬥` and scores 0.61 there, and the
+skip icon scores up to 0.46 on page decoration, so their thresholds are 0.70 and 0.60.
 
 Re-capture a template when the game's UI font or button style changes: crop the label (not the
 whole button) from a normalised 1920x1080 frame, keep the crop centred on the label, and re-run

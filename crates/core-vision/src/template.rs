@@ -20,6 +20,12 @@ const CONTRAST_BOX: usize = 9;
 const REFINE_RADIUS: i32 = 3;
 /// Width of the border strip a template drops (half the contrast box).
 const INSET: usize = CONTRAST_BOX / 2;
+/// Coarse peaks that are each refined at full resolution. A small label on a busy backdrop has a
+/// flat coarse score map whose highest peak can sit several pixels off; keeping a few separated
+/// peaks makes the exact stage find the true position.
+const COARSE_CANDIDATES: usize = 8;
+/// Minimum distance (in half-resolution cells, on one axis) between two coarse candidates.
+const COARSE_CANDIDATE_GAP: usize = 3;
 /// Smallest crop that still leaves an interior after the border strip is dropped.
 const MIN_CROP: usize = 2 * INSET + 4;
 
@@ -257,14 +263,15 @@ pub fn find_glyph(
     }
     let contrast = contrast_plane(&luma, rw, rh);
 
-    // Coarse: every position at half resolution.
+    // Coarse: every position at half resolution, keeping a few separated peaks.
     let (half_plane_data, hrw, hrh) = half_plane(&contrast, rw, rh);
-    let mut coarse = (f32::MIN, 0usize, 0usize);
+    let mut scores: Vec<f32> = Vec::new();
+    let (sw, sh) = (hrw.saturating_sub(tpl.hw), hrh.saturating_sub(tpl.hh));
     if hrw >= tpl.hw && hrh >= tpl.hh {
         let integ = Integral::new(&half_plane_data, hrw, hrh);
-        for y in 0..=(hrh - tpl.hh) {
-            for x in 0..=(hrw - tpl.hw) {
-                let s = ncc_at(
+        for y in 0..=sh {
+            for x in 0..=sw {
+                scores.push(ncc_at(
                     &half_plane_data,
                     hrw,
                     &integ,
@@ -274,41 +281,57 @@ pub fn find_glyph(
                     tpl.half_norm,
                     x,
                     y,
-                );
-                if s > coarse.0 {
-                    coarse = (s, x, y);
-                }
+                ));
+            }
+        }
+    }
+    let mut candidates: Vec<(usize, usize)> = Vec::with_capacity(COARSE_CANDIDATES);
+    if !scores.is_empty() {
+        let mut order: Vec<usize> = (0..scores.len()).collect();
+        order.sort_unstable_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+        for i in order {
+            let (x, y) = (i % (sw + 1), i / (sw + 1));
+            if candidates.iter().any(|&(cx, cy)| {
+                cx.abs_diff(x) < COARSE_CANDIDATE_GAP && cy.abs_diff(y) < COARSE_CANDIDATE_GAP
+            }) {
+                continue;
+            }
+            candidates.push((x, y));
+            if candidates.len() == COARSE_CANDIDATES {
+                break;
             }
         }
     }
 
-    // Fine: exact positions around the coarse optimum.
+    // Fine: exact positions around each coarse peak.
     let integ_full = Integral::new(&contrast, rw, rh);
-    let (cx, cy) = ((coarse.1 * 2) as i32, (coarse.2 * 2) as i32);
     let mut fine = (f32::MIN, 0usize, 0usize);
-    for dy in -REFINE_RADIUS..=REFINE_RADIUS {
-        for dx in -REFINE_RADIUS..=REFINE_RADIUS {
-            let (x, y) = (cx + dx, cy + dy);
-            if x < 0 || y < 0 {
-                continue;
-            }
-            let (x, y) = (x as usize, y as usize);
-            if x + iw > rw || y + ih > rh {
-                continue;
-            }
-            let s = ncc_at(
-                &contrast,
-                rw,
-                &integ_full,
-                &tpl.full,
-                iw,
-                ih,
-                tpl.full_norm,
-                x,
-                y,
-            );
-            if s > fine.0 {
-                fine = (s, x, y);
+    for &(cx, cy) in &candidates {
+        let (cx, cy) = ((cx * 2) as i32, (cy * 2) as i32);
+        for dy in -REFINE_RADIUS..=REFINE_RADIUS {
+            for dx in -REFINE_RADIUS..=REFINE_RADIUS {
+                let (x, y) = (cx + dx, cy + dy);
+                if x < 0 || y < 0 {
+                    continue;
+                }
+                let (x, y) = (x as usize, y as usize);
+                if x + iw > rw || y + ih > rh {
+                    continue;
+                }
+                let s = ncc_at(
+                    &contrast,
+                    rw,
+                    &integ_full,
+                    &tpl.full,
+                    iw,
+                    ih,
+                    tpl.full_norm,
+                    x,
+                    y,
+                );
+                if s > fine.0 {
+                    fine = (s, x, y);
+                }
             }
         }
     }

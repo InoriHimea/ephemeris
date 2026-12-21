@@ -69,10 +69,11 @@ const SOURCES: &[(&str, &[u8], f32)] = &[
         include_bytes!("../assets/mm_templates/close.png") as &[u8],
         0.60,
     ),
+    // `戰鬥開始` shares `戰鬥` with the fast-battle dialog's `高速戰鬥`, where it scores 0.61.
     (
         "start_battle",
         include_bytes!("../assets/mm_templates/start_battle.png") as &[u8],
-        0.60,
+        0.70,
     ),
     (
         "need",
@@ -84,11 +85,12 @@ const SOURCES: &[(&str, &[u8], f32)] = &[
         include_bytes!("../assets/mm_templates/zero.png") as &[u8],
         0.80,
     ),
-    // Cropped from a user screenshot rescaled to 1080p, so matched more leniently.
+    // Cropped from a user screenshot rescaled to 1080p; it reaches 0.46 on pages with no
+    // battle-skip icon (decorative scroll work), so it is not matched more leniently than that.
     (
         "battle_skip",
         include_bytes!("../assets/mm_templates/battle_skip.png") as &[u8],
-        0.50,
+        0.60,
     ),
 ];
 
