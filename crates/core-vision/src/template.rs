@@ -18,6 +18,10 @@ use ephemeris_plugin_sdk::{LogicalPoint, LogicalRect};
 const CONTRAST_BOX: usize = 9;
 /// Full-resolution refinement radius (pixels) around the coarse optimum.
 const REFINE_RADIUS: i32 = 3;
+/// Width of the border strip a template drops (half the contrast box).
+const INSET: usize = CONTRAST_BOX / 2;
+/// Smallest crop that still leaves an interior after the border strip is dropped.
+const MIN_CROP: usize = 2 * INSET + 4;
 
 /// Luma plane (`0.299 R + 0.587 G + 0.114 B`) of a tightly packed RGBA image.
 fn luma_plane(rgba: &[u8], w: usize, h: usize) -> Vec<f32> {
@@ -137,50 +141,75 @@ fn ncc_at(
 }
 
 /// A button label prepared for matching (local contrast, zero mean, at full and half scale).
+///
+/// Only the **interior** of the crop is matched: a strip `INSET` wide at the border is dropped.
+/// The local contrast of those border pixels depends on pixels *outside* the crop, which the
+/// template cannot see; on screen the frame's contrast plane does see them, so a border strip
+/// would make the score depend on whatever surrounds the button and on where the search window
+/// happens to be cut. Without it the template scores 1.00 wherever its label is pasted.
 #[derive(Debug, Clone)]
 pub struct GlyphTemplate {
+    /// Zero-mean local contrast of the interior, at full resolution.
     full: Vec<f32>,
-    w: usize,
-    h: usize,
-    full_norm: f32,
+    /// Interior size at full resolution.
+    iw: usize,
+    ih: usize,
+    /// Zero-mean local contrast of the interior, at half resolution.
     half: Vec<f32>,
     hw: usize,
     hh: usize,
+    full_norm: f32,
     half_norm: f32,
 }
 
 impl GlyphTemplate {
-    /// Builds a template from a tightly packed RGBA crop. `None` when the crop is tiny or has no
-    /// structure to match (a flat patch would correlate with everything).
+    /// Builds a template from a tightly packed RGBA crop. `None` when the crop is too small to
+    /// leave an interior or has no structure to match (a flat patch would correlate with
+    /// everything).
     pub fn from_rgba(rgba: &[u8], width: u32, height: u32) -> Option<Self> {
         let (w, h) = (width as usize, height as usize);
-        if w < 8 || h < 8 || rgba.len() < w * h * 4 {
+        if w < MIN_CROP || h < MIN_CROP || rgba.len() < w * h * 4 {
             return None;
         }
         let contrast = contrast_plane(&luma_plane(rgba, w, h), w, h);
-        let full = zero_mean(&contrast);
-        let (half_raw, hw, hh) = half_plane(&contrast, w, h);
-        let half = zero_mean(&half_raw);
+        let (half_raw, half_stride, _) = half_plane(&contrast, w, h);
+        let full = zero_mean(&interior(&contrast, w, INSET));
+        let half = zero_mean(&interior(&half_raw, half_stride, INSET / 2));
+        let (iw, ih) = (w - 2 * INSET, h - 2 * INSET);
+        let (hw, hh) = (iw / 2, ih / 2);
         let (full_norm, half_norm) = (l2(&full), l2(&half));
-        if full_norm < 1e-3 || half_norm < 1e-3 {
+        if full.len() != iw * ih || half.len() != hw * hh || full_norm < 1e-3 || half_norm < 1e-3 {
             return None;
         }
         Some(Self {
             full,
-            w,
-            h,
-            full_norm,
+            iw,
+            ih,
             half,
             hw,
             hh,
+            full_norm,
             half_norm,
         })
     }
 
-    /// Template size in pixels.
+    /// Size in pixels of the crop the template was built from. The interior that is matched
+    /// is concentric with it, so a match's centre is also the centre of this crop.
     pub fn size(&self) -> (u32, u32) {
-        (self.w as u32, self.h as u32)
+        ((self.iw + 2 * INSET) as u32, (self.ih + 2 * INSET) as u32)
     }
+}
+
+/// The `x0..x0 + iw`, `y0..y0 + ih` block of a `stride`-wide plane, packed row by row.
+fn interior(plane: &[f32], stride: usize, inset: usize) -> Vec<f32> {
+    let iw = stride - 2 * inset;
+    let rows = plane.len() / stride - 2 * inset;
+    (0..rows)
+        .flat_map(|y| {
+            let row = (y + inset) * stride + inset;
+            plane[row..row + iw].iter().copied()
+        })
+        .collect()
 }
 
 /// Best match of a template inside a search window.
@@ -214,7 +243,8 @@ pub fn find_glyph(
         return None;
     }
     let (rw, rh) = (x1 - x0, y1 - y0);
-    if rw < tpl.w || rh < tpl.h {
+    let (iw, ih) = (tpl.iw, tpl.ih);
+    if rw < iw || rh < ih {
         return None;
     }
 
@@ -263,7 +293,7 @@ pub fn find_glyph(
                 continue;
             }
             let (x, y) = (x as usize, y as usize);
-            if x + tpl.w > rw || y + tpl.h > rh {
+            if x + iw > rw || y + ih > rh {
                 continue;
             }
             let s = ncc_at(
@@ -271,8 +301,8 @@ pub fn find_glyph(
                 rw,
                 &integ_full,
                 &tpl.full,
-                tpl.w,
-                tpl.h,
+                iw,
+                ih,
                 tpl.full_norm,
                 x,
                 y,
@@ -285,10 +315,11 @@ pub fn find_glyph(
     if fine.0 < min_score {
         return None;
     }
+    // `fine` places the interior, which shares the centre of the whole crop.
     Some(GlyphMatch {
         center: LogicalPoint::new(
-            (x0 + fine.1) as f32 + tpl.w as f32 / 2.0,
-            (y0 + fine.2) as f32 + tpl.h as f32 / 2.0,
+            x0 as f32 + fine.1 as f32 + tpl.iw as f32 / 2.0,
+            y0 as f32 + fine.2 as f32 + tpl.ih as f32 / 2.0,
         ),
         score: fine.0,
     })
@@ -412,6 +443,8 @@ mod tests {
         let flat = vec![128u8; 40 * 20 * 4];
         assert!(GlyphTemplate::from_rgba(&flat, 40, 20).is_none());
         assert!(GlyphTemplate::from_rgba(&[0u8; 16], 2, 2).is_none());
+        // A crop with no interior left after the border strip is dropped.
+        assert!(GlyphTemplate::from_rgba(&[90u8; 11 * 11 * 4], 11, 11).is_none());
 
         let (pat, pw, ph) = pattern_rgba();
         let tpl = GlyphTemplate::from_rgba(&pat, pw, ph).unwrap();
@@ -419,5 +452,28 @@ mod tests {
         let frame = noise_frame(100, 100, 1);
         let tiny = LogicalRect::new(0.0, 0.0, 30.0, 30.0);
         assert!(find_glyph(&frame, 100, 100, &tpl, tiny, 0.0).is_none());
+    }
+
+    #[test]
+    fn a_label_pasted_on_a_backdrop_scores_the_same_whatever_the_search_window_cuts() {
+        // The template is built from a crop whose border contrast depends on pixels outside it.
+        // Once pasted on a flat backdrop those pixels differ, and a search window cut through
+        // the label's own border must not change the score either.
+        let (pat, pw, ph) = pattern_rgba();
+        let tpl = GlyphTemplate::from_rgba(&pat, pw, ph).unwrap();
+        let (fw, fh) = (300usize, 200usize);
+        let mut frame = vec![70u8; fw * fh * 4];
+        for px in frame.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        paste(&mut frame, fw, &pat, pw as usize, ph as usize, 120, 80);
+        for rect in [
+            LogicalRect::new(100.0, 60.0, 100.0, 70.0),
+            LogicalRect::new(103.0, 64.0, 97.0, 66.0),
+            LogicalRect::new(0.0, 0.0, fw as f32, fh as f32),
+        ] {
+            let m = find_glyph(&frame, fw as u32, fh as u32, &tpl, rect, 0.9).unwrap();
+            assert_eq!((m.center.x, m.center.y), (150.0, 95.0), "window {rect:?}");
+        }
     }
 }

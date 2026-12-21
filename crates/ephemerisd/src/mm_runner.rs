@@ -480,13 +480,14 @@ async fn wait_for_settled_frame(
 /// on screen (used up, greyed, wrong page) and its step is skipped rather than tapped blind.
 fn button_template_for(anchor_key: &str) -> Option<(&'static str, f32, f32)> {
     Some(match anchor_key {
-        "gift_claim_all" | "fountain_claim_all" => ("claim_all", 150.0, 80.0),
+        "gift_claim_all" => ("claim_all", 150.0, 80.0),
+        "fountain_claim_all" => ("claim_fountain", 150.0, 80.0),
         "friends_send_receive_all" => ("claim_gift_all", 150.0, 80.0),
         // Rows move up as they are claimed, so look further down the list than the first row.
         "missions_claim_all" => ("claim_row", 150.0, 260.0),
         "guild_raid_sweep" | "tower_sweep" => ("sweep", 170.0, 80.0),
         "adventure_fast_battle_execute" => ("fast_battle", 150.0, 80.0),
-        "arena_challenge_open" => ("challenge", 100.0, 80.0),
+        "arena_challenge_open" => ("arena_challenge", 100.0, 90.0),
         "arena_battle_start" => ("start_battle", 150.0, 80.0),
         "dialog_cancel" => ("cancel", 120.0, 80.0),
         "dialog_close" => ("close", 120.0, 80.0),

@@ -16,8 +16,10 @@ use ephemeris_plugin_sdk::LogicalRect;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-/// `(key, png bytes, minimum score)`. Scores come from the live matrix: a template reached
-/// 0.63-1.00 where its label was on screen and at most 0.48 anywhere else.
+/// `(key, png bytes, minimum score)`. Scores come from the live matrix (36 real frames): a
+/// template reached 0.95-1.00 where its label was on screen, and at most 0.40 on a page whose
+/// button carries a different label (0.61 for the gift box's `全部領取` under the fountain's
+/// template, which is never looked for outside the fountain).
 const SOURCES: &[(&str, &[u8], f32)] = &[
     (
         "sweep",
@@ -25,14 +27,22 @@ const SOURCES: &[(&str, &[u8], f32)] = &[
         0.65,
     ),
     (
-        "challenge",
-        include_bytes!("../assets/mm_templates/challenge.png") as &[u8],
-        0.65,
-    ),
-    (
         "claim_all",
         include_bytes!("../assets/mm_templates/claim_all.png") as &[u8],
         0.55,
+    ),
+    // The arena's `挑戰` is a small dark button: the tower's light `挑戰` scores only 0.25 on it.
+    (
+        "arena_challenge",
+        include_bytes!("../assets/mm_templates/arena_challenge.png") as &[u8],
+        0.65,
+    ),
+    // The fountain's claim button is gold with a dark outline: the gift box label scores only
+    // 0.61 on it, so it has a template of its own.
+    (
+        "claim_fountain",
+        include_bytes!("../assets/mm_templates/claim_fountain.png") as &[u8],
+        0.65,
     ),
     (
         "claim_gift_all",
@@ -268,10 +278,11 @@ mod tests {
             LogicalRect::new(100.0, 100.0, 400.0, 200.0)
         )
         .is_none());
-        // ...and a different label is not mistaken for it.
+        // ...and the arena's `挑戰` (a different label on a similar dark button) is not mistaken
+        // for it. Confusing the two would start a battle instead of sweeping.
         assert!(locate_template(
             &frame,
-            "challenge",
+            "arena_challenge",
             LogicalRect::new(1400.0, 800.0, 520.0, 200.0)
         )
         .is_none());

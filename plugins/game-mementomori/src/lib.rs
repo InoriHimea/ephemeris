@@ -232,12 +232,6 @@ pub const ANCHOR_CATALOG: &[MmAnchorMeta] = &[
         scan_red_dot: false,
     },
     MmAnchorMeta {
-        key: "fountain_dispatch_all",
-        label_zh_tw: "祈願之泉・一鍵派遣",
-        group: "trials",
-        scan_red_dot: false,
-    },
-    MmAnchorMeta {
         key: "trials_tower",
         label_zh_tw: "試煉・無窮之塔入口",
         group: "trials",
@@ -450,10 +444,6 @@ impl MmAnchorProfile {
         anchors.insert(
             "fountain_claim_all".into(),
             LogicalRect::new(1508.0, 855.0, 260.0, 80.0),
-        );
-        anchors.insert(
-            "fountain_dispatch_all".into(),
-            LogicalRect::new(1220.0, 855.0, 260.0, 80.0),
         );
         anchors.insert(
             "trials_tower".into(),
