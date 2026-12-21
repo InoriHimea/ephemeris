@@ -4,7 +4,18 @@
 
 ---
 
+## [v1.0.0-rc.46] - 2026-12-22
+
+修复 rc.45 的 CI 失败（`v1.0.0-rc.45` tag 对应的构建未通过、未发布 Release，本版取代它；功能说明见下方 rc.45）。
+
+### Fixed
+- 新版 clippy 的 `chunks_exact_to_as_chunks`：模板匹配里固定 4 字节分块改用 `as_chunks::<4>()`（共 3 处，含测试）；测试里的图案生成改用 `is_multiple_of`，避免同类的 `manual_is_multiple_of`。仅静态检查问题，无行为变化。
+
+---
+
 ## [v1.0.0-rc.45] - 2026-12-22
+
+> **注意**：rc.45 的 CI 未通过（clippy），未发布 Release，请使用 rc.46。
 
 MementoMori 收菜按真机逐页核对后的实际界面重做：修正锚点与禁区，按钮改用图片模板定位，所有花钻处加二次确认框护栏（`MM-CALIB-01` / `MM-FLOW-01`）。
 

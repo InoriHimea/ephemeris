@@ -21,7 +21,9 @@ const REFINE_RADIUS: i32 = 3;
 
 /// Luma plane (`0.299 R + 0.587 G + 0.114 B`) of a tightly packed RGBA image.
 fn luma_plane(rgba: &[u8], w: usize, h: usize) -> Vec<f32> {
-    rgba.chunks_exact(4)
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
         .take(w * h)
         .map(|px| 0.299 * f32::from(px[0]) + 0.587 * f32::from(px[1]) + 0.114 * f32::from(px[2]))
         .collect()
@@ -219,7 +221,7 @@ pub fn find_glyph(
     let mut luma = Vec::with_capacity(rw * rh);
     for y in y0..y1 {
         let row = &rgba[(y * fw + x0) * 4..(y * fw + x1) * 4];
-        luma.extend(row.chunks_exact(4).map(|px| {
+        luma.extend(row.as_chunks::<4>().0.iter().map(|px| {
             0.299 * f32::from(px[0]) + 0.587 * f32::from(px[1]) + 0.114 * f32::from(px[2])
         }));
     }
@@ -314,7 +316,9 @@ mod tests {
         let mut out = Vec::with_capacity(w * h * 4);
         for y in 0..h {
             for x in 0..w {
-                let on = (x / 6 + y / 5) % 3 == 0 || (x + y) % 17 == 0 || (x > 40 && y < 12);
+                let on = (x / 6 + y / 5).is_multiple_of(3)
+                    || (x + y).is_multiple_of(17)
+                    || (x > 40 && y < 12);
                 let v = if on { 235 } else { 50 };
                 out.extend_from_slice(&[v, v, v, 255]);
             }
@@ -375,7 +379,9 @@ mod tests {
         let tpl = GlyphTemplate::from_rgba(&pat, pw, ph).unwrap();
         // A dimmed, lower-contrast rendition (e.g. a glow fading) of the same label.
         let dim: Vec<u8> = pat
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|p| {
                 let v = (f32::from(p[0]) * 0.55 + 30.0) as u8;
                 [v, v, v, 255]
