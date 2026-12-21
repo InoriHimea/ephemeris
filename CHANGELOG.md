@@ -4,6 +4,24 @@
 
 ---
 
+## [v1.0.0-rc.42] - 2026-12-21
+
+修复 MementoMori 执行收菜动作时在第一屏「每月累計簽到彈窗」卡死的问题，优化 MuMu 12 多实例聚焦屏选择，并补齐 V3 多形态插件生态与插件仓库规划。
+
+### Fixed
+- **MementoMori 登入簽到彈窗识别与前置弹窗自动清理（`game-mementomori` / `ephemerisd::mm_runner`）**：
+  - 根因：每日首次进入 MementoMori 弹出的全屏「每月累計簽到彈窗」覆盖底栏且无右上角 `X` 按钮（底中并排 `取消` / `領取`），`reward_dismiss_tap` 正好落在两按钮中间空白缝隙；同时 `mm_runner` 忽略了 `bottom_nav_visible == false`，直接开始点击被遮挡的 `nav_adventure`，导致第一屏卡死。
+  - 新增 `MmScreenState::LoginBonusModal`（`登入簽到彈窗`）、`is_login_bonus_claim_active` 及标定锚点 `login_bonus_cancel`（`678, 922, 260×76`）与 `login_bonus_claim`（`992, 922, 260×76`），既有 `mm_anchors.json` 自动合并。
+  - 新增实机前置弹窗清理循环 `clear_blocking_modals_before_hub`（最多 8 轮）：对 `領取` 先运行零花钻守卫（若检出钻石图标如付费補簽则拦截并改点 `取消`），确认免费有效时自动领奖并关闭提示，其余弹窗循环安全关闭锚点；清理后再用新大厅帧扫描红点；若 8 轮仍未露出底栏则 Fail-Closed 中止并留存调试截图。
+- **MuMu 12 同游戏多虚拟屏优先匹配聚焦窗口（`core-hal::app_display`）**：
+  - 解析 `dumpsys activity activities` 中的 `mFocusedDisplayId`，当同一游戏存在多个非 0 虚拟屏（如 MementoMori 同时在 display 3/5）时优先选中当前聚焦屏，仍保持 display 0 主屏优先与最小屏号回退。
+- **元数据修正（`REPO-01`）**：将 `Cargo.toml` 中 `[workspace.package].repository` 修正为真实仓库地址 `https://github.com/InoriHimea/ephemeris`。
+
+### Docs
+- 新增 V3 多形态插件生态与插件仓库规划（[feature.md](feature.md) `FEAT-V3-01..06`、[TODO.md](TODO.md) `T6-01..T6-09`）：明确内置静态链接、不对社区开放动态库、确立 Tier 0 声明式 / Tier 1 Wasm Component (WIT) / Tier 2–3 OS 级隔离 IPC 四级信任体系。
+
+---
+
 ## [v1.0.0-rc.41] - 2026-12-21
 
 修复 rc.40 的 CI 失败（rc.40 的 `v1.0.0-rc.40` tag 对应的构建未通过、未发布 Release，本版取代它；功能说明见下方 rc.40）。

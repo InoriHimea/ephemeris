@@ -1,6 +1,6 @@
 # Ephemeris（星历）产品功能规格与红线清单（Feature Specification）
 
-- **对应架构基线**：`spec-v1.1.0` · **当前工程版本**：`v1.0.0-rc.35`（`2026-12-18`）
+- **对应架构基线**：`spec-v1.1.0` · **当前工程版本**：`v1.0.0-rc.42`（`2026-12-21`）
 - **产品定位**：跨游戏日常清理维护与资产安全自动化原生桌面平台（已落地首期官方插件族《Fate/Grand Order》国服简中版 + 第二款长线手游《MementoMori》国际服繁中版）
 - **核心设计原则**：纯外部非侵入式 UI 自动化 · 100% 本地优先 · `Fail-Closed` 默认保护绝不越界 · 低阶全自动 + 高阶显式二次确认
 - **账本索引**：
@@ -39,6 +39,17 @@
 
 > 当前 `V1 + V2` 全部既定功能特性已完成开发并归档至 `2026-12` 分区，系统正处于统一实机测试与验收阶段（详见 [TODO.md](TODO.md)）。
 > 后续统一测试中衍生的新特性或 V3 远期规划（如更多手游插件底座、云端自托管同步服务、SQLite 历史账本快照整理工具等）将直接在此节登记，开发落地后按当月 `YYYY-MM` 归档至 `docs/archive/feature/YYYY-MM.md`。
+
+### V3 多形态插件生态与插件仓库（2026-12-21 规划，待排期）
+
+> 架构基调：官方内置插件保持 Rust 静态链接 + 外置热更数据包；**不对社区开放原生动态库（`.dll`/`.so`）**（规避 Rust ABI 脆弱性、同进程崩溃、沙箱绕过与 AGPL 链接争议）；社区生态以「**纯声明式包 + Wasm Component 沙箱**」为主力，以「**OS 级受限 IPC 独立进程**」承接重型多语言生态。
+
+- [ ] **`FEAT-V3-01` 统一插件契约与四级信任分层（`Tier 0 ~ Tier 3`）**：统一 `manifest.toml` 的 `runtime.kind`（`declarative` / `wasm_component` / `embedded_script` / `ipc_sandboxed` / `ipc_trusted` / `remote_http`）、最小权限声明 `[permissions]` 与四级信任标识（Tier 0 零代码 / Tier 1 Wasm 沙箱 / Tier 2 OS 隔离 IPC / Tier 3 显式高权限 IPC）。
+- [ ] **`FEAT-V3-02` Tier 0 纯声明式插件包（Data-Only Pack）**：支持零代码 `.epkg`（仅含锚点/禁区坐标、状态分类规则、模板图与有向状态机 `pipelines/*.json` + `config.schema.json`），零恶意代码风险、秒级热更、全平台通用，面向绝大多数常规手游日常收菜适配。
+- [ ] **`FEAT-V3-03` Tier 1 Wasm Component Model (WIT) 多语言沙箱闭环**：将 `core-plugin-host` 升级为 Wasmtime Component Model + WIT 强类型 ABI（支持 Rust / C / Zig / TinyGo / JS 等多语言 `wit-bindgen` 接入），并在 `ephemerisd` 中打通真实的只读视觉/账本、受控 HAL、脚本与 Cron 调度链路；严格保持零文件/零网络/内存上限/Fuel 熔断与 Ed25519 验签。
+- [ ] **`FEAT-V3-04` Tier 2/3 IPC 独立进程插件与 OS 级纵深隔离**：支持 Python / Go / Node / C# / Rust 等重型或带本地 OCR/AI 模型的插件以独立进程（Sidecar）接入；通信走私有管道/stdio + 一次性 Session Token + 只读共享内存帧，所有写操作强制经过宿主禁区、限流、`Quota Token`、确认框复核与 `F12` 急停断链；OS 层叠加 Windows **Job Object + AppContainer/Low Integrity**（无网物理阻断私连 `127.0.0.1` ADB 端口）与 Linux **cgroups v2 + Landlock / 无网命名空间** + `env_clear()` 环境变量净化与看门狗熔断。
+- [ ] **`FEAT-V3-05` 嵌入式轻量脚本与远程决策扩展（可选扩展层）**：评估内嵌沙箱脚本引擎（Luau / Rhai，带指令上限且无 IO/OS 权限）服务轻量脚本作者；扩展远程 HTTP/MCP 决策插件通道（仅传脱敏摘要/裁剪图，远端仅出规划建议，执行由本地护栏把关）。
+- [ ] **`FEAT-V3-06` 社区插件仓库（Plugin Registry）与桌面端插件市场**：制定可静态托管（Git/CDN）的 `registry.json` 索引与 Ed25519 验签规范，在 Flutter 桌面端提供插件浏览、Tier 0–3 权限分级告知弹窗（高权限二次确认）、一键安装/升级/卸载与运行态资源监控。
 
 ### 文档与开源体验（2026-12-18 提出，未排期）
 

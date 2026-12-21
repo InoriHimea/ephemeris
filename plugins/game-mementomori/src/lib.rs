@@ -136,6 +136,18 @@ pub const ANCHOR_CATALOG: &[MmAnchorMeta] = &[
         scan_red_dot: false,
     },
     MmAnchorMeta {
+        key: "login_bonus_cancel",
+        label_zh_tw: "登入簽到・取消",
+        group: "common",
+        scan_red_dot: false,
+    },
+    MmAnchorMeta {
+        key: "login_bonus_claim",
+        label_zh_tw: "登入簽到・領取",
+        group: "common",
+        scan_red_dot: false,
+    },
+    MmAnchorMeta {
         key: "adventure_idle_chest",
         label_zh_tw: "冒險・自動戰鬥寶箱",
         group: "adventure",
@@ -366,6 +378,15 @@ impl MmAnchorProfile {
             "reward_dismiss_tap".into(),
             LogicalRect::new(830.0, 922.0, 260.0, 76.0),
         );
+        // Monthly / Daily Login Bonus popup (每月累計簽到: 取消 / 領取, calibrated on real MuMu 12 frame)
+        anchors.insert(
+            "login_bonus_cancel".into(),
+            LogicalRect::new(678.0, 922.0, 260.0, 76.0),
+        );
+        anchors.insert(
+            "login_bonus_claim".into(),
+            LogicalRect::new(992.0, 922.0, 260.0, 76.0),
+        );
 
         // Adventure (主線冒險 & 高速戰鬥, calibrated on 02_adventure / 03_fast_battle)
         anchors.insert(
@@ -561,6 +582,7 @@ pub enum MmScreenState {
     TowerOfInfinity,
     BattleLeague,
     GuildRaid,
+    LoginBonusModal,
     RewardOrNoticePopup,
     NetworkRetryDialog,
     Unknown,
@@ -580,6 +602,7 @@ impl MmScreenState {
             Self::TowerOfInfinity => "無窮之塔",
             Self::BattleLeague => "競技場",
             Self::GuildRaid => "公會討伐",
+            Self::LoginBonusModal => "登入簽到彈窗",
             Self::RewardOrNoticePopup => "獎勵/公告彈窗",
             Self::NetworkRetryDialog => "網路重連對話框",
             Self::Unknown => "未識別/過渡畫面",
@@ -755,6 +778,12 @@ pub fn shortest_mm_nav_path(start: MmScreenState, goal: MmScreenState) -> Option
             label_zh_tw: "返回公會大廳",
         },
         MmNavStep {
+            from: MmScreenState::LoginBonusModal,
+            to: MmScreenState::Lobby,
+            anchor_key: "login_bonus_cancel",
+            label_zh_tw: "關閉登入簽到彈窗",
+        },
+        MmNavStep {
             from: MmScreenState::RewardOrNoticePopup,
             to: MmScreenState::Lobby,
             anchor_key: "reward_dismiss_tap",
@@ -836,6 +865,23 @@ fn nav_slot_warm_glow_ratio(rgba: &[u8], width: u32, height: u32, rect: LogicalR
     }
 }
 
+/// Returns `true` when the login-bonus `領取` button displays its active warm-gold fill
+/// (`mean_saturation >= 0.22` and `warm_glow_ratio >= 0.45`), distinguishing an unclaimed
+/// daily check-in reward from a greyed-out/disabled button.
+pub fn is_login_bonus_claim_active(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    rect: LogicalRect,
+) -> bool {
+    let stats = sample_region_color_stats(rgba, width, height, rect);
+    let warm = nav_slot_warm_glow_ratio(rgba, width, height, rect);
+    stats.pixel_count > 0
+        && stats.mean_saturation >= 0.22
+        && warm >= 0.45
+        && (85.0..=220.0).contains(&stats.mean_luma)
+}
+
 /// Performs read-only visual inspection on a canonical `1920x1080` (or proportional 16:9) RGBA frame:
 /// detects bottom navigation bar presence, modal dimming, warm-glow active hub & sub-screen state,
 /// red notification badges across all anchors, and produces colored debug overlays.
@@ -852,7 +898,7 @@ pub fn inspect_mm_frame(
         height,
         LogicalRect::new(80.0, 975.0, 1760.0, 100.0),
     );
-    // Outer left/right margins (dimmed on center dialogs & full-screen ivory modals)
+    // Outer left/right/bottom margins (dimmed on center dialogs & full-screen ivory modals)
     let left_margin = sample_region_color_stats(
         rgba,
         width,
@@ -864,6 +910,12 @@ pub fn inspect_mm_frame(
         width,
         height,
         LogicalRect::new(1872.0, 200.0, 48.0, 620.0),
+    );
+    let bottom_margin = sample_region_color_stats(
+        rgba,
+        width,
+        height,
+        LogicalRect::new(200.0, 1045.0, 1520.0, 35.0),
     );
     let center_panel = sample_region_color_stats(
         rgba,
@@ -883,7 +935,8 @@ pub fn inspect_mm_frame(
     // and dimmed center popups darken the bottom nav below luma ~45.
     let full_ivory_modal = nav_strip.mean_luma >= 115.0
         && modal_top_header.mean_luma >= 205.0
-        && left_margin.mean_luma <= 135.0;
+        && (left_margin.mean_luma <= 135.0
+            || (left_margin.mean_luma <= 155.0 && bottom_margin.mean_luma <= 70.0));
     let center_dimmed_modal = center_panel.mean_luma > left_margin.mean_luma + 45.0
         && ((left_margin.dark_ratio >= 0.55 && right_margin.dark_ratio >= 0.55)
             || (nav_strip.mean_luma < 48.0 && left_margin.mean_luma < 95.0));
@@ -895,24 +948,63 @@ pub fn inspect_mm_frame(
         && (22.0..115.0).contains(&nav_strip.mean_luma);
 
     let screen_state = if full_ivory_modal {
-        // Distinguish Missions (left watercolor art panel x=140..660 has richer color & lower luma
-        // than Gift Box's uniform bright list rows) vs Gift Box.
-        let left_art = sample_region_color_stats(
+        // Monthly / Daily Login Bonus popup has NO top-right X button and instead places two
+        // bottom-center buttons (`取消` left, gold `領取` right) separated by a bright ivory gap.
+        let cancel_rect = profile
+            .anchors
+            .get("login_bonus_cancel")
+            .copied()
+            .unwrap_or_else(|| LogicalRect::new(678.0, 922.0, 260.0, 76.0));
+        let claim_rect = profile
+            .anchors
+            .get("login_bonus_claim")
+            .copied()
+            .unwrap_or_else(|| LogicalRect::new(992.0, 922.0, 260.0, 76.0));
+        let above_btns = sample_region_color_stats(
             rgba,
             width,
             height,
-            LogicalRect::new(140.0, 240.0, 500.0, 520.0),
+            LogicalRect::new(680.0, 895.0, 570.0, 22.0),
         );
-        let close_x_area = sample_region_color_stats(
+        let between_btns = sample_region_color_stats(
             rgba,
             width,
             height,
-            LogicalRect::new(1765.0, 52.0, 70.0, 70.0),
+            LogicalRect::new(944.0, 926.0, 40.0, 70.0),
         );
-        if left_art.mean_saturation >= 0.16 && close_x_area.mean_luma >= 210.0 {
-            MmScreenState::MissionsModal
+        let cancel_btn = sample_region_color_stats(rgba, width, height, cancel_rect);
+        let claim_btn = sample_region_color_stats(rgba, width, height, claim_rect);
+        let claim_gold = is_login_bonus_claim_active(rgba, width, height, claim_rect);
+        let has_ivory_btn_frame = above_btns.mean_luma >= 220.0 && between_btns.mean_luma >= 215.0;
+        let is_login_bonus = has_ivory_btn_frame
+            && ((claim_gold && cancel_btn.mean_luma <= between_btns.mean_luma - 20.0)
+                || (cancel_btn.mean_luma <= between_btns.mean_luma - 25.0
+                    && claim_btn.mean_luma <= between_btns.mean_luma - 25.0
+                    && cancel_btn.mean_luma <= 215.0
+                    && claim_btn.mean_luma <= 215.0));
+
+        if is_login_bonus {
+            MmScreenState::LoginBonusModal
         } else {
-            MmScreenState::GiftBoxModal
+            // Distinguish Missions (left watercolor art panel x=140..660 has richer color & lower luma
+            // than Gift Box's uniform bright list rows) vs Gift Box.
+            let left_art = sample_region_color_stats(
+                rgba,
+                width,
+                height,
+                LogicalRect::new(140.0, 240.0, 500.0, 520.0),
+            );
+            let close_x_area = sample_region_color_stats(
+                rgba,
+                width,
+                height,
+                LogicalRect::new(1765.0, 52.0, 70.0, 70.0),
+            );
+            if left_art.mean_saturation >= 0.16 && close_x_area.mean_luma >= 210.0 {
+                MmScreenState::MissionsModal
+            } else {
+                MmScreenState::GiftBoxModal
+            }
         }
     } else if center_dimmed_modal {
         MmScreenState::RewardOrNoticePopup
@@ -1190,5 +1282,93 @@ mod tests {
             .active_red_dot_keys
             .contains(&"lobby_gift_box".to_owned()));
         assert!(!diag.overlays.is_empty());
+    }
+
+    #[test]
+    fn inspect_mm_frame_detects_login_bonus_modal_with_gold_and_muted_claim() {
+        let (w, h) = (1920u32, 1080u32);
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        let make_frame = |claim_rgb: [u8; 4]| {
+            let mut frame = vec![0u8; (w as usize) * (h as usize) * 4];
+            // Dimmed outer backdrop
+            for px in frame.as_chunks_mut::<4>().0.iter_mut() {
+                *px = [108, 105, 103, 255];
+            }
+            // Dark bottom edge strip
+            for y in 1045..1080 {
+                let row = (y as usize) * (w as usize) * 4;
+                for x in 0..1920 {
+                    let idx = row + (x as usize) * 4;
+                    frame[idx..idx + 4].copy_from_slice(&[32, 29, 28, 255]);
+                }
+            }
+            // Bright ivory login-bonus parchment card (x=60..1860, y=36..1030)
+            for y in 36..1030 {
+                let row = (y as usize) * (w as usize) * 4;
+                for x in 60..1860 {
+                    let idx = row + (x as usize) * 4;
+                    frame[idx..idx + 4].copy_from_slice(&[250, 248, 245, 255]);
+                }
+            }
+            // Left character art panel
+            for y in 240..760 {
+                let row = (y as usize) * (w as usize) * 4;
+                for x in 140..640 {
+                    let idx = row + (x as usize) * 4;
+                    frame[idx..idx + 4].copy_from_slice(&[196, 176, 169, 255]);
+                }
+            }
+            // Bottom-center 取消 button (stone grey)
+            let cancel = profile.anchors["login_bonus_cancel"];
+            for y in (cancel.y as u32)..((cancel.y + cancel.height) as u32) {
+                let row = (y as usize) * (w as usize) * 4;
+                for x in (cancel.x as u32)..((cancel.x + cancel.width) as u32) {
+                    let idx = row + (x as usize) * 4;
+                    frame[idx..idx + 4].copy_from_slice(&[198, 194, 191, 255]);
+                }
+            }
+            // Bottom-center 領取 button
+            let claim = profile.anchors["login_bonus_claim"];
+            for y in (claim.y as u32)..((claim.y + claim.height) as u32) {
+                let row = (y as usize) * (w as usize) * 4;
+                for x in (claim.x as u32)..((claim.x + claim.width) as u32) {
+                    let idx = row + (x as usize) * 4;
+                    frame[idx..idx + 4].copy_from_slice(&claim_rgb);
+                }
+            }
+            frame
+        };
+
+        // Case 1: Active unclaimed gold 領取 button
+        let gold_frame = make_frame([188, 151, 108, 255]);
+        let diag_gold = inspect_mm_frame(&gold_frame, w, h, &profile);
+        assert_eq!(diag_gold.screen_state, MmScreenState::LoginBonusModal);
+        assert!(!diag_gold.bottom_nav_visible);
+        assert!(diag_gold.modal_backdrop_dark);
+        assert!(is_login_bonus_claim_active(
+            &gold_frame,
+            w,
+            h,
+            profile.anchors["login_bonus_claim"]
+        ));
+
+        // Case 2: Already-claimed greyed-out 領取 button
+        let muted_frame = make_frame([178, 176, 174, 255]);
+        let diag_muted = inspect_mm_frame(&muted_frame, w, h, &profile);
+        assert_eq!(diag_muted.screen_state, MmScreenState::LoginBonusModal);
+        assert!(!is_login_bonus_claim_active(
+            &muted_frame,
+            w,
+            h,
+            profile.anchors["login_bonus_claim"]
+        ));
+
+        // Navigation graph knows how to leave LoginBonusModal via login_bonus_cancel
+        let nav = shortest_mm_nav_path(MmScreenState::LoginBonusModal, MmScreenState::Lobby)
+            .expect("login bonus -> lobby path must exist");
+        assert_eq!(
+            nav.iter().map(|s| s.anchor_key).collect::<Vec<_>>(),
+            vec!["login_bonus_cancel"]
+        );
     }
 }

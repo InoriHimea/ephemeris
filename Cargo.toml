@@ -25,11 +25,11 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0-rc.41"
+version = "1.0.0-rc.42"
 edition = "2021"
 rust-version = "1.97"
 authors = ["Ephemeris Contributors"]
-repository = "https://github.com/ephemeris-project/ephemeris"
+repository = "https://github.com/InoriHimea/ephemeris"
 license = "AGPL-3.0-only"
 
 [workspace.dependencies]

@@ -124,16 +124,49 @@ pub fn parse_display_physical_ids(dump: &str) -> HashMap<i32, u64> {
     map
 }
 
+/// Parses `mFocusedDisplayId=<N>` from `dumpsys activity activities`, if present.
+pub fn parse_focused_display_id(dump: &str) -> Option<i32> {
+    for line in dump.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("mFocusedDisplayId=") {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(id) = digits.parse::<i32>() {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
 /// Picks the display whose foreground package matches `hint`, preferring display `0` when the
 /// app is on the main screen.
 pub fn pick_display_for_hint(
     tops: &[(i32, String)],
     hint: &AppDisplayHint,
 ) -> Option<(i32, String)> {
-    tops.iter()
-        .filter(|(_, pkg)| hint.matches(pkg))
-        .min_by_key(|(id, _)| *id)
-        .cloned()
+    pick_display_for_hint_with_focus(tops, hint, None)
+}
+
+/// Picks the display whose foreground package matches `hint`:
+/// 1. display `0` (main screen) always wins if present;
+/// 2. otherwise the currently focused display (`focused_display_id`) wins if it hosts `hint`
+///    (disambiguating multiple virtual displays running the same game on MuMu 12);
+/// 3. otherwise the smallest matching display id wins.
+pub fn pick_display_for_hint_with_focus(
+    tops: &[(i32, String)],
+    hint: &AppDisplayHint,
+    focused_display_id: Option<i32>,
+) -> Option<(i32, String)> {
+    let matches: Vec<&(i32, String)> = tops.iter().filter(|(_, pkg)| hint.matches(pkg)).collect();
+    if let Some(main) = matches.iter().find(|(id, _)| *id == 0) {
+        return Some((*main).clone());
+    }
+    if let Some(fid) = focused_display_id {
+        if let Some(focused) = matches.iter().find(|(id, _)| *id == fid) {
+            return Some((*focused).clone());
+        }
+    }
+    matches.into_iter().min_by_key(|(id, _)| *id).cloned()
 }
 
 /// Resolves the non-default virtual display that hosts the app described by `hint`.
@@ -164,7 +197,9 @@ pub async fn resolve_app_display(
             Duration::from_secs(15),
         )
         .await?;
-        match pick_display_for_hint(&parse_resumed_packages(&activities), hint) {
+        let focused = parse_focused_display_id(&activities);
+        match pick_display_for_hint_with_focus(&parse_resumed_packages(&activities), hint, focused)
+        {
             Some((0, _)) | None => return Ok(None),
             Some(found) => found,
         }
@@ -283,5 +318,25 @@ Display Power Controllers: size=4
     fn ignores_resumed_lines_before_any_display_header() {
         let dump = "topResumedActivity=ActivityRecord{1 u0 com.bilibili.fatego/.A t1}\n";
         assert!(parse_resumed_packages(dump).is_empty());
+    }
+
+    #[test]
+    fn prefers_focused_virtual_display_when_game_runs_on_multiple_displays() {
+        let tops = vec![
+            (3, "jp.boi.mementomori.android".to_owned()),
+            (5, "jp.boi.mementomori.android".to_owned()),
+        ];
+        assert_eq!(parse_focused_display_id(ACTIVITIES), Some(3));
+        assert_eq!(
+            pick_display_for_hint_with_focus(&tops, &AppDisplayHint::MEMENTO_MORI, Some(5))
+                .map(|(id, _)| id),
+            Some(5)
+        );
+        // Unrelated focused display (e.g. FGO on display 2) falls back to smallest matching id
+        assert_eq!(
+            pick_display_for_hint_with_focus(&tops, &AppDisplayHint::MEMENTO_MORI, Some(2))
+                .map(|(id, _)| id),
+            Some(3)
+        );
     }
 }

@@ -28,7 +28,10 @@ use core_ipc::{
 use core_ledger::{now_epoch_ms, AuditEventType, LedgerStore};
 use core_vision::{detect_diamond_icon_in_rect, detect_red_dot_in_rect, is_button_enabled};
 use ephemeris_plugin_sdk::{LogicalPoint, LogicalRect, SessionId, LOGICAL_HEIGHT, LOGICAL_WIDTH};
-use game_mementomori::{inspect_mm_frame, MmAnchorProfile, GAME_ID};
+use game_mementomori::{
+    inspect_mm_frame, is_login_bonus_claim_active, MmAnchorProfile, MmFrameDiagnostic,
+    MmScreenState, GAME_ID,
+};
 use mm_daily_routine::{plan_daily_harvest, MmDailyConfig, MmDailyTaskId, PLUGIN_ID};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -36,6 +39,279 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 const MM_ANCHORS_FILENAME: &str = "mm_anchors.json";
+const MAX_PREFLIGHT_DISMISS_ATTEMPTS: usize = 8;
+
+/// Safely taps a single named anchor with bounded jitter and runtime forbidden-zone enforcement.
+#[allow(clippy::too_many_arguments)]
+async fn tap_guarded_anchor(
+    driver: &dyn DeviceDriver,
+    profile: &MmAnchorProfile,
+    anchor_key: &str,
+    label: &str,
+    jitter_radius_px: f32,
+    settle_ms: u64,
+    tap_seq: &mut usize,
+    total_executed_taps: &mut usize,
+) -> Result<bool> {
+    let Some(target) = profile.anchor_center(anchor_key) else {
+        log_warn(
+            "mementomori",
+            format!("前置清理缺少錨點 `{anchor_key}`，跳過「{label}」"),
+        );
+        return Ok(false);
+    };
+    *tap_seq += 1;
+    let jittered = bounded_human_jitter(target, *tap_seq, jitter_radius_px);
+    if let Some(zone) = profile.point_in_forbidden_zone(jittered) {
+        log_warn(
+            "mementomori",
+            format!(
+                "前置清理禁區攔截：`{label}` ({:.1},{:.1}) 落入 `{}`，已跳過",
+                jittered.x, jittered.y, zone.id
+            ),
+        );
+        return Ok(false);
+    }
+    driver.tap(jittered, Duration::from_millis(75)).await?;
+    *total_executed_taps += 1;
+    tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+    Ok(true)
+}
+
+/// Clears blocking startup modals (Monthly Login Bonus, announcements, reward popups) before
+/// entering the daily harvest stage loop, ensuring the bottom navigation bar is visible.
+///
+/// Safety guarantees:
+/// - On `LoginBonusModal`, scans `login_bonus_claim` with the zero-diamond guard first; if a
+///   diamond icon is detected (e.g. paid retroactive check-in 補簽), refuses to tap claim and
+///   taps `login_bonus_cancel` (`取消`) instead.
+/// - Never taps right-side purchase buttons on unknown/notice popups; cycles only safe dismiss
+///   anchors (`reward_dismiss_tap`, `modal_close`, `login_bonus_cancel`).
+/// - Fails closed after `MAX_PREFLIGHT_DISMISS_ATTEMPTS` if the bottom nav bar still does not appear.
+#[allow(clippy::too_many_arguments)]
+async fn clear_blocking_modals_before_hub<F>(
+    driver: &dyn DeviceDriver,
+    profile: &MmAnchorProfile,
+    cfg: &MmDailyConfig,
+    debug_dir: &Path,
+    ts: i64,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+    mut cur_norm: RgbaFrame,
+    mut cur_diag: MmFrameDiagnostic,
+    tap_seq: &mut usize,
+    total_executed_taps: &mut usize,
+    diamond_guard_blocks: &mut usize,
+    on_progress: &mut F,
+) -> Result<(RgbaFrame, MmFrameDiagnostic)>
+where
+    F: FnMut(String, u8),
+{
+    let is_cancelled = || cancel_rx.is_some_and(|rx| *rx.borrow());
+    let mut attempted_login_claim = false;
+
+    for attempt in 0..MAX_PREFLIGHT_DISMISS_ATTEMPTS {
+        if cur_diag.bottom_nav_visible && !cur_diag.modal_backdrop_dark {
+            if attempt > 0 {
+                log_info(
+                    "mementomori",
+                    format!(
+                        "前置彈窗清理完成（共 {attempt} 輪），已進入可導航畫面「{}」",
+                        cur_diag.screen_label_zh_tw
+                    ),
+                );
+            }
+            return Ok((cur_norm, cur_diag));
+        }
+
+        if is_cancelled() {
+            log_warn("mementomori", "前置彈窗清理階段收到急停信號，立即中止");
+            return Ok((cur_norm, cur_diag));
+        }
+
+        on_progress(
+            format!(
+                "前置清理：偵測到「{}」，嘗試安全處理並進入主頁 ({}/{})...",
+                cur_diag.screen_label_zh_tw,
+                attempt + 1,
+                MAX_PREFLIGHT_DISMISS_ATTEMPTS
+            ),
+            8,
+        );
+
+        let settle = cfg.step_delay_ms;
+        match cur_diag.screen_state {
+            MmScreenState::LoginBonusModal => {
+                let claim_rect = profile
+                    .anchors
+                    .get("login_bonus_claim")
+                    .copied()
+                    .unwrap_or_else(|| LogicalRect::new(992.0, 922.0, 260.0, 76.0));
+                let diamond = detect_diamond_icon_in_rect(
+                    &cur_norm.data,
+                    cur_norm.width,
+                    cur_norm.height,
+                    claim_rect,
+                );
+                if diamond.diamond_detected {
+                    *diamond_guard_blocks += 1;
+                    log_warn(
+                        "mementomori",
+                        format!(
+                            "零花鑽護欄攔截：登入簽到「領取」區檢出鑽石圖標 (pixels={}, ratio={:.3})，改點「取消」關閉彈窗",
+                            diamond.crystal_pixel_count, diamond.crystal_ratio
+                        ),
+                    );
+                    tap_guarded_anchor(
+                        driver,
+                        profile,
+                        "login_bonus_cancel",
+                        "登入簽到・取消（鑽石攔截回退）",
+                        cfg.jitter_radius_px,
+                        settle,
+                        tap_seq,
+                        total_executed_taps,
+                    )
+                    .await?;
+                } else if !attempted_login_claim
+                    && is_login_bonus_claim_active(
+                        &cur_norm.data,
+                        cur_norm.width,
+                        cur_norm.height,
+                        claim_rect,
+                    )
+                {
+                    attempted_login_claim = true;
+                    log_info(
+                        "mementomori",
+                        "前置清理：偵測到登入簽到彈窗且「領取」有效，點擊「領取」並關閉獲得獎勵提示",
+                    );
+                    tap_guarded_anchor(
+                        driver,
+                        profile,
+                        "login_bonus_claim",
+                        "登入簽到・領取",
+                        cfg.jitter_radius_px,
+                        settle + 350,
+                        tap_seq,
+                        total_executed_taps,
+                    )
+                    .await?;
+                    if !is_cancelled() {
+                        tap_guarded_anchor(
+                            driver,
+                            profile,
+                            "reward_dismiss_tap",
+                            "關閉簽到獎勵提示",
+                            cfg.jitter_radius_px,
+                            settle,
+                            tap_seq,
+                            total_executed_taps,
+                        )
+                        .await?;
+                    }
+                } else {
+                    log_info(
+                        "mementomori",
+                        "前置清理：登入簽到已領取或重複停留在簽到窗，點擊「取消」關閉",
+                    );
+                    tap_guarded_anchor(
+                        driver,
+                        profile,
+                        "login_bonus_cancel",
+                        "登入簽到・取消",
+                        cfg.jitter_radius_px,
+                        settle,
+                        tap_seq,
+                        total_executed_taps,
+                    )
+                    .await?;
+                }
+            }
+            MmScreenState::RewardOrNoticePopup => {
+                let (key, label) = match attempt % 3 {
+                    0 => ("reward_dismiss_tap", "關閉獎勵/公告彈窗"),
+                    1 => ("modal_close", "點擊右上角關閉公告"),
+                    _ => ("login_bonus_cancel", "點擊取消關閉彈窗"),
+                };
+                log_info("mementomori", format!("前置清理：{label} ({key})"));
+                tap_guarded_anchor(
+                    driver,
+                    profile,
+                    key,
+                    label,
+                    cfg.jitter_radius_px,
+                    settle,
+                    tap_seq,
+                    total_executed_taps,
+                )
+                .await?;
+            }
+            MmScreenState::MissionsModal | MmScreenState::GiftBoxModal => {
+                let (key, label) = match attempt % 3 {
+                    0 => ("modal_close", "關閉全螢幕彈窗 (X)"),
+                    1 => ("login_bonus_cancel", "回退點擊取消關閉彈窗"),
+                    _ => ("reward_dismiss_tap", "安全區點擊關閉彈窗"),
+                };
+                log_info("mementomori", format!("前置清理：{label} ({key})"));
+                tap_guarded_anchor(
+                    driver,
+                    profile,
+                    key,
+                    label,
+                    cfg.jitter_radius_px,
+                    settle,
+                    tap_seq,
+                    total_executed_taps,
+                )
+                .await?;
+            }
+            _ => {
+                let (key, label) = match attempt % 3 {
+                    0 => ("modal_close", "嘗試關閉遮擋視窗 (X)"),
+                    1 => ("login_bonus_cancel", "嘗試點擊取消關閉遮擋視窗"),
+                    _ => ("reward_dismiss_tap", "嘗試點擊安全區關閉過渡彈窗"),
+                };
+                log_info(
+                    "mementomori",
+                    format!(
+                        "前置清理：畫面「{}」底欄不可見，{label} ({key})",
+                        cur_diag.screen_label_zh_tw
+                    ),
+                );
+                tap_guarded_anchor(
+                    driver,
+                    profile,
+                    key,
+                    label,
+                    cfg.jitter_radius_px,
+                    settle,
+                    tap_seq,
+                    total_executed_taps,
+                )
+                .await?;
+            }
+        }
+
+        let next_raw = driver.capture_rgba_frame().await?;
+        let next_cal = ViewportCalibrator::calibrate_frame(&next_raw)?;
+        cur_norm = ViewportCalibrator::normalize_frame_to_1080p(&next_raw, &next_cal.transform)?;
+        cur_diag = inspect_mm_frame(&cur_norm.data, cur_norm.width, cur_norm.height, profile);
+    }
+
+    if cur_diag.bottom_nav_visible && !cur_diag.modal_backdrop_dark {
+        return Ok((cur_norm, cur_diag));
+    }
+
+    let stuck_path = debug_dir.join(format!("mm_preflight_stuck_{ts}.png"));
+    let _ = encode_rgba_to_png(&cur_norm, &stuck_path);
+    anyhow::bail!(
+        "前置彈窗清理逾時：已嘗試 {} 次關閉，畫面仍停留在「{}」（bottom_nav_visible={}，調試截圖：{}）。已 Fail-Closed 中止，避免盲點後續階段；請確認畫面或手動切回主頁大廳後重試。",
+        MAX_PREFLIGHT_DISMISS_ATTEMPTS,
+        cur_diag.screen_label_zh_tw,
+        cur_diag.bottom_nav_visible,
+        stuck_path.display()
+    );
+}
 
 /// Returns `<data_root>/mm_anchors.json`.
 pub fn mm_anchors_path(data_root: &Path) -> PathBuf {
@@ -403,6 +679,40 @@ where
     let mut stage_outcomes = Vec::with_capacity(total_stages);
     let mut tap_seq = 0usize;
 
+    // In live mode, automatically clear startup modals (e.g. Monthly Login Bonus, notices,
+    // reward popups) before red-dot scanning and Stage 1 so taps never land on a covered nav bar.
+    let working_norm = if !cfg.dry_run
+        && (!initial_diag.bottom_nav_visible || initial_diag.modal_backdrop_dark)
+    {
+        let (cleared_norm, _cleared_diag) = clear_blocking_modals_before_hub(
+            driver,
+            &profile,
+            &cfg,
+            &debug_dir,
+            ts,
+            cancel_rx,
+            initial_norm,
+            initial_diag.clone(),
+            &mut tap_seq,
+            &mut total_executed_taps,
+            &mut diamond_guard_blocks,
+            &mut on_progress,
+        )
+        .await?;
+        cleared_norm
+    } else {
+        if cfg.dry_run && (!initial_diag.bottom_nav_visible || initial_diag.modal_backdrop_dark) {
+            log_info(
+                "mementomori",
+                format!(
+                    "Dry-Run 提示：目前畫面為「{}」（底欄被遮擋），實機執行時將自動先處理登入簽到/前置彈窗再開始收菜",
+                    initial_diag.screen_label_zh_tw
+                ),
+            );
+        }
+        initial_norm
+    };
+
     for (idx, stage) in planned_stages.iter().enumerate() {
         if is_cancelled() {
             log_warn(
@@ -438,9 +748,9 @@ where
         let red_dot_seen = stage.red_dot_anchor_key.as_deref().and_then(|key| {
             profile.anchors.get(key).map(|&rect| {
                 detect_red_dot_in_rect(
-                    &initial_norm.data,
-                    initial_norm.width,
-                    initial_norm.height,
+                    &working_norm.data,
+                    working_norm.width,
+                    working_norm.height,
                     rect,
                 )
                 .present
@@ -739,6 +1049,24 @@ mod tests {
         for px in data.as_chunks_mut::<4>().0.iter_mut() {
             *px = [42, 46, 58, 255];
         }
+        // Paint textured bottom nav strip with active Lobby warm glow so `inspect_mm_frame`
+        // recognizes the frame as a navigable Lobby hub (`bottom_nav_visible = true`).
+        for y in 975..1075 {
+            let row = (y as usize) * (w as usize) * 4;
+            for x in 80..1840 {
+                let idx = row + (x as usize) * 4;
+                let shade = if (x / 10) % 2 == 0 { 92 } else { 40 };
+                data[idx..idx + 4].copy_from_slice(&[shade, shade, shade + 10, 255]);
+            }
+        }
+        let lobby = profile.anchors["nav_lobby"];
+        for y in (lobby.y as u32)..((lobby.y + lobby.height) as u32) {
+            let row = (y as usize) * (w as usize) * 4;
+            for x in (lobby.x as u32)..((lobby.x + lobby.width) as u32) {
+                let idx = row + (x as usize) * 4;
+                data[idx..idx + 4].copy_from_slice(&[235, 200, 120, 255]);
+            }
+        }
         // Paint enabled gold color on action buttons so `is_button_enabled` returns true
         for key in [
             "adventure_claim_idle",
@@ -898,6 +1226,198 @@ mod tests {
             .unwrap();
         assert_eq!(fast_stage.blocked_diamond_guard_taps, 1);
         assert_eq!(fast_stage.status, "COMPLETED_WITH_DIAMOND_GUARD");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn synthetic_mm_login_bonus_frame(gold_claim: bool, paint_diamond_on_claim: bool) -> RgbaFrame {
+        let (w, h) = (1920u32, 1080u32);
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        let mut data = vec![0u8; (w as usize) * (h as usize) * 4];
+        for px in data.as_chunks_mut::<4>().0.iter_mut() {
+            *px = [108, 105, 103, 255];
+        }
+        for y in 1045..1080 {
+            let row = (y as usize) * (w as usize) * 4;
+            for x in 0..1920 {
+                let idx = row + (x as usize) * 4;
+                data[idx..idx + 4].copy_from_slice(&[32, 29, 28, 255]);
+            }
+        }
+        for y in 36..1030 {
+            let row = (y as usize) * (w as usize) * 4;
+            for x in 60..1860 {
+                let idx = row + (x as usize) * 4;
+                data[idx..idx + 4].copy_from_slice(&[250, 248, 245, 255]);
+            }
+        }
+        let cancel = profile.anchors["login_bonus_cancel"];
+        for y in (cancel.y as u32)..((cancel.y + cancel.height) as u32) {
+            let row = (y as usize) * (w as usize) * 4;
+            for x in (cancel.x as u32)..((cancel.x + cancel.width) as u32) {
+                let idx = row + (x as usize) * 4;
+                data[idx..idx + 4].copy_from_slice(&[198, 194, 191, 255]);
+            }
+        }
+        let claim = profile.anchors["login_bonus_claim"];
+        let claim_rgb = if gold_claim {
+            [188, 151, 108, 255]
+        } else {
+            [178, 176, 174, 255]
+        };
+        for y in (claim.y as u32)..((claim.y + claim.height) as u32) {
+            let row = (y as usize) * (w as usize) * 4;
+            for x in (claim.x as u32)..((claim.x + claim.width) as u32) {
+                let idx = row + (x as usize) * 4;
+                data[idx..idx + 4].copy_from_slice(&claim_rgb);
+            }
+        }
+        if paint_diamond_on_claim {
+            for y in (claim.y as u32 + 12)..(claim.y as u32 + 60) {
+                let row = (y as usize) * (w as usize) * 4;
+                for x in (claim.x as u32 + 30)..(claim.x as u32 + 110) {
+                    let idx = row + (x as usize) * 4;
+                    data[idx..idx + 4].copy_from_slice(&[75, 210, 255, 255]);
+                }
+            }
+        }
+        RgbaFrame {
+            width: w,
+            height: h,
+            data,
+            timestamp_ms: 1_700_000_000_000,
+        }
+    }
+
+    #[tokio::test]
+    async fn live_run_auto_claims_and_dismisses_login_bonus_modal_before_harvest() {
+        let (ledger, dir) = temp_ledger("login-bonus-clear");
+        let mut prof = load_mm_anchor_profile(ledger.data_root()).unwrap();
+        prof.calibrated = true;
+        save_mm_anchor_profile_raw(ledger.data_root(), &prof).unwrap();
+
+        // Frame 1: LoginBonusModal with gold 領取
+        // Frame 2: LoginBonusModal still open (now greyed out) after claiming
+        // Frame 3+: Clean Lobby ready for harvest (pre-flight exit + gift_claim_all guard + after shot)
+        let driver = MockReplayDriver::from_frames(
+            "mock://mm-login-bonus",
+            "MM Login Bonus",
+            vec![
+                synthetic_mm_login_bonus_frame(true, false),
+                synthetic_mm_login_bonus_frame(false, false),
+                synthetic_mm_lobby_frame(false),
+                synthetic_mm_lobby_frame(false),
+                synthetic_mm_lobby_frame(false),
+            ],
+            false,
+        )
+        .unwrap();
+        let params = MmDailyHarvestParams {
+            account_profile_id: AccountProfileId::new("acc-main"),
+            device_uri: "mumu12://0".into(),
+            tasks: vec!["gift_box_claim".into()],
+            dry_run: false,
+            only_when_red_dot_present: false,
+            allow_uncalibrated_live: false,
+            max_fast_battle_runs: 1,
+            max_tower_sweeps: 3,
+            max_arena_battles: 5,
+            step_delay_ms: 450,
+        };
+        let res = run_mm_daily_harvest_with_driver(&driver, &params, &ledger, None, |_, _| {})
+            .await
+            .expect("live run should clear login bonus modal and finish gift box stage");
+        assert_eq!(res.initial_screen_state, "login_bonus_modal");
+        assert_eq!(res.completed_stages, 1);
+        assert_eq!(res.diamond_guard_blocks, 0);
+        // Pre-flight should have tapped: 領取 (~1122,960), reward_dismiss (~960,960), 取消 (~808,960)
+        let inputs = driver.recorded_inputs();
+        assert!(inputs.len() >= 3);
+        let tap_xy = |idx: usize| match inputs[idx] {
+            core_hal::RecordedInput::Tap { logical, .. } => (logical.x, logical.y),
+            _ => panic!("expected tap at {idx}"),
+        };
+        assert!((tap_xy(0).0 - 1122.0).abs() <= 15.0);
+        assert!((tap_xy(1).0 - 960.0).abs() <= 15.0);
+        assert!((tap_xy(2).0 - 808.0).abs() <= 15.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn live_run_cancels_login_bonus_modal_when_diamond_icon_detected_on_claim() {
+        let (ledger, dir) = temp_ledger("login-bonus-diamond");
+        let mut prof = load_mm_anchor_profile(ledger.data_root()).unwrap();
+        prof.calibrated = true;
+        save_mm_anchor_profile_raw(ledger.data_root(), &prof).unwrap();
+
+        let driver = MockReplayDriver::from_frames(
+            "mock://mm-login-diamond",
+            "MM Login Diamond Guard",
+            vec![
+                synthetic_mm_login_bonus_frame(true, true),
+                synthetic_mm_lobby_frame(false),
+                synthetic_mm_lobby_frame(false),
+                synthetic_mm_lobby_frame(false),
+            ],
+            false,
+        )
+        .unwrap();
+        let params = MmDailyHarvestParams {
+            account_profile_id: AccountProfileId::new("acc-main"),
+            device_uri: "mumu12://0".into(),
+            tasks: vec!["gift_box_claim".into()],
+            dry_run: false,
+            only_when_red_dot_present: false,
+            allow_uncalibrated_live: false,
+            max_fast_battle_runs: 1,
+            max_tower_sweeps: 3,
+            max_arena_battles: 5,
+            step_delay_ms: 450,
+        };
+        let res = run_mm_daily_harvest_with_driver(&driver, &params, &ledger, None, |_, _| {})
+            .await
+            .expect("live run should block diamond claim and cancel safely");
+        assert_eq!(res.diamond_guard_blocks, 1);
+        assert_eq!(res.completed_stages, 1);
+        let first_tap = match driver.recorded_inputs()[0] {
+            core_hal::RecordedInput::Tap { logical, .. } => logical,
+            _ => panic!("expected first input to be tap"),
+        };
+        // First tap MUST be 取消 (~808,960), NEVER 領取 (~1122,960)
+        assert!((first_tap.x - 808.0).abs() <= 15.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn live_run_fails_closed_when_blocking_modal_cannot_be_dismissed() {
+        let (ledger, dir) = temp_ledger("login-bonus-stuck");
+        let mut prof = load_mm_anchor_profile(ledger.data_root()).unwrap();
+        prof.calibrated = true;
+        save_mm_anchor_profile_raw(ledger.data_root(), &prof).unwrap();
+
+        let driver = MockReplayDriver::from_frames(
+            "mock://mm-stuck",
+            "MM Stuck Modal",
+            vec![synthetic_mm_login_bonus_frame(false, false)],
+            true,
+        )
+        .unwrap();
+        let params = MmDailyHarvestParams {
+            account_profile_id: AccountProfileId::new("acc-main"),
+            device_uri: "mumu12://0".into(),
+            tasks: vec!["gift_box_claim".into()],
+            dry_run: false,
+            only_when_red_dot_present: false,
+            allow_uncalibrated_live: false,
+            max_fast_battle_runs: 1,
+            max_tower_sweeps: 3,
+            max_arena_battles: 5,
+            step_delay_ms: 450,
+        };
+        let err = run_mm_daily_harvest_with_driver(&driver, &params, &ledger, None, |_, _| {})
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("前置彈窗清理逾時"));
+        assert!(err.to_string().contains("登入簽到彈窗"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

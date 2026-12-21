@@ -1,6 +1,6 @@
 # Ephemeris（星历）研发任务规划（TODO & Unified Test Checklist）
 
-- **对应基线**：`spec-v1.1.0` · **当前工程版本**：`v1.0.0-rc.41`（`2026-12-21`）· **活跃规格与红线**：[feature.md](feature.md) · **功能月度归档**：[feature-m.md](feature-m.md) · **任务月度归档**：[TODO-m.md](TODO-m.md)（最新分区：[2026-12](docs/archive/todo/2026-12.md)）
+- **对应基线**：`spec-v1.1.0` · **当前工程版本**：`v1.0.0-rc.42`（`2026-12-21`）· **活跃规格与红线**：[feature.md](feature.md) · **功能月度归档**：[feature-m.md](feature-m.md) · **任务月度归档**：[TODO-m.md](TODO-m.md)（最新分区：[2026-12](docs/archive/todo/2026-12.md)）
 - **当前阶段**：**全部 V1 + V2 功能与特性代码开发已收口**（21 个 Rust crate 全量 `fmt` / `clippy -D warnings` / `cargo test --workspace` 与 15 个 Flutter Dart 文件校验全绿，CI 自动产出 Windows x64 包并归档至 Google Drive），正式进入**统一实机测试与验收阶段**。
 
 ---
@@ -75,7 +75,7 @@
   - 验证多模拟器型号与网关识别、宿主机代理自动侦测、一键「ADB 反向隧道」代理套用（单台 / 全部在线设备）、连通性自检（`toolkit.test_proxy`）与彻底清除，以及针对 MementoMori 登录的代理/TUN 实机验证。
   - 验证环境检测、实时阶段进度条（`event.toolkit_progress`）、QooApp 直链下载安装、MuMu 官方谷歌安装器引导与旧 Go 谷歌安装器一键冲突清理（如已装）。
 - [ ] **TEST-MM-HARVEST** **MementoMori（国际服繁中 / MuMu 12 `1920x1080`）实测**：
-  - 用 `rc.35` 执行 `mm inspect` 检查标定后的覆盖层 PNG 与红点/画面状态识别，跑通 9 阶段 Dry-Run 试运行与小范围实机收菜（确认零花钻护栏与 4 大付费/抽卡禁止区零越界）。
+  - 用 `rc.42` 验证在第一屏「每月累計簽到彈窗」直接启动收菜能自动识别并安全领奖/点取消进入大厅（不再卡死），执行 `mm inspect` 检查标定后的覆盖层 PNG 与红点/画面状态识别，跑通 9 阶段 Dry-Run 试运行与小范围实机收菜（确认零花钻护栏与 4 大付费/抽卡禁止区零越界）。
   - 可选增强：若需实机启用「無窮之塔」与「競技場」子页收菜，补充提供这两页的 `1920x1080` 截图以完成最后 6 个次级锚点精确标定。
 
 ---
@@ -99,10 +99,8 @@
   - rc.39 实测（2026-12-21，用户确认 FGO 在独立窗口）：上午全量页间隔中位数 12.0–13.4 s，下午礼装重扫 11.6 s（视觉仅约 0.2 s）；礼装 151 页耗时 26.7 分钟，rc.26 时约 6 分钟。**未达标**。
   - 待定位：日志没有 `transport` 字样，无法确认 nemu 是否生效；rc.41 已在日志加 `transport=` 和每页 `截图=…ms`，下一次实机扫描即可区分「截图慢」还是「翻页等待慢」。
   - 验收：同一盘点任务页间隔中位数 < 5 s（截图约 15 ms，点击仍走 ADB 约 0.2–0.5 s，不会精确等于 rc.26 的 2.2 s）；transport 显示 `mumu12_nemu_ipc_display2 (FGO on com.bilibili.fatego)`（nemu 不支持该屏时为 `mumu12_adb_screencap_display2 (…)`，约 1.2 s/帧）；nemu 失败时自动降级到 ADB 且仍能完成盘点。
-- [ ] **REPO-01** **`Cargo.toml` 的 `repository` 与真实远程不一致（2026-12-18）**：
-  - 现状：`[workspace.package] repository = "https://github.com/ephemeris-project/ephemeris"`，真实远程是 `https://github.com/InoriHimea/ephemeris`。
-  - 待办：改成真实地址；只改元数据，随下次发版一并带上（不单独发版）。
-  - 复验：`cargo metadata` 中各 crate 的 `repository` 一致；`SECURITY.md` / README 中的仓库链接与之相同。
+- [x] **REPO-01** **`Cargo.toml` 的 `repository` 与真实远程不一致（2026-12-18，已于 `rc.42` 修正）**：
+  - 已将 `[workspace.package] repository` 改为 `https://github.com/InoriHimea/ephemeris`。
 - [ ] **SEC-01** **启用 GitHub 私密漏洞报告（需仓库所有者在网页操作，2026-12-18）**：
   - 现状：`private-vulnerability-reporting` 查询结果为 `enabled: false`；`SECURITY.md` 已写好降级路径（开不含细节的 Issue 请求私下联系），但首选链接 `…/security/advisories/new` 当前不可用。
   - 待办：仓库 Settings → Code security → Private vulnerability reporting → Enable。
@@ -111,7 +109,42 @@
 
 ---
 
-## 五、发版与环境备忘
+## 五、V3 多形态插件生态与插件仓库研发规划（`T6`，2026-12-21 提出，待排期）
+
+> 本节规划基于 [feature.md](feature.md#v3-多形态插件生态与插件仓库2026-12-21-规划待排期) 的四级信任分层（`Tier 0 ~ Tier 3`），在 V1/V2 统一实机验收收口后按序推进；所有新运行时必须 100% 遵守零解锁红线（`FEAT-SAFE-01`）与 `Fail-Closed` 安全宪法。
+
+- [ ] **T6-01** `[Docs/ADR]` **架构决策与统一插件契约规格定稿（`ADR-015` / `FEAT-V3-01`）**：
+  - 编写 `ADR-015`：明确官方内置插件继续 Rust 静态链接 + 热更数据包、不对社区开放 `.dll`/`.so` 动态库、确立 Tier 0–3 多形态插件分层与 IPC 4 层纵深隔离方案。
+  - 更新 `docs/specs/ipc-and-plugin-abi.md`，定义统一的 `manifest.toml`（`runtime.kind`、权限集合、目标游戏/账号隔离字段）与插件信任策略。
+- [ ] **T6-02** `[Core]` **Tier 0 纯声明式插件执行器与热加载（`FEAT-V3-02`）**：
+  - 扩展 `core-plugin-host` 与 `ephemerisd`，将纯数据 `.epkg`（锚点/禁区 + 状态分类 + DAG `pipelines/*.json` + `config.schema.json`）注册为可调度插件，打通 Dry-Run 预览、任务脚本与 Cron 调度。
+  - 复验：用纯声明式 `.epkg` 在 `MockReplay` 上完整跑通至少 1 条收菜/弹窗清理链路，且零代码执行、禁区拦截生效。
+- [ ] **T6-03** `[Core/SDK]` **Tier 1 Wasm Component Model (WIT) ABI 与宿主真执行桥接（`FEAT-V3-03`）**：
+  - 定义 `wit/ephemeris-plugin.wit`（覆盖只读视觉、只读账本、计划输出与受控 HAL 原语，永久不暴露解锁与裸点击）。
+  - 将 `core-plugin-host::sandbox` 从裸 `i32` 占位导入升级为 Wasmtime Component Model，在 `ephemerisd` 中打通 `installed_plugins` 的真实调度、内存/Fuel 限额与 Ed25519 验签执行。
+- [ ] **T6-04** `[SDK/CLI]` **多语言 Wasm 插件模板与 `.epkg` 工具链（`FEAT-V3-03`）**：
+  - 提供 Rust + 至少 1 种非 Rust 语言（如 TinyGo 或 AssemblyScript/C）的 WIT 示例插件，验证同一套 `.wit` 可跨语言编出 `.epkg`。
+  - 在 `ephemeris-cli` 中新增 `plugin pack / sign / verify / inspect` 命令并接入 CI 回归测试。
+- [ ] **T6-05** `[Core/IPC]` **IPC 独立进程插件协议与生命周期看门狗（`FEAT-V3-04`）**：
+  - 实现私有通道拉起（匿名 stdio 或随机名 Named Pipe/UDS）+ 一次性 Session Token 鉴权 + Capability Scope 权限拦截 + 只读共享内存帧（`FILE_MAP_READ` / `PROT_READ`）。
+  - 实现心跳检测、单次 RPC 超时强杀、连续崩溃熔断（Circuit Breaker），并打通全局 `F12` 急停即时断链与 `Quota Token` 吊销。
+- [ ] **T6-06** `[Windows/Linux]` **IPC 插件 OS 级纵深沙箱落地（`FEAT-V3-04`）**：
+  - 跨平台子进程启动器：强制 `env_clear()`（屏蔽宿主 `PATH`、`HTTP_PROXY`、API Key 等敏感环境变量）与独立工作/缓存目录隔离。
+  - Windows：强制绑定 **Job Object**（`KILL_ON_JOB_CLOSE`、内存/CPU/进程数上限、`UILIMIT` 禁剪贴板与跨窗消息），为 Tier 2 落地 **AppContainer / Low Integrity**（默认无网无盘，物理阻断私连 `127.0.0.1` ADB 端口）。
+  - Linux：落地 `PR_SET_PDEATHSIG` + cgroups v2 资源限制 + Landlock / 无网命名空间（`bwrap --unshare-net`）。
+- [ ] **T6-07** `[Core/Optional]` **嵌入式轻量脚本（Luau/Rhai）与远程 HTTP/MCP 决策通道 PoC（`FEAT-V3-05`）**：
+  - 评估并实现嵌入式无 IO/带指令上限的轻量脚本引擎（Luau 或 Rhai）原型，支持低门槛活动/筛选脚本。
+  - 将 `ai_assistant` 抽象为通用远程决策插件接口（脱敏摘要/裁剪图出站，规划 JSON 入站经本地静态校验与护栏把关）。
+- [ ] **T6-08** `[Registry/UI]` **社区插件仓库规范与 Flutter 插件市场页（`FEAT-V3-06`）**：
+  - 制定可静态托管（GitHub Pages / CDN）的 `registry.json` 索引结构、哈希与 Ed25519 签名链规范，支持官方源与第三方源。
+  - 在 Flutter 桌面端新增插件市场/管理页：展示 Tier 0–3 权限分级徽章、高权限插件二次确认弹窗、一键安装/升级/启停/卸载及运行态资源监控。
+- [ ] **T6-09** `[Security/Test]` **插件生态对抗安全测试与开发者指南更新**：
+  - 补齐自动化对抗回归测试：Wasm 死循环 Fuel 熔断、跨插件账本越权拒收、Tier 2 IPC 断网私连本地端口被拒、子进程 OOM/超时连带清理、篡改 `.epkg` 签名拒收、高危动作无 `Quota Token` 拦截。
+  - 同步更新 `docs/plugin-dev-guide.md`，补全声明式、WIT 多语言与 IPC 插件开发与上架指引。
+
+---
+
+## 六、发版与环境备忘
 
 - **正式发版门禁**：统一实机测试验收通过后，由本人明确确认再打 `v1.0.0` 正式 Git Annotated Tag 发布 GitHub Release（当前日常开发推送 `main` 仅产出正式 SemVer 测试构建并自动归档至 Google Drive，不自动推 `v*` Tag）。
 - **本机构建备忘**：Windows 本机不安装 MSVC Build Tools，所有 Windows x64 二进制与 Flutter 客户端构建统一由 GitHub Actions Windows Runner 执行。
