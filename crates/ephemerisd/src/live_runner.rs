@@ -641,18 +641,25 @@ pub(crate) fn detect_filter_button_active(frame: &RgbaFrame) -> Option<bool> {
 /// silently truncates the list (12-18 / 12-21 field runs scanned 429 / 369 of 841 craft essences
 /// with the button lit orange), so every unfiltered stage verifies the button first.
 ///
+/// `first_page_norm` is the already-normalized frame the scan loop is about to use as its first
+/// page, so the common "no filter" path costs no extra capture (a capture advances replay drivers
+/// and re-reads the screen on live devices).
+///
 /// - Blue (no filter) or unreadable: returns `Ok` (unreadable is logged, never blocks a scan).
 /// - Orange and `allow_reset`: opens the dialog, taps `回到初始设定` then `决定`, and re-samples
 ///   until the button is blue. Still orange after [`MAX_FILTER_RESET_ATTEMPTS`] fails the stage
 ///   (fail-closed: nothing is scanned or written to the ledger).
 /// - Orange and `!allow_reset` (user drives the UI manually): warns only.
+///
+/// Returns `Ok(true)` when a filter was reset (the caller must re-capture its first page).
 async fn ensure_in_game_filter_cleared<F>(
     driver: &dyn DeviceDriver,
+    first_page_norm: &RgbaFrame,
     wait_for_settle: bool,
     allow_reset: bool,
     cancel_rx: Option<&watch::Receiver<bool>>,
     on_progress: &mut F,
-) -> Result<()>
+) -> Result<bool>
 where
     F: FnMut(String, u8),
 {
@@ -665,26 +672,29 @@ where
         Ok::<RgbaFrame, anyhow::Error>(norm)
     };
 
-    let init = capture_norm().await?;
-    let init_state = detect_fgo_screen_state(&init.data, init.width, init.height);
+    let init_state = detect_fgo_screen_state(
+        first_page_norm.data.as_slice(),
+        first_page_norm.width,
+        first_page_norm.height,
+    );
     if !matches!(
         init_state,
         FgoUiScreenState::Inventory { .. } | FgoUiScreenState::SecondArchive { .. }
     ) {
         // Navigation / screen guards own this case; nothing to probe here.
-        return Ok(());
+        return Ok(false);
     }
-    match detect_filter_button_active(&init) {
+    match detect_filter_button_active(first_page_norm) {
         Some(false) => {
             log_info("filter", "前置检查：「筛选」按钮为未激活（蓝色），无需复位");
-            return Ok(());
+            return Ok(false);
         }
         None => {
             log_warn(
                 "filter",
                 "前置检查：无法判定「筛选」按钮状态（采样色不在已知橙/蓝范围），跳过复位；若扫描数量明显少于页头容量，请手动检查筛选条件",
             );
-            return Ok(());
+            return Ok(false);
         }
         Some(true) => {}
     }
@@ -693,7 +703,7 @@ where
             "filter",
             "前置检查：「筛选」按钮为橙色（游戏内筛选生效中），本次未自动复位，扫描结果可能不完整",
         );
-        return Ok(());
+        return Ok(false);
     }
     log_warn(
         "filter",
@@ -789,7 +799,7 @@ where
         match detect_filter_button_active(&after) {
             Some(false) => {
                 log_info("filter", "复位筛选：「筛选」按钮已恢复蓝色，继续盘点");
-                return Ok(());
+                return Ok(true);
             }
             other => {
                 log_warn(
@@ -2638,17 +2648,8 @@ where
 
     // 2b. Fault-tolerant pre-check: stages that expect the FULL list (no in-game filter requested)
     // must not run under a leftover `筛选` condition, which silently truncates the list.
-    // Automation owns the UI only when it navigated there itself; a manually driven scan just warns.
-    if !container_known_empty && !params.apply_in_game_filter && !params.single_page {
-        ensure_in_game_filter_cleared(
-            driver,
-            wait_for_settle,
-            params.auto_navigate,
-            cancel_rx.as_ref(),
-            &mut on_progress,
-        )
-        .await?;
-    }
+    // The check runs inside the page loop on the frame it already captures for page 1, so the
+    // common "no filter" path costs no extra capture.
 
     // 3. Before a full multi-page scan, automatically reset the scrollbar to the very top so every
     // scan starts cleanly from Row 0 regardless of where the user or an earlier scan stopped.
@@ -2664,6 +2665,9 @@ where
     }
 
     let mut page_idx = 0u32;
+    let mut filter_precheck_pending = !container_known_empty
+        && !params.apply_in_game_filter
+        && !params.single_page;
     let mut filter_dismiss_retries = 0u32;
     let mut loading_wait_retries = 0u32;
     while !container_known_empty && page_idx < effective_max_pages {
@@ -2677,14 +2681,37 @@ where
         let render_ov = page_idx == 0 && params.overlay_output_path.is_some();
         let analyzed =
             analyze_rgba_frame(&frame, loaded_pack, icon_cache_dir.as_deref(), render_ov)?;
-
-        // Guard: if a LoadingTransition fade frame or unexpected FilterDialog covers the grid,
-        // wait / dismiss and retry cleanly instead of scanning transition frames as `__unknown__`.
-        let curr_screen = detect_fgo_screen_state(
+        let screen_now = detect_fgo_screen_state(
             &analyzed.norm_frame.data,
             analyzed.norm_frame.width,
             analyzed.norm_frame.height,
         );
+
+        // Automation owns the UI only when it navigated there itself; a manually driven scan just warns.
+        if filter_precheck_pending
+            && matches!(
+                screen_now,
+                FgoUiScreenState::Inventory { .. } | FgoUiScreenState::SecondArchive { .. }
+            )
+        {
+            filter_precheck_pending = false;
+            if ensure_in_game_filter_cleared(
+                driver,
+                &analyzed.norm_frame,
+                wait_for_settle,
+                params.auto_navigate,
+                cancel_rx.as_ref(),
+                &mut on_progress,
+            )
+            .await?
+            {
+                // The list was reloaded: scan the refreshed screen from page 1 again.
+                continue;
+            }
+        }
+        // Guard: if a LoadingTransition fade frame or unexpected FilterDialog covers the grid,
+        // wait / dismiss and retry cleanly instead of scanning transition frames as `__unknown__`.
+        let curr_screen = screen_now;
         if matches!(curr_screen, FgoUiScreenState::LoadingTransition) && loading_wait_retries < 6 {
             loading_wait_retries += 1;
             log_info(
