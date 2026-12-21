@@ -14,7 +14,7 @@
 //! 5. Panic-stop (`cancel_rx`) checked before every stage and every tap, plus SQLite audit trail.
 
 use crate::live_runner::ensure_account_profile;
-use crate::runtime_log::{log_info, log_warn};
+use crate::runtime_log::{log_error, log_info, log_warn};
 use anyhow::{Context, Result};
 use core_hal::{
     decode_png_to_rgba, encode_rgba_to_png, open_live_driver_for, AppDisplayHint, DeviceDriver,
@@ -26,7 +26,9 @@ use core_ipc::{
     MmStageOutcomeDto,
 };
 use core_ledger::{now_epoch_ms, AuditEventType, LedgerStore};
-use core_vision::{detect_diamond_icon_in_rect, detect_red_dot_in_rect, is_button_enabled};
+use core_vision::{
+    detect_diamond_icon_in_rect, detect_red_dot_in_rect, is_button_enabled, viewport_diff_ratio,
+};
 use ephemeris_plugin_sdk::{LogicalPoint, LogicalRect, SessionId, LOGICAL_HEIGHT, LOGICAL_WIDTH};
 use game_mementomori::{
     inspect_mm_frame, is_login_bonus_claim_active, MmAnchorProfile, MmFrameDiagnostic,
@@ -311,6 +313,43 @@ where
         cur_diag.bottom_nav_visible,
         stuck_path.display()
     );
+}
+
+/// Whole-frame changed-pixel ratio (per-channel tolerance 18) below which a tap is considered to
+/// have had no visible effect. Page transitions measured on a real device change ~60% of the frame;
+/// the lobby's idle animation alone stays far below this.
+const MM_TAP_EFFECT_MIN_DIFF: f32 = 0.015;
+/// Consecutive taps without a visible effect after which a live run is aborted (`MM-01`).
+const MM_MAX_UNCHANGED_TAPS: u32 = 5;
+/// Mean luma (0-255) below which a frame counts as a blank/black screen — what a vanished or
+/// background virtual display captures as.
+const MM_BLANK_FRAME_MAX_LUMA: f32 = 6.0;
+
+/// `true` when a normalized frame is (almost) uniformly black.
+fn frame_is_blank(frame: &RgbaFrame) -> bool {
+    let px = frame.data.as_chunks::<4>().0;
+    if px.is_empty() {
+        return true;
+    }
+    let mut sum = 0.0f64;
+    let mut n = 0u64;
+    for p in px.iter().step_by(16) {
+        sum += 0.299 * f64::from(p[0]) + 0.587 * f64::from(p[1]) + 0.114 * f64::from(p[2]);
+        n += 1;
+    }
+    n == 0 || (sum / n as f64) < f64::from(MM_BLANK_FRAME_MAX_LUMA)
+}
+
+/// Fraction of the whole 1080p frame that changed between two normalized frames.
+fn frame_change_ratio(before: &RgbaFrame, after: &RgbaFrame) -> f32 {
+    viewport_diff_ratio(
+        &before.data,
+        &after.data,
+        after.width,
+        after.height,
+        LogicalRect::new(0.0, 0.0, after.width as f32, after.height as f32),
+        18,
+    )
 }
 
 /// Returns `<data_root>/mm_anchors.json`.
@@ -601,13 +640,38 @@ fn bounded_human_jitter(base: LogicalPoint, tap_seq: usize, radius_px: f32) -> L
     )
 }
 
-/// Core testable MementoMori daily harvest trial-run engine over any `DeviceDriver`.
+/// MementoMori daily harvest over any `DeviceDriver` **without** live tap-effect verification.
+///
+/// Only suitable for replay drivers whose frames do not react to taps (tests); every real-device
+/// entry point goes through [`run_live_mm_daily_harvest`], which verifies each tap.
 pub async fn run_mm_daily_harvest_with_driver<F>(
     driver: &dyn DeviceDriver,
     params: &MmDailyHarvestParams,
     ledger: &LedgerStore,
     cancel_rx: Option<&watch::Receiver<bool>>,
+    on_progress: F,
+) -> Result<MmDailyHarvestResult>
+where
+    F: FnMut(String, u8),
+{
+    run_mm_daily_harvest_checked(driver, params, ledger, cancel_rx, on_progress, false).await
+}
+
+/// Core testable MementoMori daily harvest engine over any `DeviceDriver`.
+///
+/// With `verify_tap_effect` (live runs) the screen must be non-blank before the first tap, and
+/// after every tap the frame is re-captured and compared with the previous one: the run aborts
+/// when the screen cannot be captured, goes blank, or [`MM_MAX_UNCHANGED_TAPS`] consecutive taps
+/// leave it unchanged. Without it a stale virtual display (the game's display id changes whenever
+/// it is restarted) or a swallowed tap turned the whole 70-tap plan into silent no-ops that were
+/// still reported as completed (`MM-01`).
+pub async fn run_mm_daily_harvest_checked<F>(
+    driver: &dyn DeviceDriver,
+    params: &MmDailyHarvestParams,
+    ledger: &LedgerStore,
+    cancel_rx: Option<&watch::Receiver<bool>>,
     mut on_progress: F,
+    verify_tap_effect: bool,
 ) -> Result<MmDailyHarvestResult>
 where
     F: FnMut(String, u8),
@@ -657,6 +721,22 @@ where
         initial_norm.height,
         &profile,
     );
+    if verify_tap_effect && !cfg.dry_run && frame_is_blank(&initial_norm) {
+        log_error(
+            "mementomori",
+            "實機收菜中止：截到的畫面是黑屏（遊戲所在的虛擬螢幕可能已變更或不在前景），未點擊任何位置",
+        );
+        anyhow::bail!(
+            "安全攔截：截取到的 MementoMori 畫面為黑屏，無法確認遊戲狀態；請確認遊戲停在首頁且未被重新開啟後重試（未執行任何點擊）"
+        );
+    }
+    // Reference frame for the tap-effect check: the last frame seen before the next tap.
+    let mut tap_ref_norm = if verify_tap_effect && !cfg.dry_run {
+        Some(initial_norm.clone())
+    } else {
+        None
+    };
+    let mut unchanged_taps = 0u32;
 
     let debug_dir = data_root.join("mm_debug");
     let _ = std::fs::create_dir_all(&debug_dir);
@@ -712,6 +792,12 @@ where
         }
         initial_norm
     };
+    // The pre-flight modal clearing (live mode) already changed the screen: compare the first
+    // harvest tap against the frame it starts from, not against the frame before clearing.
+    if tap_ref_norm.is_some() {
+        tap_ref_norm = Some(working_norm.clone());
+        unchanged_taps = 0;
+    }
 
     for (idx, stage) in planned_stages.iter().enumerate() {
         if is_cancelled() {
@@ -860,6 +946,9 @@ where
                         }
                     }
                 }
+                if tap_ref_norm.is_some() {
+                    tap_ref_norm = Some(live_norm);
+                }
             }
 
             tap_seq += 1;
@@ -880,6 +969,56 @@ where
             stage_executed += 1;
             total_executed_taps += 1;
             tokio::time::sleep(Duration::from_millis(action.settle_ms)).await;
+
+            if let Some(before) = tap_ref_norm.as_ref() {
+                let after_raw = driver.capture_rgba_frame().await.with_context(|| {
+                    format!(
+                        "點擊「{}」後無法重新截圖，遊戲所在的虛擬螢幕可能已變更；已安全中止（已執行 {total_executed_taps} 次點擊）",
+                        action.label_zh_tw
+                    )
+                })?;
+                let after_cal = ViewportCalibrator::calibrate_frame(&after_raw)?;
+                let after_norm =
+                    ViewportCalibrator::normalize_frame_to_1080p(&after_raw, &after_cal.transform)?;
+                if frame_is_blank(&after_norm) {
+                    log_error(
+                        "mementomori",
+                        format!(
+                            "點擊「{}」後畫面變為黑屏，安全中止收菜（已執行 {total_executed_taps} 次點擊）",
+                            action.label_zh_tw
+                        ),
+                    );
+                    anyhow::bail!(
+                        "點擊「{}」後畫面變為黑屏，遊戲所在的虛擬螢幕可能已變更；已安全中止（已執行 {total_executed_taps} 次點擊）",
+                        action.label_zh_tw
+                    );
+                }
+                let change = frame_change_ratio(before, &after_norm);
+                if change < MM_TAP_EFFECT_MIN_DIFF {
+                    unchanged_taps += 1;
+                    log_warn(
+                        "mementomori",
+                        format!(
+                            "點擊「{}」後畫面無明顯變化 (變化比例={change:.4}，連續 {unchanged_taps}/{MM_MAX_UNCHANGED_TAPS})",
+                            action.label_zh_tw
+                        ),
+                    );
+                } else {
+                    unchanged_taps = 0;
+                }
+                tap_ref_norm = Some(after_norm);
+                if unchanged_taps >= MM_MAX_UNCHANGED_TAPS {
+                    log_error(
+                        "mementomori",
+                        format!(
+                            "連續 {MM_MAX_UNCHANGED_TAPS} 次點擊後畫面均無變化，判定點擊無效並中止收菜（已執行 {total_executed_taps} 次點擊）"
+                        ),
+                    );
+                    anyhow::bail!(
+                        "點擊無效：連續 {MM_MAX_UNCHANGED_TAPS} 次點擊後畫面均無變化（已執行 {total_executed_taps} 次點擊）；請確認遊戲未被重新開啟、沒有被其他視窗遮擋後重試"
+                    );
+                }
+            }
         }
 
         completed_stages += 1;
@@ -1013,7 +1152,8 @@ where
     })
 }
 
-/// Opens the live MuMu 12 / Android driver and executes `run_mm_daily_harvest_with_driver`.
+/// Opens the live MuMu 12 / Android driver and executes [`run_mm_daily_harvest_checked`] with
+/// tap-effect verification enabled.
 pub async fn run_live_mm_daily_harvest<F>(
     params: &MmDailyHarvestParams,
     ledger: &LedgerStore,
@@ -1026,12 +1166,13 @@ where
     let opened = open_live_driver_for(&params.device_uri, &AppDisplayHint::MEMENTO_MORI)
         .await
         .with_context(|| format!("無法開啟 MementoMori 裝置 {}", params.device_uri))?;
-    run_mm_daily_harvest_with_driver(
+    run_mm_daily_harvest_checked(
         opened.driver.as_ref(),
         params,
         ledger,
         cancel_rx,
         on_progress,
+        true,
     )
     .await
 }
@@ -1418,6 +1559,133 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("前置彈窗清理逾時"));
         assert!(err.to_string().contains("登入簽到彈窗"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn mark_calibrated(ledger: &LedgerStore) {
+        let mut prof = load_mm_anchor_profile(ledger.data_root()).unwrap();
+        prof.calibrated = true;
+        save_mm_anchor_profile_raw(ledger.data_root(), &prof).unwrap();
+    }
+
+    fn live_params(tasks: Vec<String>) -> MmDailyHarvestParams {
+        MmDailyHarvestParams {
+            account_profile_id: AccountProfileId::new("acc-main"),
+            device_uri: "mumu12://0".into(),
+            tasks,
+            dry_run: false,
+            only_when_red_dot_present: false,
+            allow_uncalibrated_live: false,
+            max_fast_battle_runs: 1,
+            max_tower_sweeps: 3,
+            max_arena_battles: 5,
+            step_delay_ms: 450,
+        }
+    }
+
+    /// Same lobby, different background colour: every capture differs from the previous one.
+    fn recolored_lobby_frame() -> RgbaFrame {
+        let mut frame = synthetic_mm_lobby_frame(false);
+        for px in frame.data.as_chunks_mut::<4>().0.iter_mut() {
+            if *px == [42, 46, 58, 255] {
+                *px = [96, 72, 48, 255];
+            }
+        }
+        frame
+    }
+
+    #[test]
+    fn blank_and_change_helpers_tell_black_screens_and_page_changes_apart() {
+        let black = RgbaFrame::solid(1920, 1080, [0, 0, 0, 255], 0);
+        let lobby = synthetic_mm_lobby_frame(false);
+        let other = recolored_lobby_frame();
+        assert!(frame_is_blank(&black));
+        assert!(!frame_is_blank(&lobby));
+        assert!(!frame_is_blank(&other));
+        assert!(frame_change_ratio(&lobby, &lobby) < MM_TAP_EFFECT_MIN_DIFF);
+        assert!(frame_change_ratio(&lobby, &other) > 0.5);
+    }
+
+    #[tokio::test]
+    async fn verified_live_run_aborts_when_taps_have_no_visible_effect() {
+        // MM-01: a stale display / swallowed taps must not be reported as a completed run.
+        let (ledger, dir) = temp_ledger("noeffect");
+        mark_calibrated(&ledger);
+        let driver = MockReplayDriver::from_frames(
+            "mock://mm-noeffect",
+            "MM No Effect",
+            vec![synthetic_mm_lobby_frame(false)],
+            true,
+        )
+        .unwrap();
+        let err = run_mm_daily_harvest_checked(
+            &driver,
+            &live_params(vec![]),
+            &ledger,
+            None,
+            |_, _| {},
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("點擊無效"), "{err}");
+        assert_eq!(
+            driver.recorded_inputs().len(),
+            MM_MAX_UNCHANGED_TAPS as usize
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn verified_live_run_refuses_a_black_screen_before_any_tap() {
+        let (ledger, dir) = temp_ledger("blank");
+        mark_calibrated(&ledger);
+        let driver = MockReplayDriver::from_frames(
+            "mock://mm-blank",
+            "MM Blank",
+            vec![RgbaFrame::solid(1920, 1080, [0, 0, 0, 255], 0)],
+            true,
+        )
+        .unwrap();
+        let err = run_mm_daily_harvest_checked(
+            &driver,
+            &live_params(vec!["gift_box_claim".into()]),
+            &ledger,
+            None,
+            |_, _| {},
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("黑屏"), "{err}");
+        assert!(driver.recorded_inputs().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn verified_live_run_completes_when_every_tap_changes_the_screen() {
+        let (ledger, dir) = temp_ledger("effect");
+        mark_calibrated(&ledger);
+        let driver = MockReplayDriver::from_frames(
+            "mock://mm-effect",
+            "MM Effect",
+            vec![synthetic_mm_lobby_frame(false), recolored_lobby_frame()],
+            true,
+        )
+        .unwrap();
+        let res = run_mm_daily_harvest_checked(
+            &driver,
+            &live_params(vec!["gift_box_claim".into()]),
+            &ledger,
+            None,
+            |_, _| {},
+            true,
+        )
+        .await
+        .expect("a run whose every tap changes the screen must complete");
+        assert!(!res.dry_run);
+        assert!(res.total_executed_taps > 0);
+        assert_eq!(driver.recorded_inputs().len(), res.total_executed_taps);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -83,6 +83,15 @@ const MAX_FILTER_RESET_ATTEMPTS: u32 = 2;
 /// A full-list stage (`inventory` 礼装/纹章, no in-game filter, no page cap) that returns fewer than
 /// this fraction of the header's `current / capacity` count is refused instead of committed.
 const MIN_FULL_LIST_HEADER_RATIO: f32 = 0.85;
+/// Consecutive anomalous frames tolerated (no swipe, re-capture only) before the stage is aborted.
+const MAX_PAGE_ANOMALY_RETRIES: u32 = 12;
+/// Delay between anomalous-frame re-captures (≈ 12 × 1.5 s ≈ 18 s of patience in total).
+const PAGE_ANOMALY_RETRY_DELAY_MS: u64 = 1500;
+/// Scrollbar thumb jump (px, vs. the last accepted page) that can only mean the screen changed:
+/// a real page step is 5–18 px.
+const PAGE_THUMB_JUMP_MAX_PX: f32 = 120.0;
+/// Minimum number of unrecognised cells on a page without a single match to call it garbage.
+const PAGE_ALL_UNKNOWN_MIN_CELLS: usize = 3;
 /// Max content-drag rounds used to bring the `种类` row of the `筛选设定` modal into view
 /// (the longest list, measured 2026-12-15, needs 8 rounds from the top).
 const MAX_FILTER_SCROLL_ROUNDS: u32 = 12;
@@ -574,6 +583,42 @@ fn sample_filter_button_state(
         None
     };
     (state, (r, g, b))
+}
+
+/// Fault-tolerant per-page check (`RC41-01`): returns why a captured page cannot be a genuine page
+/// of the warehouse list, or `None` when it looks fine.
+///
+/// On 2026-12-21 three frames (an `8x2` grid of 16 unrecognised cells, a vanished scrollbar and a
+/// thumb at the top of the track) slipped past the screen-state guards and were committed as 36
+/// `__unknown__` rows. The recognition-based rules (`recognition_checks`) only apply with a
+/// feature pack loaded (without one every cell is unknown by construction) and outside the servant
+/// `skip_materials` mode, whose EXP/Fou tail is all-unknown by design.
+///
+/// - no cell matched while several were unrecognised,
+/// - a column count other than the warehouse's `6` (灵基一览) or `5` (灵基保管室),
+/// - the scrollbar thumb vanished, or jumped by more than [`PAGE_THUMB_JUMP_MAX_PX`], relative to
+///   the last accepted page (`prev_thumb`).
+fn page_anomaly_reason(
+    recognition_checks: bool,
+    cols: usize,
+    matched: usize,
+    unknown: usize,
+    prev_thumb: Option<f32>,
+    curr_thumb: Option<f32>,
+) -> Option<String> {
+    if recognition_checks && matched == 0 && unknown >= PAGE_ALL_UNKNOWN_MIN_CELLS {
+        return Some(format!("整页无已识别卡片（{unknown} 格全部未知）"));
+    }
+    if recognition_checks && cols != 5 && cols != 6 {
+        return Some(format!("网格列数异常（{cols} 列，仓库列表应为 5 或 6 列）"));
+    }
+    match (prev_thumb, curr_thumb) {
+        (Some(_), None) => Some("滚动条消失".to_owned()),
+        (Some(prev), Some(curr)) if (curr - prev).abs() > PAGE_THUMB_JUMP_MAX_PX => Some(format!(
+            "滚动条位置突变（{prev:.0} -> {curr:.0}，单页正常步长不足 20px）"
+        )),
+        _ => None,
+    }
 }
 
 /// Mean RGB of the `(2*half_w+1) x (2*half_h+1)` patch centered on `(cx, cy)` of a normalized
@@ -2669,6 +2714,7 @@ where
         !container_known_empty && !params.apply_in_game_filter && !params.single_page;
     let mut filter_dismiss_retries = 0u32;
     let mut loading_wait_retries = 0u32;
+    let mut page_anomaly_retries = 0u32;
     while !container_known_empty && page_idx < effective_max_pages {
         if is_cancelled() {
             anyhow::bail!("inventory scan cancelled by stop/panic-stop");
@@ -2846,6 +2892,61 @@ where
             );
             reached_pixel_end = true;
             break;
+        }
+        // Page-anomaly guard (`RC41-01`): a frame that cannot be a page of the warehouse list
+        // (garbage grid, vanished or teleporting scrollbar — e.g. the emulator was touched, a card
+        // detail screen opened, another app came to the front) is neither merged nor swiped on.
+        // Re-capture for a while in case it is transient; if it persists, abort fail-closed so
+        // nothing partial or polluted reaches the ledger.
+        if !params.single_page {
+            let guard_track_x = if matches!(screen_now, FgoUiScreenState::SecondArchive { .. }) {
+                SCROLLBAR_TRACK_X_SECOND_ARCHIVE as u32
+            } else {
+                SCROLLBAR_TRACK_X_INVENTORY as u32
+            };
+            let guard_thumb = estimate_scrollbar_thumb_y_at_x(
+                &analyzed.norm_frame.data,
+                analyzed.norm_frame.width,
+                analyzed.norm_frame.height,
+                guard_track_x,
+            );
+            // The servant `skip_materials` mode runs into the all-unknown EXP/Fou tail on purpose
+            // (it has its own early stop), so recognition-based rules stay off there.
+            if let Some(reason) = page_anomaly_reason(
+                loaded_pack.is_some() && !skip_materials_for_servant,
+                analyzed.cols,
+                analyzed.matched_count,
+                analyzed.unknown_count,
+                prev_thumb_y,
+                guard_thumb,
+            ) {
+                page_anomaly_retries += 1;
+                if page_anomaly_retries > MAX_PAGE_ANOMALY_RETRIES {
+                    log_error(
+                        "scan",
+                        format!(
+                            "第 {} 页起画面持续异常（{reason}），已重截 {MAX_PAGE_ANOMALY_RETRIES} 次仍未恢复；安全中止本阶段，未写入账本（请确认模拟器/游戏停在列表页且未被操作后重试）",
+                            page_idx + 1
+                        ),
+                    );
+                    on_progress("scan:anomaly_abort".to_owned(), 95);
+                    anyhow::bail!(
+                        "scan aborted: persistent anomalous frames ({reason}); snapshot not committed"
+                    );
+                }
+                log_warn(
+                    "scan",
+                    format!(
+                        "第 {} 页画面异常（{reason}），不合并、不滑动，等待后重截 ({page_anomaly_retries}/{MAX_PAGE_ANOMALY_RETRIES})",
+                        page_idx + 1
+                    ),
+                );
+                if wait_for_settle {
+                    tokio::time::sleep(Duration::from_millis(PAGE_ANOMALY_RETRY_DELAY_MS)).await;
+                }
+                continue;
+            }
+            page_anomaly_retries = 0;
         }
         if page_idx == 0 {
             first_overlay = analyzed.overlay_frame;
@@ -4149,6 +4250,48 @@ mod tests {
             40,
         );
         assert_eq!(detect_filter_button_active(&frame), None);
+    }
+
+    #[test]
+    fn page_anomaly_guard_flags_garbage_frames_but_not_normal_pages() {
+        // 2026-12-21 16:58 field frames (pages 82-84 of the rc.41 craft-essence scan).
+        assert!(page_anomaly_reason(true, 5, 0, 3, Some(709.0), None).is_some()); // 5x1, thumb gone
+        assert!(page_anomaly_reason(true, 8, 0, 16, Some(709.0), Some(753.0)).is_some()); // 8x2
+        assert!(page_anomaly_reason(true, 8, 0, 16, Some(709.0), Some(249.0)).is_some()); // 8x2 + jump
+                                                                                          // Normal pages: 6 columns in 灵基一览, 5 in 灵基保管室, a 5-18 px thumb step.
+        assert_eq!(
+            page_anomaly_reason(true, 6, 12, 0, Some(709.0), Some(714.0)),
+            None
+        );
+        assert_eq!(
+            page_anomaly_reason(true, 5, 10, 0, Some(840.0), Some(852.0)),
+            None
+        );
+        // First page (no previous thumb) and a list too short to have a scrollbar are fine.
+        assert_eq!(page_anomaly_reason(true, 6, 12, 0, None, Some(298.0)), None);
+        assert_eq!(page_anomaly_reason(true, 6, 4, 0, None, None), None);
+        // A page with a couple of unrecognised cards among matches, or a lone unknown last row.
+        assert_eq!(
+            page_anomaly_reason(true, 6, 10, 2, Some(900.0), Some(906.0)),
+            None
+        );
+        assert_eq!(
+            page_anomaly_reason(true, 6, 0, 1, Some(900.0), Some(906.0)),
+            None
+        );
+    }
+
+    #[test]
+    fn page_anomaly_guard_rules_that_read_recognition_need_a_loaded_pack() {
+        // Without a feature pack every cell is `__unknown__` by construction, so neither the
+        // all-unknown nor the column-count rule may fire; the scrollbar rules still do.
+        assert_eq!(page_anomaly_reason(false, 8, 0, 16, None, None), None);
+        assert_eq!(
+            page_anomaly_reason(false, 6, 0, 12, Some(300.0), Some(306.0)),
+            None
+        );
+        assert!(page_anomaly_reason(false, 6, 0, 12, Some(300.0), None).is_some());
+        assert!(page_anomaly_reason(false, 6, 0, 12, Some(300.0), Some(700.0)).is_some());
     }
 
     #[tokio::test]
