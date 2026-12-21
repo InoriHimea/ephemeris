@@ -189,7 +189,12 @@ pub struct MmTapAction {
 fn anchor_tolerates_no_change(anchor_key: &str) -> bool {
     matches!(
         anchor_key,
-        "reward_dismiss_tap" | "modal_close" | "back_button"
+        "reward_dismiss_tap"
+            | "modal_close"
+            | "back_button"
+            | "dialog_cancel"
+            | "dialog_close"
+            | "arena_battle_skip"
     ) || anchor_key.starts_with("nav_")
 }
 
@@ -280,44 +285,19 @@ pub fn plan_daily_harvest(
 
         match task_id {
             MmDailyTaskId::AutoBattleClaim => {
-                red_dot_anchor_key = Some("adventure_idle_chest".into());
+                red_dot_anchor_key = Some("nav_adventure".into());
                 push_action(
                     &mut actions,
                     profile,
                     "nav_adventure",
-                    "切換至冒險頁面",
+                    "切換至冒險頁面（此版本冒險頁沒有自動戰鬥收益按鈕，僅確認頁面）",
                     delay + 350,
                     None,
                     false,
                 )?;
-                push_action(
-                    &mut actions,
-                    profile,
-                    "adventure_idle_chest",
-                    "打開自動戰鬥寶箱",
-                    delay + 200,
-                    None,
-                    false,
-                )?;
-                push_action(
-                    &mut actions,
-                    profile,
-                    "adventure_claim_idle",
-                    "領取自動戰鬥收益",
-                    delay + 300,
-                    None,
-                    true,
-                )?;
-                push_action(
-                    &mut actions,
-                    profile,
-                    "reward_dismiss_tap",
-                    "關閉獎勵彈窗",
-                    delay,
-                    None,
-                    false,
-                )?;
-                safety_notes.push("純無損離線收益領取，絕不觸碰鑽石按鈕".into());
+                safety_notes.push(
+                    "實機核對：冒險頁只有「挑戰首領」「組隊」「高速戰鬥」，沒有可領取的自動戰鬥寶箱，故不點任何按鈕".into(),
+                );
             }
             MmDailyTaskId::FreeFastBattle => {
                 red_dot_anchor_key = Some("adventure_fast_battle_open".into());
@@ -336,7 +316,7 @@ pub fn plan_daily_harvest(
                     profile,
                     "adventure_fast_battle_open",
                     "打開高速戰鬥彈窗",
-                    delay + 250,
+                    delay + 400,
                     None,
                     false,
                 )?;
@@ -345,7 +325,7 @@ pub fn plan_daily_harvest(
                         &mut actions,
                         profile,
                         "adventure_fast_battle_execute",
-                        &format!("執行免費高速戰鬥（第 {idx}/{runs} 次）"),
+                        format!("執行免費高速戰鬥（第 {idx}/{runs} 次）"),
                         delay + 450,
                         Some("adventure_fast_battle_price_roi"),
                         true,
@@ -363,14 +343,14 @@ pub fn plan_daily_harvest(
                 push_action(
                     &mut actions,
                     profile,
-                    "modal_close",
-                    "關閉高速戰鬥彈窗",
+                    "dialog_cancel",
+                    "若高速戰鬥彈窗仍開著則取消關閉",
                     delay,
                     None,
                     false,
                 )?;
                 safety_notes.push(
-                    "已掛載鑽石圖標 Fail-Closed 守衛：檢測到鑽石費用立即安全跳過，絕不花鑽".into(),
+                    "高速戰鬥彈窗的「需要」行永遠帶鑽石圖標，改以讀取「需要 N」判斷：只有確認為 0 才會執行，否則取消".into(),
                 );
             }
             MmDailyTaskId::GiftBoxClaim => {
@@ -414,13 +394,14 @@ pub fn plan_daily_harvest(
                 push_action(
                     &mut actions,
                     profile,
-                    "modal_close",
-                    "關閉禮物箱",
+                    "dialog_close",
+                    "關閉禮物箱（底部「關閉」，右上角是幫助按鈕）",
                     delay,
                     None,
                     false,
                 )?;
-                safety_notes.push("按鈕置灰時自動安全跳過".into());
+                safety_notes
+                    .push("只點「全部領取」，不點「刪除已讀」；按鈕置灰時自動安全跳過".into());
             }
             MmDailyTaskId::FriendPoints => {
                 red_dot_anchor_key = Some("lobby_friends".into());
@@ -463,9 +444,9 @@ pub fn plan_daily_harvest(
                 push_action(
                     &mut actions,
                     profile,
-                    "modal_close",
-                    "關閉好友彈窗",
-                    delay,
+                    "back_button",
+                    "返回主頁大廳",
+                    delay + 250,
                     None,
                     false,
                 )?;
@@ -477,26 +458,8 @@ pub fn plan_daily_harvest(
                     &mut actions,
                     profile,
                     "nav_guild",
-                    "進入公會大廳",
-                    delay + 400,
-                    None,
-                    false,
-                )?;
-                push_action(
-                    &mut actions,
-                    profile,
-                    "guild_checkin",
-                    "執行公會每日簽到",
-                    delay + 300,
-                    None,
-                    true,
-                )?;
-                push_action(
-                    &mut actions,
-                    profile,
-                    "reward_dismiss_tap",
-                    "關閉簽到獎勵彈窗",
-                    delay,
+                    "進入公會頁（進入即完成每日「公會簽到」任務）",
+                    delay + 500,
                     None,
                     false,
                 )?;
@@ -504,8 +467,8 @@ pub fn plan_daily_harvest(
                     &mut actions,
                     profile,
                     "guild_raid_entry",
-                    "進入公會討伐",
-                    delay + 400,
+                    "進入公會討伐戰",
+                    delay + 500,
                     None,
                     false,
                 )?;
@@ -531,12 +494,13 @@ pub fn plan_daily_harvest(
                     &mut actions,
                     profile,
                     "back_button",
-                    "返回公會大廳",
+                    "返回公會頁",
                     delay + 250,
                     None,
                     false,
                 )?;
-                safety_notes.push("公會討伐掃蕩掛載鑽石守衛；未開通掃蕩或置灰時自動跳過".into());
+                safety_notes
+                    .push("公會討伐只點「掃蕩」，絕不點旁邊的「挑戰」；掃蕩掛載鑽石守衛".into());
             }
             MmDailyTaskId::FountainOfPrayers => {
                 red_dot_anchor_key = Some("trials_fountain".into());
@@ -579,31 +543,15 @@ pub fn plan_daily_harvest(
                 push_action(
                     &mut actions,
                     profile,
-                    "fountain_dispatch_all",
-                    "一鍵派遣待開始遠征",
-                    delay + 350,
-                    None,
-                    true,
-                )?;
-                push_action(
-                    &mut actions,
-                    profile,
-                    "modal_confirm",
-                    "確認一鍵派遣",
-                    delay + 250,
-                    None,
-                    true,
-                )?;
-                push_action(
-                    &mut actions,
-                    profile,
                     "back_button",
                     "返回試煉總覽",
                     delay + 250,
                     None,
                     false,
                 )?;
-                safety_notes.push("不自動消耗鑽石刷新任務清單，僅收菜並派遣現有遠征".into());
+                safety_notes.push(
+                    "此版本祈願之泉沒有單獨的「派遣」按鈕，只領取；不消耗鑽石刷新任務".into(),
+                );
             }
             MmDailyTaskId::TowerOfInfinitySweep => {
                 red_dot_anchor_key = Some("trials_tower".into());
@@ -621,8 +569,26 @@ pub fn plan_daily_harvest(
                     &mut actions,
                     profile,
                     "trials_tower",
-                    "進入無窮之塔",
+                    "進入無窮之塔選單",
                     delay + 400,
+                    None,
+                    false,
+                )?;
+                push_action(
+                    &mut actions,
+                    profile,
+                    "tower_enter_card",
+                    "進入中間的「無窮之塔」",
+                    delay + 500,
+                    None,
+                    false,
+                )?;
+                push_action(
+                    &mut actions,
+                    profile,
+                    "tower_floor_below",
+                    "選擇已通關的樓層（最高開放層只有「挑戰」，沒有「掃蕩」）",
+                    delay + 500,
                     None,
                     false,
                 )?;
@@ -631,7 +597,7 @@ pub fn plan_daily_harvest(
                         &mut actions,
                         profile,
                         "tower_sweep",
-                        &format!("無窮之塔掃蕩（第 {idx}/{sweeps} 次）"),
+                        format!("無窮之塔掃蕩（第 {idx}/{sweeps} 次）"),
                         delay + 450,
                         Some("tower_price_roi"),
                         true,
@@ -650,12 +616,22 @@ pub fn plan_daily_harvest(
                     &mut actions,
                     profile,
                     "back_button",
+                    "返回無窮之塔選單",
+                    delay + 250,
+                    None,
+                    false,
+                )?;
+                push_action(
+                    &mut actions,
+                    profile,
+                    "back_button",
                     "返回試煉總覽",
                     delay + 250,
                     None,
                     false,
                 )?;
-                safety_notes.push("掃蕩按鈕掛載鑽石守衛與次數上限（≤3）".into());
+                safety_notes
+                    .push("掃蕩只在已通關樓層出現；按鈕不存在時自動跳過，絕不點「挑戰」".into());
             }
             MmDailyTaskId::BattleLeagueFree => {
                 red_dot_anchor_key = Some("trials_battle_league".into());
@@ -673,7 +649,7 @@ pub fn plan_daily_harvest(
                     &mut actions,
                     profile,
                     "trials_battle_league",
-                    "進入競技場",
+                    "進入古競技場",
                     delay + 450,
                     None,
                     false,
@@ -683,25 +659,25 @@ pub fn plan_daily_harvest(
                         &mut actions,
                         profile,
                         "arena_challenge_open",
-                        &format!("競技場挑選對手（第 {idx}/{battles} 場）"),
+                        format!("競技場挑戰底層對手（第 {idx}/{battles} 場）"),
                         delay + 350,
-                        None,
-                        true,
+                        Some("arena_price_roi"),
+                        false,
                     )?;
                     push_action(
                         &mut actions,
                         profile,
-                        "arena_opponent_bottom",
-                        "挑戰底層對手（免費次數檢查）",
-                        delay + 900,
-                        Some("arena_price_roi"),
-                        true,
+                        "arena_battle_start",
+                        "編組畫面點「戰鬥開始」",
+                        delay + 3000,
+                        None,
+                        false,
                     )?;
                     push_action(
                         &mut actions,
                         profile,
                         "arena_battle_skip",
-                        "跳過競技場戰鬥動畫",
+                        "戰鬥中點「跳過」",
                         delay + 600,
                         None,
                         false,
@@ -711,6 +687,15 @@ pub fn plan_daily_harvest(
                         profile,
                         "reward_dismiss_tap",
                         "關閉競技場結算彈窗",
+                        delay + 250,
+                        None,
+                        false,
+                    )?;
+                    push_action(
+                        &mut actions,
+                        profile,
+                        "reward_dismiss_tap",
+                        "關閉排名變動彈窗",
                         delay + 250,
                         None,
                         false,
@@ -725,7 +710,9 @@ pub fn plan_daily_harvest(
                     None,
                     false,
                 )?;
-                safety_notes.push("每日免費次數上限 ≤5，掛載鑽石費用守衛絕不花鑽買票".into());
+                safety_notes.push(
+                    "古競技場沒有掃蕩：挑戰 → 戰鬥開始 → 跳過；免費次數用完時會出現鑽石購買確認框，由確認框護欄取消".into(),
+                );
             }
             MmDailyTaskId::DailyMissionsClaim => {
                 red_dot_anchor_key = Some("lobby_missions".into());
@@ -747,24 +734,26 @@ pub fn plan_daily_harvest(
                     None,
                     false,
                 )?;
-                push_action(
-                    &mut actions,
-                    profile,
-                    "missions_claim_all",
-                    "一鍵領取任務獎勵",
-                    delay + 350,
-                    None,
-                    true,
-                )?;
-                push_action(
-                    &mut actions,
-                    profile,
-                    "reward_dismiss_tap",
-                    "關閉獎勵彈窗",
-                    delay,
-                    None,
-                    false,
-                )?;
+                for idx in 1..=3 {
+                    push_action(
+                        &mut actions,
+                        profile,
+                        "missions_claim_all",
+                        format!("領取任務獎勵（第 {idx}/3 次，逐行領取）"),
+                        delay + 350,
+                        None,
+                        true,
+                    )?;
+                    push_action(
+                        &mut actions,
+                        profile,
+                        "reward_dismiss_tap",
+                        "關閉獎勵彈窗",
+                        delay,
+                        None,
+                        false,
+                    )?;
+                }
                 push_action(
                     &mut actions,
                     profile,
@@ -774,7 +763,9 @@ pub fn plan_daily_harvest(
                     None,
                     false,
                 )?;
-                safety_notes.push("置於日常流程末段，統一領取本次收菜完成的每日活躍獎勵".into());
+                safety_notes.push(
+                    "任務頁只有逐行「領取」，沒有「全部領取」；每次領取當前第一個可領行".into(),
+                );
             }
         }
 
@@ -936,5 +927,91 @@ mod tests {
         let good_cfg = MmDailyConfig::default();
         let err = plan_daily_harvest(&good_cfg, &bad_profile).unwrap_err();
         assert!(err.contains("禁止區"));
+    }
+
+    fn stage_keys(task: MmDailyTaskId) -> Vec<String> {
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        let stages = plan_daily_harvest(&MmDailyConfig::default(), &profile).unwrap();
+        stages
+            .into_iter()
+            .find(|s| s.task_id == task)
+            .unwrap()
+            .actions
+            .into_iter()
+            .map(|a| a.anchor_key)
+            .collect()
+    }
+
+    #[test]
+    fn plan_never_references_buttons_that_do_not_exist_in_this_game_version() {
+        // Live check 2026-12-21: no idle chest/claim on the adventure map, no check-in button on the
+        // guild page, no dispatch button in the fountain, no `modal_confirm` step to rely on.
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        let stages = plan_daily_harvest(&MmDailyConfig::default(), &profile).unwrap();
+        for stage in &stages {
+            for a in &stage.actions {
+                assert!(
+                    !matches!(
+                        a.anchor_key.as_str(),
+                        "adventure_idle_chest"
+                            | "adventure_claim_idle"
+                            | "guild_checkin"
+                            | "fountain_dispatch_all"
+                            | "modal_confirm"
+                    ),
+                    "stage {:?} still taps `{}`",
+                    stage.task_id,
+                    a.anchor_key
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tower_stage_selects_a_cleared_floor_before_sweeping() {
+        // The highest open floor only offers 挑戰; 掃蕩 appears once a cleared floor is selected.
+        let keys = stage_keys(MmDailyTaskId::TowerOfInfinitySweep);
+        let floor = keys.iter().position(|k| k == "tower_floor_below").unwrap();
+        let first_sweep = keys.iter().position(|k| k == "tower_sweep").unwrap();
+        assert!(floor < first_sweep, "{keys:?}");
+        assert!(keys.iter().position(|k| k == "tower_enter_card").unwrap() < floor);
+    }
+
+    #[test]
+    fn arena_stage_challenges_and_skips_instead_of_sweeping() {
+        let keys = stage_keys(MmDailyTaskId::BattleLeagueFree);
+        assert!(!keys.iter().any(|k| k.contains("sweep")), "{keys:?}");
+        let challenge = keys
+            .iter()
+            .position(|k| k == "arena_challenge_open")
+            .unwrap();
+        let start = keys.iter().position(|k| k == "arena_battle_start").unwrap();
+        let skip = keys.iter().position(|k| k == "arena_battle_skip").unwrap();
+        assert!(challenge < start && start < skip, "{keys:?}");
+    }
+
+    #[test]
+    fn dismiss_style_and_conditional_taps_tolerate_a_screen_that_does_not_change() {
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        let stages = plan_daily_harvest(&MmDailyConfig::default(), &profile).unwrap();
+        for a in stages.iter().flat_map(|s| s.actions.iter()) {
+            let expect_tolerant = matches!(
+                a.anchor_key.as_str(),
+                "reward_dismiss_tap"
+                    | "modal_close"
+                    | "back_button"
+                    | "dialog_cancel"
+                    | "dialog_close"
+                    | "arena_battle_skip"
+            ) || a.anchor_key.starts_with("nav_");
+            assert_eq!(a.tolerate_no_change, expect_tolerant, "{}", a.anchor_key);
+        }
+        // Sweeps and claims change the screen when they work, so they are NOT tolerant.
+        let sweep_tolerant = stages
+            .iter()
+            .flat_map(|s| s.actions.iter())
+            .filter(|a| a.anchor_key.ends_with("sweep") || a.anchor_key.contains("claim"))
+            .any(|a| a.tolerate_no_change);
+        assert!(!sweep_tolerant);
     }
 }

@@ -14,6 +14,9 @@
 //! 5. Panic-stop (`cancel_rx`) checked before every stage and every tap, plus SQLite audit trail.
 
 use crate::live_runner::ensure_account_profile;
+use crate::mm_templates::{
+    gem_cost_state, locate_template, mm_template, search_window, GemCostState,
+};
 use crate::runtime_log::{log_debug, log_error, log_info, log_warn};
 use anyhow::{Context, Result};
 use core_hal::{
@@ -326,7 +329,12 @@ const MM_MAX_FAILED_STAGES: u32 = 2;
 /// Poll interval while waiting for a page to finish loading after a tap.
 const MM_SETTLE_POLL_MS: u64 = 300;
 /// Longest a single tap may wait for its page to load before the step is declared failed.
-const MM_SETTLE_MAX_MS: u64 = 10_000;
+const MM_SETTLE_MAX_MS: u64 = 20_000;
+/// A page that is no longer the `Loading` screen but keeps animating (Live2D lobby, clouds) never
+/// reaches "two near-identical polls"; once it has been loaded this long it counts as settled.
+const MM_ANIMATED_PAGE_SETTLE_MS: u64 = 2_500;
+/// How long to wait for the arena battle's `跳過` button to appear after `戰鬥開始`.
+const MM_BATTLE_SKIP_WAIT_MS: u64 = 90_000;
 /// Whole-frame changed-pixel ratio between two consecutive polls below which the page is "stable".
 const MM_SETTLE_STABLE_DIFF: f32 = 0.01;
 /// A frame whose content band is at least this bright (median luma) and this flat is the game's
@@ -437,24 +445,167 @@ async fn wait_for_settled_frame(
 ) -> Result<(RgbaFrame, bool, u64)> {
     let t0 = Instant::now();
     let mut last: Option<RgbaFrame> = None;
+    let mut loaded_since: Option<Instant> = None;
     loop {
         if cancel_rx.is_some_and(|rx| *rx.borrow()) {
             anyhow::bail!("等待頁面載入時收到急停信號");
         }
         let frame = capture_norm_frame(driver).await?;
+        let loading = frame_looks_loading(&frame);
+        if loading {
+            loaded_since = None;
+        } else if loaded_since.is_none() {
+            loaded_since = Some(Instant::now());
+        }
         let stable = last
             .as_ref()
             .is_some_and(|prev| frame_change_ratio(prev, &frame) < MM_SETTLE_STABLE_DIFF);
+        let animated_but_loaded = loaded_since
+            .is_some_and(|t| t.elapsed().as_millis() as u64 >= MM_ANIMATED_PAGE_SETTLE_MS);
         let waited = t0.elapsed().as_millis() as u64;
-        if stable && !frame_looks_loading(&frame) {
+        if !loading && (stable || animated_but_loaded) {
             return Ok((frame, true, waited));
         }
         if waited >= max_ms {
-            return Ok((frame, false, waited));
+            // Out of time: only a page that is still the blank `Loading` screen counts as unsettled.
+            return Ok((frame, !loading, waited));
         }
         last = Some(frame);
         tokio::time::sleep(Duration::from_millis(poll_ms)).await;
     }
+}
+
+/// Anchors whose button is located by its label (`mm_templates`) instead of trusting the estimated
+/// rect: `(template key, search padding x, search padding y)`. A button that is not found is not
+/// on screen (used up, greyed, wrong page) and its step is skipped rather than tapped blind.
+fn button_template_for(anchor_key: &str) -> Option<(&'static str, f32, f32)> {
+    Some(match anchor_key {
+        "gift_claim_all" | "fountain_claim_all" => ("claim_all", 150.0, 80.0),
+        "friends_send_receive_all" => ("claim_gift_all", 150.0, 80.0),
+        // Rows move up as they are claimed, so look further down the list than the first row.
+        "missions_claim_all" => ("claim_row", 150.0, 260.0),
+        "guild_raid_sweep" | "tower_sweep" => ("sweep", 170.0, 80.0),
+        "adventure_fast_battle_execute" => ("fast_battle", 150.0, 80.0),
+        "arena_challenge_open" => ("challenge", 100.0, 80.0),
+        "arena_battle_start" => ("start_battle", 150.0, 80.0),
+        "dialog_cancel" => ("cancel", 120.0, 80.0),
+        "dialog_close" => ("close", 120.0, 80.0),
+        _ => return None,
+    })
+}
+
+/// Taps after which the screen is a running battle: it animates forever and loads for seconds, so
+/// there is nothing to "settle" on. The next step waits for the `跳過` button instead.
+fn is_blind_tap(anchor_key: &str) -> bool {
+    anchor_key == "arena_battle_start"
+}
+
+/// Where a live step should tap, judged on the latest settled frame.
+enum LiveTarget {
+    /// Tap here; `button` is the matched label rect when the button was located by template.
+    Tap {
+        point: LogicalPoint,
+        button: Option<LogicalRect>,
+    },
+    /// The button is not on screen.
+    Skip,
+}
+
+fn resolve_button(
+    action: &MmTapAction,
+    profile: &MmAnchorProfile,
+    frame: &RgbaFrame,
+) -> LiveTarget {
+    let Some((key, pad_x, pad_y)) = button_template_for(&action.anchor_key) else {
+        return LiveTarget::Tap {
+            point: action.target,
+            button: None,
+        };
+    };
+    let rect = profile
+        .anchors
+        .get(&action.anchor_key)
+        .copied()
+        .unwrap_or_else(|| {
+            LogicalRect::new(action.target.x - 60.0, action.target.y - 30.0, 120.0, 60.0)
+        });
+    match locate_template(frame, key, search_window(rect, pad_x, pad_y)) {
+        Some(m) => {
+            let (tw, th) = mm_template(key)
+                .map(|t| t.template.size())
+                .unwrap_or((120, 56));
+            LiveTarget::Tap {
+                point: m.center,
+                button: Some(LogicalRect::new(
+                    m.center.x - tw as f32 / 2.0,
+                    m.center.y - th as f32 / 2.0,
+                    tw as f32,
+                    th as f32,
+                )),
+            }
+        }
+        None => LiveTarget::Skip,
+    }
+}
+
+/// Waits (up to `max_ms`) for the battle `跳過` button and returns its centre plus the frame it
+/// was seen on. `None` when it never appeared.
+async fn wait_for_battle_skip(
+    driver: &dyn DeviceDriver,
+    profile: &MmAnchorProfile,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+    max_ms: u64,
+) -> Result<Option<(LogicalPoint, RgbaFrame)>> {
+    let rect = profile
+        .anchors
+        .get("arena_battle_skip")
+        .copied()
+        .unwrap_or_else(|| LogicalRect::new(1570.0, 955.0, 156.0, 92.0));
+    let window = search_window(rect, 140.0, 90.0);
+    let t0 = Instant::now();
+    loop {
+        if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+            anyhow::bail!("等待戰鬥畫面時收到急停信號");
+        }
+        let frame = capture_norm_frame(driver).await?;
+        if let Some(m) = locate_template(&frame, "battle_skip", window) {
+            return Ok(Some((m.center, frame)));
+        }
+        if t0.elapsed().as_millis() as u64 >= max_ms {
+            return Ok(None);
+        }
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+    }
+}
+
+/// Presses `取消` on a gem-cost confirmation (`需要 N`, N != 0) and returns the settled frame and
+/// the number of taps sent. Never presses `確定`.
+async fn cancel_gem_dialog(
+    driver: &dyn DeviceDriver,
+    profile: &MmAnchorProfile,
+    frame: &RgbaFrame,
+    tap_seq: &mut usize,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+) -> Result<(RgbaFrame, usize)> {
+    let target = locate_template(
+        frame,
+        "cancel",
+        LogicalRect::new(300.0, 300.0, 1320.0, 640.0),
+    )
+    .map(|m| m.center)
+    .or_else(|| profile.anchor_center("dialog_cancel"));
+    let mut taps = 0usize;
+    if let Some(point) = target {
+        *tap_seq += 1;
+        let p = bounded_human_jitter(point, *tap_seq, 4.0);
+        if profile.point_in_forbidden_zone(p).is_none() {
+            driver.tap(p, Duration::from_millis(75)).await?;
+            taps = 1;
+        }
+    }
+    let (after, _, _) =
+        wait_for_settled_frame(driver, cancel_rx, MM_SETTLE_POLL_MS, MM_SETTLE_MAX_MS).await?;
+    Ok((after, taps))
 }
 
 enum TapVerdict {
@@ -1121,6 +1272,7 @@ where
         let mut stage_blocked_diamond = 0usize;
         let mut stage_notes = Vec::new();
         let mut stage_failure: Option<String> = None;
+        let mut stage_gem_block: Option<String> = None;
 
         for action in &stage.actions {
             if is_cancelled() {
@@ -1128,10 +1280,45 @@ where
                 break;
             }
 
+            // Gem-cost guard (every gem spend in the game is behind a `需要 N` confirmation): if
+            // one is open and N is not a confirmed 0, press 取消 and stop this stage. Nothing else
+            // is tapped while it is open.
+            if action.anchor_key != "dialog_cancel" {
+                if let Some(current) = tap_ref_norm.as_ref() {
+                    if gem_cost_state(current) == GemCostState::Paid {
+                        diamond_guard_blocks += 1;
+                        stage_blocked_diamond += 1;
+                        log_warn(
+                            "mementomori",
+                            format!(
+                                "花鑽護欄：「{}」之前畫面上有鑽石消費確認框（需要 ≠ 0），改點「取消」並中止本階段",
+                                action.label_zh_tw
+                            ),
+                        );
+                        let (after, taps) =
+                            cancel_gem_dialog(driver, &profile, current, &mut tap_seq, cancel_rx)
+                                .await?;
+                        stage_executed += taps;
+                        total_executed_taps += taps;
+                        tap_ref_norm = Some(after);
+                        stage_gem_block = Some(format!(
+                            "「{}」前出現鑽石消費確認框，已取消，未花任何鑽石",
+                            action.label_zh_tw
+                        ));
+                        break;
+                    }
+                }
+            }
+
+            // Labels that are located by template make the estimated rect (and its brightness
+            // probe) irrelevant: the real button is probed where it was found.
+            let template_mapped =
+                tap_ref_norm.is_some() && button_template_for(&action.anchor_key).is_some();
+
             // Guards read a frame right before the tap. When verifying, the previous step already
             // left a settled frame (at most one poll old); otherwise capture a fresh one.
-            let need_guard_frame =
-                action.diamond_guard_roi_key.is_some() || action.skip_if_button_disabled;
+            let need_guard_frame = action.diamond_guard_roi_key.is_some()
+                || (action.skip_if_button_disabled && !template_mapped);
             if need_guard_frame {
                 let live_norm = match tap_ref_norm.as_ref() {
                     Some(settled) => settled.clone(),
@@ -1169,7 +1356,7 @@ where
                     }
                 }
 
-                if action.skip_if_button_disabled {
+                if action.skip_if_button_disabled && !template_mapped {
                     if let Some(&btn_rect) = profile.anchors.get(&action.anchor_key) {
                         let probe = is_button_enabled(
                             &live_norm.data,
@@ -1186,8 +1373,70 @@ where
                 }
             }
 
+            // Where to tap. The battle `跳過` button only exists once the fight has loaded.
+            let mut tap_point = action.target;
+            if tap_ref_norm.is_some() && action.anchor_key == "arena_battle_skip" {
+                match wait_for_battle_skip(driver, &profile, cancel_rx, MM_BATTLE_SKIP_WAIT_MS)
+                    .await?
+                {
+                    Some((point, frame)) => {
+                        tap_point = point;
+                        tap_ref_norm = Some(frame);
+                    }
+                    None => {
+                        stage_notes.push(format!("{}[戰鬥畫面未出現，已跳過]", action.label_zh_tw));
+                        continue;
+                    }
+                }
+            } else if let Some(current) = tap_ref_norm.as_ref() {
+                match resolve_button(action, &profile, current) {
+                    LiveTarget::Skip => {
+                        log_info(
+                            "mementomori",
+                            format!(
+                                "「{}」的按鈕不在畫面上（模板未匹配），跳過此步",
+                                action.label_zh_tw
+                            ),
+                        );
+                        stage_notes.push(format!("{}[按鈕未出現，已跳過]", action.label_zh_tw));
+                        continue;
+                    }
+                    LiveTarget::Tap { point, button } => {
+                        if let Some(rect) = button {
+                            let off = ((point.x - action.target.x).powi(2)
+                                + (point.y - action.target.y).powi(2))
+                            .sqrt();
+                            if off > 60.0 {
+                                log_info(
+                                    "mementomori",
+                                    format!(
+                                        "「{}」實際位置與估算相差 {off:.0}px，改用模板定位 ({:.0},{:.0})",
+                                        action.label_zh_tw, point.x, point.y
+                                    ),
+                                );
+                            }
+                            if action.skip_if_button_disabled {
+                                let probe = is_button_enabled(
+                                    &current.data,
+                                    current.width,
+                                    current.height,
+                                    rect,
+                                );
+                                if !probe.enabled {
+                                    stage_skipped_disabled += 1;
+                                    stage_notes
+                                        .push(format!("{}[按鈕置灰跳過]", action.label_zh_tw));
+                                    continue;
+                                }
+                            }
+                        }
+                        tap_point = point;
+                    }
+                }
+            }
+
             tap_seq += 1;
-            let jittered = bounded_human_jitter(action.target, tap_seq, cfg.jitter_radius_px);
+            let jittered = bounded_human_jitter(tap_point, tap_seq, cfg.jitter_radius_px);
             if let Some(zone) = profile.point_in_forbidden_zone(jittered) {
                 log_warn(
                     "mementomori",
@@ -1197,6 +1446,17 @@ where
                     ),
                 );
                 stage_notes.push(format!("{}[禁區攔截]", action.label_zh_tw));
+                continue;
+            }
+
+            if tap_ref_norm.is_some() && is_blind_tap(&action.anchor_key) {
+                // A battle loads and then animates for as long as it runs: wait a fixed time,
+                // take one frame as the new reference, and let the next step find the `跳過`.
+                driver.tap(jittered, Duration::from_millis(75)).await?;
+                stage_executed += 1;
+                total_executed_taps += 1;
+                tokio::time::sleep(Duration::from_millis(action.settle_ms)).await;
+                tap_ref_norm = Some(capture_norm_frame(driver).await?);
                 continue;
             }
 
@@ -1243,6 +1503,26 @@ where
                 total_executed_taps += 1;
                 tokio::time::sleep(Duration::from_millis(action.settle_ms)).await;
             }
+        }
+
+        if let Some(reason) = stage_gem_block {
+            // Not a malfunction: the game asked for gems and the guard said no. The dialog is
+            // closed, so the next stage (which starts with a nav-bar tap) can carry on.
+            stage_outcomes.push(MmStageOutcomeDto {
+                task_id: stage.task_id.as_str().to_owned(),
+                title_zh_tw: stage.title_zh_tw.clone(),
+                status: "BLOCKED_GEM_COST".into(),
+                planned_taps: stage.actions.len(),
+                executed_taps: stage_executed,
+                skipped_disabled_taps: stage_skipped_disabled,
+                blocked_diamond_guard_taps: stage_blocked_diamond,
+                red_dot_seen,
+                detail: format!(
+                    "已執行 {stage_executed}/{} 步後中止本階段：{reason}",
+                    stage.actions.len()
+                ),
+            });
+            continue;
         }
 
         if let Some(reason) = stage_failure {
@@ -2124,6 +2404,124 @@ mod tests {
         assert!(res.total_executed_taps > 0);
         assert_eq!(driver.recorded_inputs().len(), res.total_executed_taps);
         assert!(res.stages.iter().all(|s| s.status != "FAILED_NO_EFFECT"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RGBA of an embedded template PNG.
+    fn template_rgba(name: &str) -> RgbaFrame {
+        let bytes: &[u8] = match name {
+            "sweep" => include_bytes!("../assets/mm_templates/sweep.png") as &[u8],
+            "need" => include_bytes!("../assets/mm_templates/need.png") as &[u8],
+            "cancel" => include_bytes!("../assets/mm_templates/cancel.png") as &[u8],
+            other => panic!("no test bytes for {other}"),
+        };
+        core_hal::decode_png_bytes_to_rgba(bytes, 0).unwrap()
+    }
+
+    fn paste_template(frame: &mut RgbaFrame, name: &str, x: u32, y: u32) {
+        let t = template_rgba(name);
+        for ty in 0..t.height {
+            for tx in 0..t.width {
+                let s = ((ty * t.width + tx) * 4) as usize;
+                let d = (((y + ty) * frame.width + x + tx) * 4) as usize;
+                frame.data[d..d + 4].copy_from_slice(&t.data[s..s + 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn every_mapped_anchor_has_a_loaded_template_and_navigation_anchors_have_none() {
+        for key in [
+            "gift_claim_all",
+            "fountain_claim_all",
+            "friends_send_receive_all",
+            "missions_claim_all",
+            "guild_raid_sweep",
+            "tower_sweep",
+            "adventure_fast_battle_execute",
+            "arena_challenge_open",
+            "arena_battle_start",
+            "dialog_cancel",
+            "dialog_close",
+        ] {
+            let (tpl, _, _) = button_template_for(key).unwrap_or_else(|| panic!("{key} unmapped"));
+            assert!(
+                mm_template(tpl).is_some(),
+                "template `{tpl}` for `{key}` missing"
+            );
+        }
+        for key in [
+            "nav_lobby",
+            "lobby_gift_box",
+            "tower_floor_below",
+            "reward_dismiss_tap",
+        ] {
+            assert!(
+                button_template_for(key).is_none(),
+                "{key} must stay a fixed anchor"
+            );
+        }
+        assert!(is_blind_tap("arena_battle_start") && !is_blind_tap("tower_sweep"));
+    }
+
+    #[test]
+    fn button_is_located_where_it_really_is_and_skipped_when_absent() {
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        let action = tap_action("tower_sweep", false, true);
+        // The label sits ~60px left and ~10px below the estimated anchor centre (1638, 895).
+        let mut frame = RgbaFrame::solid(1920, 1080, [150, 148, 146, 255], 0);
+        paste_template(&mut frame, "sweep", 1520, 877);
+        match resolve_button(&action, &profile, &frame) {
+            LiveTarget::Tap { point, button } => {
+                assert!((point.x - 1580.0).abs() <= 2.0 && (point.y - 905.0).abs() <= 2.0);
+                assert!(button.is_some());
+            }
+            LiveTarget::Skip => panic!("a button on screen must be found"),
+        }
+        let empty = RgbaFrame::solid(1920, 1080, [150, 148, 146, 255], 0);
+        assert!(matches!(
+            resolve_button(&action, &profile, &empty),
+            LiveTarget::Skip
+        ));
+        // Anchors without a template keep their estimated centre.
+        let nav = tap_action("nav_lobby", true, false);
+        assert!(matches!(
+            resolve_button(&nav, &profile, &empty),
+            LiveTarget::Tap { button: None, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn paid_confirmation_dialog_is_cancelled_and_never_confirmed() {
+        // The game shows `需要 N` (N != 0) + 取消/確定 before anything costs gems. The run must
+        // press 取消 only, spend nothing, and carry on instead of failing.
+        let (ledger, dir) = temp_ledger("gem");
+        mark_calibrated(&ledger);
+        let mut frame = synthetic_mm_lobby_frame(false);
+        paste_template(&mut frame, "need", 628, 597); // label only: no `0` in the first-digit slot
+        paste_template(&mut frame, "cancel", 745, 794); // 取消 centred at (805, 822)
+        let driver =
+            MockReplayDriver::from_frames("mock://mm-gem", "MM Gem", vec![frame], true).unwrap();
+        let res = run_mm_daily_harvest_checked(
+            &driver,
+            &live_params(vec!["gift_box_claim".into()]),
+            &ledger,
+            None,
+            |_, _| {},
+            true,
+        )
+        .await
+        .expect("a gem dialog is blocked, not a failure");
+        assert_eq!(res.stages[0].status, "BLOCKED_GEM_COST");
+        assert_eq!(res.diamond_guard_blocks, 1);
+        let taps = driver.recorded_inputs();
+        assert_eq!(taps.len(), 1, "only 取消 may be tapped: {taps:?}");
+        match &taps[0] {
+            core_hal::RecordedInput::Tap { logical, .. } => {
+                assert!((logical.x - 805.0).abs() <= 8.0 && (logical.y - 822.0).abs() <= 8.0);
+            }
+            other => panic!("unexpected input {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

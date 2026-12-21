@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 pub const GAME_ID: &str = "game-mementomori";
 pub const ANDROID_PACKAGE_ID: &str = "jp.boi.mementomori.android";
-pub const ANCHOR_PROFILE_SCHEMA_VERSION: u32 = 2;
+pub const ANCHOR_PROFILE_SCHEMA_VERSION: u32 = 3;
 
 /// Hard-blocked rectangular region that automated daily harvest must NEVER tap.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -346,15 +346,15 @@ impl MmAnchorProfile {
         // Lobby utility buttons (calibrated on real 01_lobby.png)
         anchors.insert(
             "lobby_missions".into(),
-            LogicalRect::new(1600.0, 10.0, 95.0, 75.0),
+            LogicalRect::new(1808.0, 807.0, 110.0, 110.0),
         );
         anchors.insert(
             "lobby_gift_box".into(),
-            LogicalRect::new(1530.0, 815.0, 115.0, 115.0),
+            LogicalRect::new(1427.0, 807.0, 110.0, 110.0),
         );
         anchors.insert(
             "lobby_friends".into(),
-            LogicalRect::new(1780.0, 815.0, 115.0, 115.0),
+            LogicalRect::new(1688.0, 807.0, 110.0, 110.0),
         );
         anchors.insert(
             "lobby_vip_free".into(),
@@ -364,7 +364,7 @@ impl MmAnchorProfile {
         // Common modal & navigation buttons (calibrated on 03_fast_battle / 04_gift_box / 10_missions)
         anchors.insert(
             "back_button".into(),
-            LogicalRect::new(24.0, 14.0, 140.0, 58.0),
+            LogicalRect::new(12.0, 10.0, 80.0, 70.0),
         );
         anchors.insert(
             "modal_close".into(),
@@ -399,7 +399,7 @@ impl MmAnchorProfile {
         );
         anchors.insert(
             "adventure_fast_battle_open".into(),
-            LogicalRect::new(1864.0, 835.0, 54.0, 115.0),
+            LogicalRect::new(1790.0, 850.0, 70.0, 70.0),
         );
         anchors.insert(
             "adventure_fast_battle_execute".into(),
@@ -435,7 +435,7 @@ impl MmAnchorProfile {
         );
         anchors.insert(
             "guild_raid_sweep".into(),
-            LogicalRect::new(1410.0, 858.0, 238.0, 76.0),
+            LogicalRect::new(1285.0, 858.0, 230.0, 76.0),
         );
         anchors.insert(
             "guild_raid_price_roi".into(),
@@ -469,11 +469,11 @@ impl MmAnchorProfile {
         );
         anchors.insert(
             "trials_battle_league".into(),
-            LogicalRect::new(910.0, 595.0, 270.0, 70.0),
+            LogicalRect::new(900.0, 590.0, 205.0, 55.0),
         );
         anchors.insert(
             "arena_challenge_open".into(),
-            LogicalRect::new(1508.0, 855.0, 260.0, 80.0),
+            LogicalRect::new(1540.0, 805.0, 200.0, 78.0),
         );
         anchors.insert(
             "arena_opponent_bottom".into(),
@@ -481,11 +481,33 @@ impl MmAnchorProfile {
         );
         anchors.insert(
             "arena_battle_skip".into(),
-            LogicalRect::new(1775.0, 45.0, 120.0, 72.0),
+            LogicalRect::new(1570.0, 955.0, 156.0, 92.0),
         );
         anchors.insert(
             "arena_price_roi".into(),
             LogicalRect::new(1490.0, 728.0, 200.0, 62.0),
+        );
+        // Added from live screenshots (2026-12-21): dialog buttons, tower floor selection and the
+        // arena battle flow (挑戰 -> 戰鬥開始 -> 跳過 -> 結算).
+        anchors.insert(
+            "dialog_cancel".into(),
+            LogicalRect::new(745.0, 794.0, 120.0, 56.0),
+        );
+        anchors.insert(
+            "dialog_close".into(),
+            LogicalRect::new(899.0, 932.0, 120.0, 56.0),
+        );
+        anchors.insert(
+            "tower_enter_card".into(),
+            LogicalRect::new(800.0, 300.0, 320.0, 350.0),
+        );
+        anchors.insert(
+            "tower_floor_below".into(),
+            LogicalRect::new(180.0, 660.0, 210.0, 115.0),
+        );
+        anchors.insert(
+            "arena_battle_start".into(),
+            LogicalRect::new(1538.0, 934.0, 200.0, 56.0),
         );
 
         let forbidden_zones = vec![
@@ -497,17 +519,22 @@ impl MmAnchorProfile {
             MmForbiddenZone {
                 id: "paid_shop_button".into(),
                 label: "主頁・商城（付費商店禁區，嚴禁誤觸）".into(),
-                rect: LogicalRect::new(1415.0, 822.0, 92.0, 104.0),
+                rect: LogicalRect::new(1281.0, 807.0, 110.0, 110.0),
             },
             MmForbiddenZone {
                 id: "diamond_topup".into(),
                 label: "左上鑽石儲值加號（嚴禁誤觸）".into(),
-                rect: LogicalRect::new(265.0, 102.0, 295.0, 68.0),
+                rect: LogicalRect::new(600.0, 110.0, 100.0, 62.0),
+            },
+            MmForbiddenZone {
+                id: "diamond_topup_subpage".into(),
+                label: "子頁右上鑽石儲值加號（嚴禁誤觸）".into(),
+                rect: LogicalRect::new(1650.0, 8.0, 100.0, 62.0),
             },
             MmForbiddenZone {
                 id: "paid_packs_bundle".into(),
                 label: "左上精選組合禮包（付費禁區，嚴禁誤觸）".into(),
-                rect: LogicalRect::new(10.0, 170.0, 160.0, 135.0),
+                rect: LogicalRect::new(140.0, 175.0, 135.0, 135.0),
             },
         ];
 
@@ -518,7 +545,7 @@ impl MmAnchorProfile {
             world_id: None,
             calibrated: false,
             calibration_note:
-                "已依實機 MuMu 12 (1920x1080 繁中) 10 張截圖校準主頁/冒險/高速戰鬥/禮物/好友/公會/討伐/試煉/祈願之泉/任務錨點與 4 大禁區；建議先執行截屏疊圖複核後點「標記已標定」。"
+                "已依實機 MuMu 12 (1920x1080 繁中) 逐頁截圖校準主頁/冒險/高速戰鬥/禮物/好友/公會/討伐/試煉/祈願之泉/無窮之塔/古競技場/任務錨點與 5 大禁區（2026-12-21）；建議先執行截屏疊圖複核後點「標記已標定」。"
                     .into(),
             anchors,
             forbidden_zones,
