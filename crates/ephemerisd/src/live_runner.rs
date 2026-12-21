@@ -2665,9 +2665,8 @@ where
     }
 
     let mut page_idx = 0u32;
-    let mut filter_precheck_pending = !container_known_empty
-        && !params.apply_in_game_filter
-        && !params.single_page;
+    let mut filter_precheck_pending =
+        !container_known_empty && !params.apply_in_game_filter && !params.single_page;
     let mut filter_dismiss_retries = 0u32;
     let mut loading_wait_retries = 0u32;
     while !container_known_empty && page_idx < effective_max_pages {
