@@ -72,6 +72,17 @@ const PT_FILTER_KIND_EXP: LogicalPoint = LogicalPoint::new(960.0, 674.0);
 const PT_FILTER_KIND_FOU: LogicalPoint = LogicalPoint::new(1278.0, 674.0);
 const PT_FILTER_CANCEL: LogicalPoint = LogicalPoint::new(1229.0, 951.0);
 const PT_FILTER_CONFIRM: LogicalPoint = LogicalPoint::new(1581.0, 951.0);
+/// `回到初始设定` (reset to defaults) button at the left end of the `筛选设定` modal's bottom bar
+/// (calibrated on the 2026-12-15 `filter_debug` frames; the bar is `回到初始设定 · 全选 · 取消 · 决定`).
+const PT_FILTER_RESET: LogicalPoint = LogicalPoint::new(337.0, 953.0);
+/// Normalized-1080p x positions (at `PT_FILTER_OPEN.y`) of two interior probe patches on the
+/// hexagonal `筛选` button, clear of its centered caption.
+const FILTER_BUTTON_PROBE_XS: [f32; 2] = [1410.0, 1510.0];
+/// Max attempts of the pre-scan filter reset (open dialog → 回到初始设定 → 决定 → re-sample).
+const MAX_FILTER_RESET_ATTEMPTS: u32 = 2;
+/// A full-list stage (`inventory` 礼装/纹章, no in-game filter, no page cap) that returns fewer than
+/// this fraction of the header's `current / capacity` count is refused instead of committed.
+const MIN_FULL_LIST_HEADER_RATIO: f32 = 0.85;
 /// Max content-drag rounds used to bring the `种类` row of the `筛选设定` modal into view
 /// (the longest list, measured 2026-12-15, needs 8 rounds from the top).
 const MAX_FILTER_SCROLL_ROUNDS: u32 = 12;
@@ -563,6 +574,237 @@ fn sample_filter_button_state(
         None
     };
     (state, (r, g, b))
+}
+
+/// Mean RGB of the `(2*half_w+1) x (2*half_h+1)` patch centered on `(cx, cy)` of a normalized
+/// frame; `None` when no pixel of the patch is readable.
+fn mean_rgb_patch(
+    frame: &RgbaFrame,
+    cx: f32,
+    cy: f32,
+    half_w: u32,
+    half_h: u32,
+) -> Option<(i32, i32, i32)> {
+    let cx = cx.round().max(0.0) as u32;
+    let cy = cy.round().max(0.0) as u32;
+    let mut r_sum = 0i64;
+    let mut g_sum = 0i64;
+    let mut b_sum = 0i64;
+    let mut cnt = 0i64;
+    for y in cy.saturating_sub(half_h)..=cy.saturating_add(half_h) {
+        for x in cx.saturating_sub(half_w)..=cx.saturating_add(half_w) {
+            if let Some(px) = frame.pixel(x, y) {
+                r_sum += px[0] as i64;
+                g_sum += px[1] as i64;
+                b_sum += px[2] as i64;
+                cnt += 1;
+            }
+        }
+    }
+    if cnt == 0 {
+        return None;
+    }
+    Some((
+        (r_sum / cnt) as i32,
+        (g_sum / cnt) as i32,
+        (b_sum / cnt) as i32,
+    ))
+}
+
+/// Reads the state of the `筛选` button on a normalized-1080p warehouse frame: `Some(true)` when it
+/// is the orange "filter in effect" button, `Some(false)` when it is the plain blue one, and `None`
+/// when the probe patches match neither (dialog open, different screen, unexpected theme).
+///
+/// Calibrated on live frames (2026-12-21 / 2026-12-16): orange patches measure `≈(228,126,22)` /
+/// `(220,94,7)`, blue ones `≈(21,94,185)` / `(8,69,167)`; both probe patches must agree.
+pub(crate) fn detect_filter_button_active(frame: &RgbaFrame) -> Option<bool> {
+    let mut active = 0usize;
+    let mut inactive = 0usize;
+    for x in FILTER_BUTTON_PROBE_XS {
+        let (r, _g, b) = mean_rgb_patch(frame, x, PT_FILTER_OPEN.y, 12, 8)?;
+        if r > 170 && b < 110 && r - b > 100 {
+            active += 1;
+        } else if b > 130 && r < 80 && b - r > 70 {
+            inactive += 1;
+        }
+    }
+    if active == FILTER_BUTTON_PROBE_XS.len() {
+        Some(true)
+    } else if inactive == FILTER_BUTTON_PROBE_XS.len() {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Fault-tolerant pre-scan check: an in-game `筛选` left over from an earlier session or run
+/// silently truncates the list (12-18 / 12-21 field runs scanned 429 / 369 of 841 craft essences
+/// with the button lit orange), so every unfiltered stage verifies the button first.
+///
+/// - Blue (no filter) or unreadable: returns `Ok` (unreadable is logged, never blocks a scan).
+/// - Orange and `allow_reset`: opens the dialog, taps `回到初始设定` then `决定`, and re-samples
+///   until the button is blue. Still orange after [`MAX_FILTER_RESET_ATTEMPTS`] fails the stage
+///   (fail-closed: nothing is scanned or written to the ledger).
+/// - Orange and `!allow_reset` (user drives the UI manually): warns only.
+async fn ensure_in_game_filter_cleared<F>(
+    driver: &dyn DeviceDriver,
+    wait_for_settle: bool,
+    allow_reset: bool,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+    on_progress: &mut F,
+) -> Result<()>
+where
+    F: FnMut(String, u8),
+{
+    let is_cancelled = || cancel_rx.is_some_and(|rx| *rx.borrow());
+    let tap_hold = Duration::from_millis(60);
+    let capture_norm = || async {
+        let frame = driver.capture_rgba_frame().await?;
+        let cal = ViewportCalibrator::calibrate_frame(&frame)?;
+        let norm = ViewportCalibrator::normalize_frame_to_1080p(&frame, &cal.transform)?;
+        Ok::<RgbaFrame, anyhow::Error>(norm)
+    };
+
+    let init = capture_norm().await?;
+    let init_state = detect_fgo_screen_state(&init.data, init.width, init.height);
+    if !matches!(
+        init_state,
+        FgoUiScreenState::Inventory { .. } | FgoUiScreenState::SecondArchive { .. }
+    ) {
+        // Navigation / screen guards own this case; nothing to probe here.
+        return Ok(());
+    }
+    match detect_filter_button_active(&init) {
+        Some(false) => {
+            log_info("filter", "前置检查：「筛选」按钮为未激活（蓝色），无需复位");
+            return Ok(());
+        }
+        None => {
+            log_warn(
+                "filter",
+                "前置检查：无法判定「筛选」按钮状态（采样色不在已知橙/蓝范围），跳过复位；若扫描数量明显少于页头容量，请手动检查筛选条件",
+            );
+            return Ok(());
+        }
+        Some(true) => {}
+    }
+    if !allow_reset {
+        log_warn(
+            "filter",
+            "前置检查：「筛选」按钮为橙色（游戏内筛选生效中），本次未自动复位，扫描结果可能不完整",
+        );
+        return Ok(());
+    }
+    log_warn(
+        "filter",
+        "前置检查：「筛选」按钮为橙色（游戏内筛选生效中），先恢复初始设定再盘点",
+    );
+    on_progress("filter:检测到游戏内筛选，正在恢复初始设定".to_owned(), 3);
+
+    let max_polls = if wait_for_settle { 11u32 } else { 1u32 };
+    for attempt in 0..MAX_FILTER_RESET_ATTEMPTS {
+        if is_cancelled() {
+            anyhow::bail!("filter reset cancelled by stop/panic-stop");
+        }
+        log_info(
+            "filter",
+            format!(
+                "复位筛选：点击「筛选」({:.0}, {:.0}) 打开弹窗 (尝试 {}/{})",
+                PT_FILTER_OPEN.x,
+                PT_FILTER_OPEN.y,
+                attempt + 1,
+                MAX_FILTER_RESET_ATTEMPTS
+            ),
+        );
+        driver.tap(PT_FILTER_OPEN, tap_hold).await?;
+        let mut opened = false;
+        for _ in 0..max_polls {
+            if is_cancelled() {
+                anyhow::bail!("filter reset cancelled by stop/panic-stop");
+            }
+            if wait_for_settle {
+                tokio::time::sleep(Duration::from_millis(220)).await;
+            }
+            let probe = capture_norm().await?;
+            if matches!(
+                detect_fgo_screen_state(&probe.data, probe.width, probe.height),
+                FgoUiScreenState::FilterDialog
+            ) {
+                opened = true;
+                if wait_for_settle {
+                    tokio::time::sleep(Duration::from_millis(220)).await;
+                }
+                break;
+            }
+        }
+        if !opened {
+            log_warn("filter", "复位筛选：等待 2.4s 后仍未检测到筛选弹窗");
+            continue;
+        }
+
+        log_info(
+            "filter",
+            format!(
+                "复位筛选：点击「回到初始设定」({:.0}, {:.0}) 后点击「决定」({:.0}, {:.0})",
+                PT_FILTER_RESET.x, PT_FILTER_RESET.y, PT_FILTER_CONFIRM.x, PT_FILTER_CONFIRM.y
+            ),
+        );
+        driver.tap(PT_FILTER_RESET, tap_hold).await?;
+        if wait_for_settle {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+        }
+        driver.tap(PT_FILTER_CONFIRM, tap_hold).await?;
+
+        let mut closed = false;
+        for _ in 0..max_polls {
+            if wait_for_settle {
+                tokio::time::sleep(Duration::from_millis(220)).await;
+            }
+            let probe = capture_norm().await?;
+            if !matches!(
+                detect_fgo_screen_state(&probe.data, probe.width, probe.height),
+                FgoUiScreenState::FilterDialog
+            ) {
+                closed = true;
+                break;
+            }
+        }
+        if !closed {
+            log_warn(
+                "filter",
+                "复位筛选：点击「决定」后弹窗仍未关闭，改点「取消」收起后重试",
+            );
+            driver.tap(PT_FILTER_CANCEL, tap_hold).await?;
+            if wait_for_settle {
+                tokio::time::sleep(Duration::from_millis(450)).await;
+            }
+            continue;
+        }
+
+        // The list reloads after the dialog closes; let it settle before re-sampling the button.
+        if wait_for_settle {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
+        let after = capture_norm().await?;
+        match detect_filter_button_active(&after) {
+            Some(false) => {
+                log_info("filter", "复位筛选：「筛选」按钮已恢复蓝色，继续盘点");
+                return Ok(());
+            }
+            other => {
+                log_warn(
+                    "filter",
+                    format!("复位筛选：复位后「筛选」按钮仍不是未激活状态 ({other:?})"),
+                );
+            }
+        }
+    }
+
+    log_error(
+        "filter",
+        "多次尝试后仍无法清除游戏内筛选；中止本阶段（未扫描、未写入账本）。请手动在游戏中清除筛选后重试",
+    );
+    anyhow::bail!("in-game filter is active and could not be reset before the scan")
 }
 
 /// Detects empty trailing dark-blue background slots on the final partially-filled row of an FGO CN
@@ -2329,14 +2571,15 @@ where
     log_info(
         "scan",
         format!(
-            "开始仓库盘点: device={} container={} category={} single_page={} auto_nav={} filter={} skip_materials={}",
+            "开始仓库盘点: device={} container={} category={} single_page={} auto_nav={} filter={} skip_materials={} transport={}",
             params.device_uri,
             params.container_id,
             params.asset_category,
             params.single_page,
             params.auto_navigate,
             params.apply_in_game_filter,
-            params.skip_materials
+            params.skip_materials,
+            transport
         ),
     );
     let mut ai_budget = if wait_for_settle {
@@ -2387,6 +2630,20 @@ where
             ledger.data_root(),
             &mut ai_budget,
             wait_for_settle,
+            cancel_rx.as_ref(),
+            &mut on_progress,
+        )
+        .await?;
+    }
+
+    // 2b. Fault-tolerant pre-check: stages that expect the FULL list (no in-game filter requested)
+    // must not run under a leftover `筛选` condition, which silently truncates the list.
+    // Automation owns the UI only when it navigated there itself; a manually driven scan just warns.
+    if !container_known_empty && !params.apply_in_game_filter && !params.single_page {
+        ensure_in_game_filter_cleared(
+            driver,
+            wait_for_settle,
+            params.auto_navigate,
             cancel_rx.as_ref(),
             &mut on_progress,
         )
@@ -2744,7 +3001,7 @@ where
         log_debug(
             "scan",
             format!(
-                "第 {} 页: {}x{} 命中={} 未知={} 锁定={} 进度={}% thumb={:?} vp_diff={:.3} 耗时={}ms",
+                "第 {} 页: {}x{} 命中={} 未知={} 锁定={} 进度={}% thumb={:?} vp_diff={:.3} 耗时={}ms 截图={}ms",
                 page_idx + 1,
                 analyzed.cols,
                 analyzed.rows,
@@ -2754,7 +3011,8 @@ where
                 scroll_pct_display,
                 curr_thumb_y,
                 last_vp_diff,
-                analyzed.vision_ms
+                analyzed.vision_ms,
+                capture_ms
             ),
         );
         let curr_norm = analyzed.norm_frame;
@@ -2875,7 +3133,43 @@ where
     }
     let now_ms = now_epoch_ms();
 
-    // Ensure account profile exists before committing snapshot (foreign key integrity)
+    // Completeness guard: a full-list stage that returns far fewer items than the header's
+    // `current / capacity` count was truncated (leftover in-game filter, swallowed swipes, early
+    // end-of-list). Refuse to commit it so a partial snapshot never replaces a good one.
+    // Servant lists are exempt (the header also counts EXP/Fou materials), as are page-capped and
+    // single-page scans and the 灵基保管室 (its header counts slots, not listed cards).
+    let full_list_expected = params.container_id == "inventory"
+        && matches!(
+            params.asset_category.as_str(),
+            "craft_essence" | "command_code"
+        )
+        && !params.apply_in_game_filter
+        && !params.single_page
+        && params.max_pages == 0;
+    if full_list_expected {
+        if let Some(header_count) = header_current_count.filter(|c| *c >= 20) {
+            let min_expected = (header_count as f32 * MIN_FULL_LIST_HEADER_RATIO).floor() as usize;
+            if flat_cells.len() < min_expected {
+                log_error(
+                    "scan",
+                    format!(
+                        "盘点结果不完整: container={} category={} 页头容量 {header_count} 件，仅识别到 {} 件（< {:.0}%），已拒绝写入账本；请检查游戏内筛选条件或重试",
+                        params.container_id,
+                        params.asset_category,
+                        flat_cells.len(),
+                        MIN_FULL_LIST_HEADER_RATIO * 100.0
+                    ),
+                );
+                on_progress("scan:incomplete_refused".to_owned(), 95);
+                anyhow::bail!(
+                    "scan incomplete: recognised {} of {header_count} items in the header ({}/{}); snapshot not committed",
+                    flat_cells.len(),
+                    params.container_id,
+                    params.asset_category
+                );
+            }
+        }
+    }
     ensure_account_profile(
         ledger,
         &params.account_profile_id,
@@ -3770,6 +4064,65 @@ mod tests {
             }
         }
         frame
+    }
+
+    /// Synthetic normalized-1080p warehouse frame whose `筛选` button patches are painted `rgb`
+    /// (two probe patches at `FILTER_BUTTON_PROBE_XS`, `PT_FILTER_OPEN.y`).
+    fn make_filter_button_frame(rgb: [u8; 3]) -> RgbaFrame {
+        let mut frame = RgbaFrame::solid(1920, 1080, [18, 22, 34, 255], 0);
+        for x in FILTER_BUTTON_PROBE_XS {
+            draw_rect(
+                &mut frame,
+                LogicalRect::new(x - 20.0, PT_FILTER_OPEN.y - 20.0, 40.0, 40.0),
+                [rgb[0], rgb[1], rgb[2], 255],
+                40,
+            );
+        }
+        frame
+    }
+
+    #[test]
+    fn filter_button_probe_reads_orange_as_active_and_blue_as_inactive() {
+        // Live-calibrated patch colours (2026-12-21 orange / 2026-12-16 blue reference frames).
+        assert_eq!(
+            detect_filter_button_active(&make_filter_button_frame([228, 126, 22])),
+            Some(true)
+        );
+        assert_eq!(
+            detect_filter_button_active(&make_filter_button_frame([220, 94, 7])),
+            Some(true)
+        );
+        assert_eq!(
+            detect_filter_button_active(&make_filter_button_frame([21, 94, 185])),
+            Some(false)
+        );
+        assert_eq!(
+            detect_filter_button_active(&make_filter_button_frame([8, 69, 167])),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn filter_button_probe_reports_unknown_when_unreadable_or_mixed() {
+        // Backdrop only (no button under the probes, e.g. a dialog covering the screen).
+        assert_eq!(
+            detect_filter_button_active(&RgbaFrame::solid(1920, 1080, [18, 22, 34, 255], 0)),
+            None
+        );
+        // Exactly one probe patch orange and the other one blue -> inconsistent, not a verdict.
+        let mut frame = make_filter_button_frame([228, 126, 22]);
+        draw_rect(
+            &mut frame,
+            LogicalRect::new(
+                FILTER_BUTTON_PROBE_XS[1] - 20.0,
+                PT_FILTER_OPEN.y - 20.0,
+                40.0,
+                40.0,
+            ),
+            [21, 94, 185, 255],
+            40,
+        );
+        assert_eq!(detect_filter_button_active(&frame), None);
     }
 
     #[tokio::test]
