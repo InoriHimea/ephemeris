@@ -26,6 +26,10 @@ use crate::notify::{
     dispatch_notification, load_notify_config, notify_config_path, save_notify_config,
     NotificationMessage, NotifyConfig, NotifySeverity,
 };
+use crate::pcr_runner::{
+    get_pcr_anchor_profile_dto, inspect_pcr_device_or_image, reset_pcr_anchor_profile,
+    run_live_pcr_daily_harvest, save_pcr_anchor_profile_dto, set_single_pcr_anchor,
+};
 use crate::runtime_log::{log_error, log_info, log_warn, RuntimeLogHub};
 use crate::script_runner::{
     delete_script, list_scripts, load_script, run_task_script, save_script_json,
@@ -55,7 +59,8 @@ use core_ipc::{
     LedgerUpdateRetentionParams, LogsExportParams, LogsRecentParams, ManagedProcessInfo,
     MmAnchorProfileSaveParams, MmAnchorSetParams, MmDailyHarvestParams, MmInspectParams,
     NotifyConfigDto, NotifyTestParams, NotifyTestResult, PanicStopAllParams, PanicStopAllResult,
-    PanicStopEvent, PluginGetConfigParams, PluginSaveConfigParams, PreviewSubscribeParams,
+    PanicStopEvent, PcrAnchorProfileSaveParams, PcrAnchorSetParams, PcrDailyHarvestParams,
+    PcrInspectParams, PluginGetConfigParams, PluginSaveConfigParams, PreviewSubscribeParams,
     ProcessListResult, ProcessStopAllParams, ProcessStopAllResult, RpcNotification, RpcRequest,
     RpcResponse, ScriptIdParams, ScriptRunParams, ScriptSaveParams, ScriptValidateParams,
     SessionIdParams, SessionStartParams, SessionState, SessionSummary, ToolkitActionParams,
@@ -1767,6 +1772,56 @@ async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse 
             },
             Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
         },
+        "pcr.inspect" => match serde_json::from_value::<PcrInspectParams>(req.params) {
+            Ok(p) => match inspect_pcr_device_or_image(&p, state.ledger.data_root()).await {
+                Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null)),
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                }
+            },
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "pcr.get_anchors" => match get_pcr_anchor_profile_dto(state.ledger.data_root()) {
+            Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null)),
+            Err(err) => RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None),
+        },
+        "pcr.save_anchors" => {
+            match serde_json::from_value::<PcrAnchorProfileSaveParams>(req.params) {
+                Ok(p) => match save_pcr_anchor_profile_dto(state.ledger.data_root(), &p) {
+                    Ok(res) => {
+                        RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                    }
+                    Err(err) => {
+                        RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                    }
+                },
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None)
+                }
+            }
+        }
+        "pcr.set_anchor" => match serde_json::from_value::<PcrAnchorSetParams>(req.params) {
+            Ok(p) => match set_single_pcr_anchor(state.ledger.data_root(), &p) {
+                Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null)),
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                }
+            },
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "pcr.reset_anchors" => match reset_pcr_anchor_profile(state.ledger.data_root()) {
+            Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null)),
+            Err(err) => RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None),
+        },
+        "pcr.daily_harvest" => match serde_json::from_value::<PcrDailyHarvestParams>(req.params) {
+            Ok(p) => match run_live_pcr_daily_harvest(&p, &state.ledger, None, |_, _| {}).await {
+                Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null)),
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                }
+            },
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
         "toolkit.list_presets" => {
             let presets = list_toolkit_presets();
             RpcResponse::ok(id, serde_json::to_value(presets).unwrap_or(Value::Null))
@@ -2094,6 +2149,57 @@ async fn execute_cron_schedule(
                 Err(err) => {
                     had_error = true;
                     stage_notes.push(format!("mm_harvest=err({err})"));
+                }
+            }
+        } else if step_name == "pcr-daily-routine" {
+            let Some(ref dev_uri) = resolved_device else {
+                had_error = true;
+                stage_notes.push("pcr_harvest=skipped(no_online_device)".to_owned());
+                continue;
+            };
+            let pcr_saved = profile
+                .as_ref()
+                .and_then(|p| p.plugin_configs_json.get("pcr-daily-routine"));
+            let pcr_params = PcrDailyHarvestParams {
+                account_profile_id: sched.account_profile_id.clone(),
+                device_uri: dev_uri.clone(),
+                tasks: pcr_saved
+                    .and_then(|v| v.get("tasks"))
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                dry_run: pcr_saved
+                    .and_then(|v| v.get("dry_run"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                only_when_red_dot_present: pcr_saved
+                    .and_then(|v| v.get("only_when_red_dot_present"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                allow_uncalibrated_live: false,
+                step_delay_ms: pcr_saved
+                    .and_then(|v| v.get("step_delay_ms"))
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n.clamp(450, 5_000))
+                    .unwrap_or(950),
+            };
+            match run_live_pcr_daily_harvest(&pcr_params, &state.ledger, None, |_, _| {}).await {
+                Ok(res) => {
+                    stage_notes.push(format!(
+                        "pcr_harvest=ok(stages={}/{},taps={}/{})",
+                        res.completed_stages,
+                        res.total_stages,
+                        res.total_executed_taps,
+                        res.total_planned_taps
+                    ));
+                }
+                Err(err) => {
+                    had_error = true;
+                    stage_notes.push(format!("pcr_harvest=err({err})"));
                 }
             }
         } else if step_name == "fgo-present-box" {

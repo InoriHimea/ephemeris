@@ -15,11 +15,13 @@ use core_ipc::{
     IpcClient, IpcEndpoint, LedgerDuplicateStatsParams, LedgerDuplicateStatsResult,
     MmAnchorProfileResult, MmAnchorProfileSaveParams, MmAnchorSetParams, MmDailyHarvestParams,
     MmDailyHarvestResult, MmInspectParams, MmInspectResult, NotifyTestParams, NotifyTestResult,
-    PanicStopAllParams, PanicStopAllResult, PluginTaskSpec, ProcessListResult,
-    ProcessStopAllParams, ProcessStopAllResult, RpcRequest, ScriptListResult, ScriptRunParams,
-    ScriptRunResult, ScriptSaveParams, ScriptSummaryDto, ScriptValidateParams,
-    ScriptValidateResult, SessionIdParams, SessionStartParams, SessionSummary, ToolkitActionParams,
-    ToolkitActionResult, ToolkitDeviceParams, ToolkitEnvStatusResult, ToolkitInstallPackageParams,
+    PanicStopAllParams, PanicStopAllResult, PcrAnchorProfileResult, PcrAnchorProfileSaveParams,
+    PcrAnchorSetParams, PcrDailyHarvestParams, PcrDailyHarvestResult, PcrInspectParams,
+    PcrInspectResult, PluginTaskSpec, ProcessListResult, ProcessStopAllParams,
+    ProcessStopAllResult, RpcRequest, ScriptListResult, ScriptRunParams, ScriptRunResult,
+    ScriptSaveParams, ScriptSummaryDto, ScriptValidateParams, ScriptValidateResult,
+    SessionIdParams, SessionStartParams, SessionSummary, ToolkitActionParams, ToolkitActionResult,
+    ToolkitDeviceParams, ToolkitEnvStatusResult, ToolkitInstallPackageParams,
     ToolkitInstallPresetParams, ToolkitInstallResult, ToolkitPresetDto, ToolkitProxyParams,
     ToolkitProxyTestResult, VisionInspectParams, VisionInspectResult,
 };
@@ -95,6 +97,9 @@ enum Commands {
         /// Crop & normalize the output PNG to canonical 1920x1080 16:9 viewport.
         #[arg(long, default_value_t = false)]
         normalize_1080p: bool,
+        /// Optional game display hint (`fgo` / `mm` / `pcr`) for multi-display MuMu 12 virtual-screen routing.
+        #[arg(long)]
+        game: Option<String>,
     },
     /// Run core-vision grid segmentation, ROI state detection, and .ephpack matching on a live device or PNG.
     Inspect {
@@ -253,6 +258,11 @@ enum Commands {
     Mm {
         #[command(subcommand)]
         action: MmAction,
+    },
+    /// Princess Connect! Re:Dive TW (So-net zh-TW) inspection, anchor calibration, and zero-jewel daily harvest.
+    Pcr {
+        #[command(subcommand)]
+        action: PcrAction,
     },
     /// Android / MuMu 12 environment toolkit: GMS check, one-click preset/APK/XAPK installer, proxy & app launcher.
     Toolkit {
@@ -449,6 +459,68 @@ enum MmAnchorsAction {
         uncalibrated: bool,
     },
     /// Reset `mm_anchors.json` to default 1920x1080 Global zh-TW template.
+    Reset,
+}
+
+#[derive(Debug, Subcommand)]
+enum PcrAction {
+    /// Capture/inspect a Princess Connect! Re:Dive TW 16:9 frame for red dots, screen state, and overlay PNG.
+    Inspect {
+        #[arg(long)]
+        device: Option<String>,
+        #[arg(long)]
+        image: Option<String>,
+        #[arg(long)]
+        out_overlay: Option<String>,
+    },
+    /// Run Princess Connect! Re:Dive TW daily harvest (defaults to safe Dry-Run; pass `--live` to click).
+    Harvest {
+        #[arg(long, default_value = "acc-main")]
+        account: String,
+        #[arg(long, default_value = "mumu12://0")]
+        device: String,
+        /// Optional subset of tasks (e.g. `--task guildhouse_collect --task grotto_sweep`).
+        #[arg(long = "task")]
+        tasks: Vec<String>,
+        /// Execute real guarded clicks (default: Dry-Run zero clicks).
+        #[arg(long, default_value_t = false)]
+        live: bool,
+        /// Only run stages whose entry anchor currently shows a red notification badge.
+        #[arg(long, default_value_t = false)]
+        red_dot_only: bool,
+        /// Explicitly allow live clicks even when `pcr_tw_anchors.json` has `calibrated=false`.
+        #[arg(long, default_value_t = false)]
+        allow_uncalibrated: bool,
+        #[arg(long, default_value_t = 950)]
+        delay_ms: u64,
+    },
+    /// Inspect, adjust, mark calibrated, or reset `~/.ephemeris/pcr_tw_anchors.json`.
+    Anchors {
+        #[command(subcommand)]
+        action: PcrAnchorsAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PcrAnchorsAction {
+    /// Print current PCR TW 1920x1080 anchor profile & calibration status.
+    Show,
+    /// Update one named anchor rectangle in `pcr_tw_anchors.json`.
+    Set {
+        key: String,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        #[arg(long)]
+        calibrated: Option<bool>,
+    },
+    /// Mark `pcr_tw_anchors.json` as calibrated (or uncalibrated with `--uncalibrated`).
+    MarkCalibrated {
+        #[arg(long, default_value_t = false)]
+        uncalibrated: bool,
+    },
+    /// Reset `pcr_tw_anchors.json` to default 1920x1080 TW template.
     Reset,
 }
 
@@ -808,6 +880,7 @@ async fn main() -> anyhow::Result<()> {
             device,
             out,
             normalize_1080p,
+            game,
         } => {
             let res: DeviceCaptureResult = client
                 .call(
@@ -816,6 +889,7 @@ async fn main() -> anyhow::Result<()> {
                         device_uri: device,
                         output_path: out,
                         normalize_1080p,
+                        game_hint: game,
                     },
                 )
                 .await?;
@@ -1628,6 +1702,186 @@ async fn main() -> anyhow::Result<()> {
                         client.call("mm.reset_anchors", &json!({})).await?;
                     println!(
                         "Reset MementoMori anchors -> {} (calibrated={})",
+                        res.config_path, res.calibrated
+                    );
+                }
+            },
+        },
+        Commands::Pcr { action } => match action {
+            PcrAction::Inspect {
+                device,
+                image,
+                out_overlay,
+            } => {
+                let res: PcrInspectResult = client
+                    .call(
+                        "pcr.inspect",
+                        &PcrInspectParams {
+                            device_uri: device,
+                            image_path: image,
+                            output_overlay_path: out_overlay,
+                        },
+                    )
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!(
+                        "PCR TW Inspect [{}] {}x{} | screen={} ({}) | bottom_nav={} | modal_dark={} | calibrated={} | {}ms",
+                        res.transport,
+                        res.physical_width,
+                        res.physical_height,
+                        res.screen_state,
+                        res.screen_label_zh_tw,
+                        res.bottom_nav_visible,
+                        res.modal_backdrop_dark,
+                        res.anchors_calibrated,
+                        res.elapsed_ms
+                    );
+                    println!(
+                        "Active Red Dots ({}): {}",
+                        res.active_red_dot_keys.len(),
+                        if res.active_red_dot_keys.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            res.active_red_dot_keys.join(", ")
+                        }
+                    );
+                    if let Some(p) = &res.overlay_output_path {
+                        println!("Overlay PNG: {p}");
+                    }
+                }
+            }
+            PcrAction::Harvest {
+                account,
+                device,
+                tasks,
+                live,
+                red_dot_only,
+                allow_uncalibrated,
+                delay_ms,
+            } => {
+                let res: PcrDailyHarvestResult = client
+                    .call(
+                        "pcr.daily_harvest",
+                        &PcrDailyHarvestParams {
+                            account_profile_id: AccountProfileId::new(account),
+                            device_uri: device,
+                            tasks,
+                            dry_run: !live,
+                            only_when_red_dot_present: red_dot_only,
+                            allow_uncalibrated_live: allow_uncalibrated,
+                            step_delay_ms: delay_ms,
+                        },
+                    )
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!(
+                        "PCR TW Daily Harvest [mode={} | region={}/{} | calibrated={} | screen={}]",
+                        if res.dry_run { "DRY-RUN" } else { "LIVE" },
+                        res.server_region,
+                        res.locale,
+                        res.anchors_calibrated,
+                        res.initial_screen_label_zh_tw
+                    );
+                    println!(
+                        "Stages: {}/{} completed ({} skipped) | Taps: {}/{} | Jewel Guard Blocks: {} | {}ms",
+                        res.completed_stages,
+                        res.total_stages,
+                        res.skipped_stages,
+                        res.total_executed_taps,
+                        res.total_planned_taps,
+                        res.jewel_guard_blocks,
+                        res.elapsed_ms
+                    );
+                    for st in &res.stages {
+                        println!(
+                            "  - [{}] {} (taps {}/{}, jewel_blocked={}, disabled_skipped={}) :: {}",
+                            st.status,
+                            st.title_zh_tw,
+                            st.executed_taps,
+                            st.planned_taps,
+                            st.blocked_jewel_guard_taps,
+                            st.skipped_disabled_taps,
+                            st.detail
+                        );
+                    }
+                    if let Some(p) = &res.before_overlay_path {
+                        println!("Before Overlay PNG: {p}");
+                    }
+                    if let Some(p) = &res.after_screenshot_path {
+                        println!("After Screenshot PNG: {p}");
+                    }
+                }
+            }
+            PcrAction::Anchors { action } => match action {
+                PcrAnchorsAction::Show => {
+                    let res: PcrAnchorProfileResult =
+                        client.call("pcr.get_anchors", &json!({})).await?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!(
+                            "PCR TW Anchors: {} | {}/{} | server={} | calibrated={} | anchors={} | forbidden_zones={}",
+                            res.config_path,
+                            res.server_region,
+                            res.locale,
+                            res.server_name.as_deref().unwrap_or("-"),
+                            res.calibrated,
+                            res.anchor_count,
+                            res.forbidden_zone_count
+                        );
+                        println!("{}", serde_json::to_string_pretty(&res.profile_json)?);
+                    }
+                }
+                PcrAnchorsAction::Set {
+                    key,
+                    x,
+                    y,
+                    width,
+                    height,
+                    calibrated,
+                } => {
+                    let res: PcrAnchorProfileResult = client
+                        .call(
+                            "pcr.set_anchor",
+                            &PcrAnchorSetParams {
+                                key,
+                                x,
+                                y,
+                                width,
+                                height,
+                                mark_calibrated: calibrated,
+                            },
+                        )
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                PcrAnchorsAction::MarkCalibrated { uncalibrated } => {
+                    let cur: PcrAnchorProfileResult =
+                        client.call("pcr.get_anchors", &json!({})).await?;
+                    let mut prof = cur.profile_json;
+                    if let Some(obj) = prof.as_object_mut() {
+                        obj.insert("calibrated".into(), Value::Bool(!uncalibrated));
+                    }
+                    let res: PcrAnchorProfileResult = client
+                        .call(
+                            "pcr.save_anchors",
+                            &PcrAnchorProfileSaveParams { profile_json: prof },
+                        )
+                        .await?;
+                    println!(
+                        "PCR TW anchors calibrated={} ({})",
+                        res.calibrated, res.config_path
+                    );
+                }
+                PcrAnchorsAction::Reset => {
+                    let res: PcrAnchorProfileResult =
+                        client.call("pcr.reset_anchors", &json!({})).await?;
+                    println!(
+                        "Reset PCR TW anchors -> {} (calibrated={})",
                         res.config_path, res.calibrated
                     );
                 }

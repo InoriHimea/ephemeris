@@ -12,6 +12,7 @@ pub mod lock_audit;
 pub mod mm_runner;
 pub mod mm_templates;
 pub mod notify;
+pub mod pcr_runner;
 pub mod runtime_log;
 pub mod script_runner;
 pub mod server;

@@ -60,6 +60,8 @@ jobs:
           Copy-Item target/release/fgo-cn-asset-builder.exe dist/windows-x64/
           Copy-Item tools/verify-live-fgo.ps1 dist/windows-x64/
           Copy-Item tools/capture-mm-calib.ps1 dist/windows-x64/
+          Copy-Item tools/capture-game-calib.ps1 dist/windows-x64/
+          Copy-Item tools/coord-picker.html dist/windows-x64/
           Copy-Item LICENSE dist/windows-x64/
           Copy-Item docs/user-guide.md dist/windows-x64/docs/
           Copy-Item docs/plugin-dev-guide.md dist/windows-x64/docs/

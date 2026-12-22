@@ -1,0 +1,18 @@
+[package]
+name = "pcr-daily-routine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "MIT OR Apache-2.0"
+description = "Princess Connect! Re:Dive TW Tier-1 daily harvest routine planner with Zero-Jewel-Spend & forbidden-zone safety guardrails"
+
+[lints]
+workspace = true
+
+[dependencies]
+ephemeris-plugin-sdk.workspace = true
+game-pcr-tw.workspace = true
+serde.workspace = true
+serde_json.workspace = true

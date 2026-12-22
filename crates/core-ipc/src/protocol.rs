@@ -364,6 +364,9 @@ pub struct DeviceCaptureParams {
     pub output_path: String,
     #[serde(default)]
     pub normalize_1080p: bool,
+    /// Optional game display hint (`fgo` / `mm` / `pcr`) for multi-display MuMu 12 virtual-screen binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1530,6 +1533,153 @@ pub struct MmDailyHarvestResult {
     pub audit_log_id: Option<i64>,
     pub elapsed_ms: u64,
     pub stages: Vec<MmStageOutcomeDto>,
+}
+
+// ============================================================================
+// Princess Connect! Re:Dive TW (`game-pcr-tw` / `pcr-daily-routine`)
+// ============================================================================
+
+fn default_pcr_account_id() -> AccountProfileId {
+    AccountProfileId::new("acc-main")
+}
+fn default_pcr_delay_ms() -> u64 {
+    950
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PcrInspectParams {
+    #[serde(default)]
+    pub device_uri: Option<String>,
+    #[serde(default)]
+    pub image_path: Option<String>,
+    #[serde(default)]
+    pub output_overlay_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PcrAnchorProbeDto {
+    pub key: String,
+    pub label_zh_tw: String,
+    pub group: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub red_dot_present: bool,
+    pub red_dot_ratio: f32,
+    pub button_enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PcrInspectResult {
+    pub source: String,
+    pub transport: String,
+    pub physical_width: u32,
+    pub physical_height: u32,
+    pub screen_state: String,
+    pub screen_label_zh_tw: String,
+    pub bottom_nav_visible: bool,
+    pub modal_backdrop_dark: bool,
+    pub anchors_calibrated: bool,
+    pub active_red_dot_keys: Vec<String>,
+    pub anchor_probes: Vec<PcrAnchorProbeDto>,
+    pub overlays: Vec<RoiOverlayBox>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_image_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_output_path: Option<String>,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PcrAnchorProfileResult {
+    pub config_path: String,
+    pub profile_json: serde_json::Value,
+    pub calibrated: bool,
+    pub server_region: String,
+    pub locale: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+    pub anchor_count: usize,
+    pub forbidden_zone_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PcrAnchorProfileSaveParams {
+    /// Full `PcrAnchorProfile` JSON object to validate & persist.
+    pub profile_json: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PcrAnchorSetParams {
+    pub key: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub mark_calibrated: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PcrDailyHarvestParams {
+    #[serde(default = "default_pcr_account_id")]
+    pub account_profile_id: AccountProfileId,
+    pub device_uri: String,
+    /// Task IDs (e.g. `guildhouse_collect`, `grotto_sweep`, ...); empty = all 8 Tier-1 tasks.
+    #[serde(default)]
+    pub tasks: Vec<String>,
+    /// Default `true`: trial-run preview only, zero clicks sent.
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+    /// When `true`, skips tasks whose entry anchor has no detected red dot.
+    #[serde(default)]
+    pub only_when_red_dot_present: bool,
+    /// Explicit override to allow live taps even when `pcr_tw_anchors.json` is uncalibrated.
+    #[serde(default)]
+    pub allow_uncalibrated_live: bool,
+    #[serde(default = "default_pcr_delay_ms")]
+    pub step_delay_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PcrStageOutcomeDto {
+    pub task_id: String,
+    pub title_zh_tw: String,
+    pub status: String,
+    pub planned_taps: usize,
+    pub executed_taps: usize,
+    pub skipped_disabled_taps: usize,
+    pub blocked_jewel_guard_taps: usize,
+    pub red_dot_seen: Option<bool>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PcrDailyHarvestResult {
+    pub account_profile_id: AccountProfileId,
+    pub game_id: String,
+    pub device_uri: String,
+    pub server_region: String,
+    pub locale: String,
+    pub dry_run: bool,
+    pub anchors_calibrated: bool,
+    pub initial_screen_state: String,
+    pub initial_screen_label_zh_tw: String,
+    pub total_stages: usize,
+    pub completed_stages: usize,
+    pub skipped_stages: usize,
+    pub total_planned_taps: usize,
+    pub total_executed_taps: usize,
+    pub jewel_guard_blocks: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_overlay_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_screenshot_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_log_id: Option<i64>,
+    pub elapsed_ms: u64,
+    pub stages: Vec<PcrStageOutcomeDto>,
 }
 
 // ============================================================================

@@ -3,7 +3,7 @@
 //! Uses `external_renderer_ipc.dll` (`nemu_ipc`) shared-memory capture (`< 8ms`)
 //! and background touch injection on Windows; gracefully reports unavailable on Linux.
 
-use crate::app_display::{resolve_app_display, AppDisplayHint, AppDisplayTarget};
+use crate::app_display::{resolve_app_display_candidates, AppDisplayHint, AppDisplayTarget};
 use crate::driver::{
     DeviceDriver, DeviceEnumerator, DeviceInfo, DriverCapabilities, DriverKind, HalError,
     PolylineDragOptions, RgbaFrame, SwipeOptions,
@@ -141,63 +141,63 @@ impl MuMu12Driver {
             Ok(s) => s,
             Err(e) => return (self, AppDisplayBinding::Failed(e.to_string())),
         };
-        let target = match resolve_app_display(&serial, hint).await {
-            Ok(Some(t)) => t,
-            Ok(None) => return (self, AppDisplayBinding::MainDisplay),
+        let candidates = match resolve_app_display_candidates(&serial, hint).await {
+            Ok(list) if list.is_empty() => return (self, AppDisplayBinding::MainDisplay),
+            Ok(list) => list,
             Err(e) => return (self, AppDisplayBinding::Failed(e.to_string())),
         };
-        // Preferred capture channel: a `nemu_ipc` session on the app's display. Measured on
-        // MuMu 12: `nemu_capture_display` ~15 ms/frame versus `adb screencap -d` 1.2-3.3 s.
-        // The nemu `display_id` is the same numbering as the Android logical display id, but not
-        // every display is served by nemu, so the session is validated with a real capture.
-        // Driver state is only changed once a working channel is confirmed, so every `Failed`
-        // return leaves the driver exactly as it was (display 0).
-        let nemu = open_nemu_session_for_display(&self.config, target.display_id)
-            .filter(|session| session.capture_rgba().is_ok())
-            .and_then(|session| {
-                ViewportCalibrator::from_resolution(PhysicalSize::new(
-                    session.width,
-                    session.height,
-                ))
-                .ok()
-                .map(|(viewport, _)| (session, viewport))
-            });
-        if let Some((session, viewport)) = nemu {
-            self.viewport = viewport;
-            self.commit_app_display(target.clone(), Some(session));
-            return (self, AppDisplayBinding::Bound(target));
-        }
-        // Fallback: capture the display over ADB; probe once so a dead display is reported now
-        // instead of on every frame.
-        let frame = match crate::android_direct::AndroidDirectDriver::adb_screencap_rgba_display(
-            None,
-            &serial,
-            Some(target.physical_id),
-        )
-        .await
-        {
-            Ok(f) => f,
-            Err(e) => {
-                return (
-                    self,
-                    AppDisplayBinding::Failed(format!(
-                        "capture of display {} failed: {e}",
-                        target.display_id
-                    )),
-                );
-            }
-        };
-        match ViewportCalibrator::from_resolution(PhysicalSize::new(frame.width, frame.height)) {
-            Ok((viewport, _)) => self.viewport = viewport,
-            Err(e) => {
-                return (
-                    self,
-                    AppDisplayBinding::Failed(format!("viewport calibration failed: {e}")),
-                )
+        // Preferred capture channel: a live `nemu_ipc` session across all matching displays in
+        // priority order. On MuMu 12 an app can leave a stale ghost display (where nemu returns
+        // error code 4) alongside the live display (e.g. MementoMori on display 3 vs 5); probing
+        // all candidates ensures the live nemu-backed display wins over a dead ghost display.
+        for target in &candidates {
+            let nemu = open_nemu_session_for_display(&self.config, target.display_id)
+                .filter(|session| session.capture_rgba().is_ok())
+                .and_then(|session| {
+                    ViewportCalibrator::from_resolution(PhysicalSize::new(
+                        session.width,
+                        session.height,
+                    ))
+                    .ok()
+                    .map(|(viewport, _)| (session, viewport))
+                });
+            if let Some((session, viewport)) = nemu {
+                self.viewport = viewport;
+                self.commit_app_display(target.clone(), Some(session));
+                return (self, AppDisplayBinding::Bound(target.clone()));
             }
         }
-        self.commit_app_display(target.clone(), None);
-        (self, AppDisplayBinding::Bound(target))
+        // Fallback: capture over ADB across candidates in priority order.
+        let mut last_err = String::new();
+        for target in &candidates {
+            match crate::android_direct::AndroidDirectDriver::adb_screencap_rgba_display(
+                None,
+                &serial,
+                Some(target.physical_id),
+            )
+            .await
+            {
+                Ok(frame) => {
+                    match ViewportCalibrator::from_resolution(PhysicalSize::new(
+                        frame.width,
+                        frame.height,
+                    )) {
+                        Ok((viewport, _)) => {
+                            self.viewport = viewport;
+                            self.commit_app_display(target.clone(), None);
+                            return (self, AppDisplayBinding::Bound(target.clone()));
+                        }
+                        Err(e) => {
+                            last_err = format!("viewport calibration failed: {e}");
+                        }
+                    }
+                }
+                Err(e) => {
+                    last_err = format!("capture of display {} failed: {e}", target.display_id);
+                }
+            }
+        }
+        (self, AppDisplayBinding::Failed(last_err))
     }
 
     /// Switches the driver to `target`: ADB input with `-d`, and capture through `session` (a

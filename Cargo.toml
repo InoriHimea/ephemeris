@@ -20,12 +20,14 @@ members = [
     "plugins/fgo-lottery-farmer",
     "plugins/game-mementomori",
     "plugins/mm-daily-routine",
+    "plugins/game-pcr-tw",
+    "plugins/pcr-daily-routine",
     "tools/fgo-cn-asset-builder",
     "examples/sample-plugin",
 ]
 
 [workspace.package]
-version = "1.0.0-rc.51"
+version = "1.0.0-rc.52"
 edition = "2021"
 rust-version = "1.97"
 authors = ["Ephemeris Contributors"]
@@ -47,6 +49,8 @@ fgo-fp-gacha = { path = "plugins/fgo-fp-gacha" }
 fgo-lottery-farmer = { path = "plugins/fgo-lottery-farmer" }
 game-mementomori = { path = "plugins/game-mementomori" }
 mm-daily-routine = { path = "plugins/mm-daily-routine" }
+game-pcr-tw = { path = "plugins/game-pcr-tw" }
+pcr-daily-routine = { path = "plugins/pcr-daily-routine" }
 
 anyhow = "1"
 async-trait = "0.1"

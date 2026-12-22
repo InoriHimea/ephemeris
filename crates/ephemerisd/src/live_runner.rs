@@ -9,8 +9,8 @@ use crate::ai_assistant::{
 use crate::runtime_log::{log_debug, log_error, log_info, log_warn};
 use anyhow::{Context, Result};
 use core_hal::{
-    decode_png_to_rgba, encode_rgba_to_png, open_live_driver, DeviceDriver, RgbaFrame,
-    SwipeOptions, ViewportCalibrator, ViewportLayout,
+    decode_png_to_rgba, encode_rgba_to_png, open_live_driver, open_live_driver_for, AppDisplayHint,
+    DeviceDriver, RgbaFrame, SwipeOptions, ViewportCalibrator, ViewportLayout,
 };
 use core_ipc::{
     DeviceCaptureParams, DeviceCaptureResult, DeviceScrollTopParams, DeviceScrollTopResult,
@@ -420,7 +420,20 @@ fn layout_label(layout: ViewportLayout) -> &'static str {
 
 /// Captures a single live frame from `device_uri` and writes it to `output_path` as PNG.
 pub async fn capture_device_to_png(params: &DeviceCaptureParams) -> Result<DeviceCaptureResult> {
-    let opened = open_live_driver(&params.device_uri).await?;
+    let opened = match params
+        .game_hint
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("mm" | "mementomori" | "game-mementomori") => {
+            open_live_driver_for(&params.device_uri, &AppDisplayHint::MEMENTO_MORI).await?
+        }
+        Some("pcr" | "pcr-tw" | "princessconnect" | "game-pcr-tw") => {
+            open_live_driver_for(&params.device_uri, &AppDisplayHint::PCR_TW).await?
+        }
+        _ => open_live_driver(&params.device_uri).await?,
+    };
     let t0 = Instant::now();
     let frame = opened.driver.capture_rgba_frame().await?;
     let capture_ms = t0.elapsed().as_millis() as u64;

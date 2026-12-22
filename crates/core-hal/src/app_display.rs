@@ -42,6 +42,11 @@ impl AppDisplayHint {
         label: "MementoMori",
         package_substrings: &["mementomori"],
     };
+    /// Princess Connect! Re:Dive TW (`tw.sonet.princessconnect`).
+    pub const PCR_TW: Self = Self {
+        label: "PrincessConnectTW",
+        package_substrings: &["tw.sonet.princessconnect", "princessconnect"],
+    };
 
     pub fn matches(&self, package: &str) -> bool {
         let lower = package.to_ascii_lowercase();
@@ -124,18 +129,47 @@ pub fn parse_display_physical_ids(dump: &str) -> HashMap<i32, u64> {
     map
 }
 
-/// Parses `mFocusedDisplayId=<N>` from `dumpsys activity activities`, if present.
+/// Parses `mTopFocusedDisplayId=<N>` or `mFocusedDisplayId=<N>` from `dumpsys activity activities`.
 pub fn parse_focused_display_id(dump: &str) -> Option<i32> {
-    for line in dump.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("mFocusedDisplayId=") {
-            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(id) = digits.parse::<i32>() {
-                return Some(id);
+    for prefix in ["mTopFocusedDisplayId=", "mFocusedDisplayId="] {
+        for line in dump.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix(prefix) {
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(id) = digits.parse::<i32>() {
+                    return Some(id);
+                }
             }
         }
     }
     None
+}
+
+/// Returns all displays whose foreground package matches `hint`, ordered by priority:
+/// 1. display `0` (main screen) wins exclusively when present;
+/// 2. otherwise the currently focused display (`focused_display_id`) comes first if it hosts `hint`;
+/// 3. remaining matching displays follow in ascending display id order.
+pub fn pick_display_candidates_for_hint(
+    tops: &[(i32, String)],
+    hint: &AppDisplayHint,
+    focused_display_id: Option<i32>,
+) -> Vec<(i32, String)> {
+    let mut matches: Vec<(i32, String)> = tops
+        .iter()
+        .filter(|(_, pkg)| hint.matches(pkg))
+        .cloned()
+        .collect();
+    if let Some(main) = matches.iter().find(|(id, _)| *id == 0).cloned() {
+        return vec![main];
+    }
+    matches.sort_by_key(|(id, _)| *id);
+    if let Some(fid) = focused_display_id {
+        if let Some(pos) = matches.iter().position(|(id, _)| *id == fid) {
+            let focused = matches.remove(pos);
+            matches.insert(0, focused);
+        }
+    }
+    matches
 }
 
 /// Picks the display whose foreground package matches `hint`, preferring display `0` when the
@@ -147,49 +181,37 @@ pub fn pick_display_for_hint(
     pick_display_for_hint_with_focus(tops, hint, None)
 }
 
-/// Picks the display whose foreground package matches `hint`:
-/// 1. display `0` (main screen) always wins if present;
-/// 2. otherwise the currently focused display (`focused_display_id`) wins if it hosts `hint`
-///    (disambiguating multiple virtual displays running the same game on MuMu 12);
-/// 3. otherwise the smallest matching display id wins.
+/// Picks the top-priority display whose foreground package matches `hint`.
 pub fn pick_display_for_hint_with_focus(
     tops: &[(i32, String)],
     hint: &AppDisplayHint,
     focused_display_id: Option<i32>,
 ) -> Option<(i32, String)> {
-    let matches: Vec<&(i32, String)> = tops.iter().filter(|(_, pkg)| hint.matches(pkg)).collect();
-    if let Some(main) = matches.iter().find(|(id, _)| *id == 0) {
-        return Some((*main).clone());
-    }
-    if let Some(fid) = focused_display_id {
-        if let Some(focused) = matches.iter().find(|(id, _)| *id == fid) {
-            return Some((*focused).clone());
-        }
-    }
-    matches.into_iter().min_by_key(|(id, _)| *id).cloned()
+    pick_display_candidates_for_hint(tops, hint, focused_display_id)
+        .into_iter()
+        .next()
 }
 
-/// Resolves the non-default virtual display that hosts the app described by `hint`.
+/// Resolves all non-default virtual displays hosting `hint`, ordered by priority (focused first).
 ///
-/// - `Ok(None)`: the app is on the main display (or not running / override disables it), so the
-///   regular display-0 path is correct.
-/// - `Ok(Some(target))`: capture and input must be redirected to that display.
-/// - `Err(_)`: the app is on another display but it could not be mapped to a physical display.
-pub async fn resolve_app_display(
+/// Returns `Ok(vec![])` when the app is on the main display `0`, not running, or override disables
+/// redirection. Returning all candidates allows `MuMu12Driver::bind_app_display` to prefer a live
+/// `nemu_ipc`-backed display over a stale/ghost virtual display for the same package.
+pub async fn resolve_app_display_candidates(
     serial: &str,
     hint: &AppDisplayHint,
-) -> Result<Option<AppDisplayTarget>, HalError> {
+) -> Result<Vec<AppDisplayTarget>, HalError> {
     let forced = std::env::var(DISPLAY_OVERRIDE_ENV)
         .ok()
         .map(|v| v.trim().to_ascii_lowercase());
     let forced_id = match forced.as_deref() {
-        Some("off") | Some("0") => return Ok(None),
+        Some("off") | Some("0") => return Ok(Vec::new()),
         Some(v) => v.parse::<i32>().ok().filter(|n| *n > 0),
         None => None,
     };
 
-    let (display_id, package) = if let Some(id) = forced_id {
-        (id, format!("(forced by {DISPLAY_OVERRIDE_ENV})"))
+    let candidates: Vec<(i32, String)> = if let Some(id) = forced_id {
+        vec![(id, format!("(forced by {DISPLAY_OVERRIDE_ENV})"))]
     } else {
         let activities = run_adb_command(
             None,
@@ -198,11 +220,12 @@ pub async fn resolve_app_display(
         )
         .await?;
         let focused = parse_focused_display_id(&activities);
-        match pick_display_for_hint_with_focus(&parse_resumed_packages(&activities), hint, focused)
-        {
-            Some((0, _)) | None => return Ok(None),
-            Some(found) => found,
+        let picked =
+            pick_display_candidates_for_hint(&parse_resumed_packages(&activities), hint, focused);
+        if picked.is_empty() || picked.first().is_some_and(|(id, _)| *id == 0) {
+            return Ok(Vec::new());
         }
+        picked
     };
 
     let display_dump = run_adb_command(
@@ -211,20 +234,36 @@ pub async fn resolve_app_display(
         Duration::from_secs(15),
     )
     .await?;
-    let physical_id = parse_display_physical_ids(&display_dump)
-        .get(&display_id)
-        .copied()
-        .ok_or_else(|| {
-            HalError::DriverUnavailable(format!(
-                "{} runs on Android display {display_id} but it has no physical display id in `dumpsys display`",
-                hint.label
-            ))
-        })?;
-    Ok(Some(AppDisplayTarget {
-        display_id,
-        physical_id,
-        package,
-    }))
+    let phys_map = parse_display_physical_ids(&display_dump);
+    let mut resolved = Vec::new();
+    for (display_id, package) in &candidates {
+        if let Some(&physical_id) = phys_map.get(display_id) {
+            resolved.push(AppDisplayTarget {
+                display_id: *display_id,
+                physical_id,
+                package: package.clone(),
+            });
+        }
+    }
+    if resolved.is_empty() {
+        let first_id = candidates[0].0;
+        return Err(HalError::DriverUnavailable(format!(
+            "{} runs on Android display {first_id} but it has no physical display id in `dumpsys display`",
+            hint.label
+        )));
+    }
+    Ok(resolved)
+}
+
+/// Resolves the highest-priority non-default virtual display that hosts the app described by `hint`.
+pub async fn resolve_app_display(
+    serial: &str,
+    hint: &AppDisplayHint,
+) -> Result<Option<AppDisplayTarget>, HalError> {
+    Ok(resolve_app_display_candidates(serial, hint)
+        .await?
+        .into_iter()
+        .next())
 }
 
 #[cfg(test)]
@@ -328,6 +367,17 @@ Display Power Controllers: size=4
         ];
         assert_eq!(parse_focused_display_id(ACTIVITIES), Some(3));
         assert_eq!(
+            parse_focused_display_id("  mTopFocusedDisplayId=5\n  mFocusedDisplayId=3\n"),
+            Some(5)
+        );
+        assert_eq!(
+            pick_display_candidates_for_hint(&tops, &AppDisplayHint::MEMENTO_MORI, Some(5))
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            vec![5, 3]
+        );
+        assert_eq!(
             pick_display_for_hint_with_focus(&tops, &AppDisplayHint::MEMENTO_MORI, Some(5))
                 .map(|(id, _)| id),
             Some(5)
@@ -337,6 +387,15 @@ Display Power Controllers: size=4
             pick_display_for_hint_with_focus(&tops, &AppDisplayHint::MEMENTO_MORI, Some(2))
                 .map(|(id, _)| id),
             Some(3)
+        );
+        // Princess Connect! Re:Dive TW package matches PCR_TW hint
+        let pcr_tops = vec![
+            (0, "app.lawnchair".to_owned()),
+            (4, "tw.sonet.princessconnect".to_owned()),
+        ];
+        assert_eq!(
+            pick_display_for_hint(&pcr_tops, &AppDisplayHint::PCR_TW).map(|(id, _)| id),
+            Some(4)
         );
     }
 }

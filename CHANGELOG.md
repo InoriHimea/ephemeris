@@ -4,6 +4,26 @@
 
 ---
 
+## [v1.0.0-rc.52] - 2026-12-22
+
+新增《超異域公主連結☆Re:Dive（台服 So-net）》基础插件与跨游戏可视化坐标捕获工具，并加固 MuMu 12 同游戏多虚拟屏活体 `nemu_ipc` 探测。
+
+### Added
+- **公主連結 Re:Dive 台服基础插件（`game-pcr-tw` / `pcr-daily-routine` / `ephemerisd::pcr_runner` / `core-ipc` / `ephemeris-cli`）**：
+  - `game-pcr-tw`（`tw.sonet.princessconnect`，`MIT OR Apache-2.0`）：预设台服 `1920x1080` 16:9 锚点模板（`~/.ephemeris/pcr_tw_anchors.json`，默认 `calibrated = false`）、4 大硬禁区（底栏「轉蛋」、顶栏「寶石儲值 +」、「寶石回復體力 +」、「寶石購買瑪那 +」）、只读视觉诊断 `inspect_pcr_frame` 与 BFS 界面导航图。
+  - `pcr-daily-routine`：8 阶段零花宝石日常规划（公會小屋全部收取、戰隊點讚領體力、探索經驗/瑪那掃蕩、聖跡/神殿調查掃蕩、地下城一鍵跳過、雙競技場時間報酬、每日任務、禮物箱），硬锁 `allow_jewel_spend = false` 并挂载宝石防误触守卫。
+  - 完整打通 `AppDisplayHint::PCR_TW`、`pcr.*` 6 个 RPC 接口、`pcr-daily-routine` Cron 调度与 `ephemeris-cli pcr inspect / harvest / anchors {show, set, mark-calibrated, reset}` 子命令（含前置登入/公告弹窗自动清理与 8 轮 Fail-Closed 中止）。
+- **跨游戏可视化坐标捕获与更新工具（`tools/coord-picker.html`、`tools/capture-game-calib.ps1`、`device.capture --game`）**：
+  - 单文件离线 HTML5 坐标捕获工具：支持多图拖入与 `Ctrl+V` 贴图、任意 16:9 自动归一化 `1920x1080`、内置 PCR TW / MementoMori / 自定义模板、导入现有 `*_anchors.json` 增量更新、拖拽画框、像素放大镜（RGB/Luma/Sat）、禁区碰撞预警，以及一键导出 `*_anchors.json` / Diff / `ephemeris-cli` 批量命令 / Rust `LogicalRect`。
+  - 统一 Windows 抓图脚本 `capture-game-calib.ps1`（支持 `-Game pcr|mm|fgo|custom`），配合 `ephemeris-cli capture --game` 按虚拟屏自动抓 1080p 帧，并已打包进 Windows 发布 ZIP。
+
+### Fixed
+- **MuMu 12 同游戏多虚拟屏活体探测（`core-hal::app_display` / `MuMu12Driver::bind_app_display`）**：
+  - 同时解析 `mTopFocusedDisplayId=` 与 `mFocusedDisplayId=`，返回按优先级排序的全部候选虚拟屏列表。
+  - `bind_app_display` 优先在全部候选屏中探测活着的 `nemu_ipc` 会话，自动跳过 `nemu` 失活的幽灵残影屏（如旧 `display 3` 返回 `rc=4`），直接绑定活跃游戏窗口（如 `display 5`）。
+
+---
+
 ## [v1.0.0-rc.51] - 2026-12-22
 
 rc.50 第二轮实机（15:20）在第 2 阶段中止：礼物箱当日奖励已领完，置灰的「全部領取」被点两次（画面零变化）判失败，复原又把礼物箱右上角的「？」帮助按钮当成关闭键点开了「指南」页，好友阶段在这张已渲染的白页上按加载页规则干等 45 秒后成为第二个失败，触发「连续 2 阶段点击无效」中止（共 11 次点击）。本版把「无可领取」变成一等公民结果，并修好复原路径。
