@@ -675,7 +675,13 @@ fn locate_gold_button(
         let mut x = search.x;
         while x + w <= search.x + search.width {
             let rect = LogicalRect::new(x, y, w, h);
-            if is_gold_button_active(&frame.data, frame.width, frame.height, rect) {
+            // The window must be gold *and* so must its core (the middle 60%): a window that only
+            // straddles a dim button and a bright row background averages into gold-looking
+            // colours, but the core of such a window is still the dim button.
+            let core = LogicalRect::new(x + w * 0.2, y + h * 0.2, w * 0.6, h * 0.6);
+            if is_gold_button_active(&frame.data, frame.width, frame.height, rect)
+                && is_gold_button_active(&frame.data, frame.width, frame.height, core)
+            {
                 hits.push((x + w / 2.0, y + h / 2.0));
             }
             x += 30.0;
