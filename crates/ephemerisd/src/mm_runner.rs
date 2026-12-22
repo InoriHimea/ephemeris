@@ -44,7 +44,11 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 const MM_ANCHORS_FILENAME: &str = "mm_anchors.json";
-const MAX_PREFLIGHT_DISMISS_ATTEMPTS: usize = 8;
+const MAX_PREFLIGHT_DISMISS_ATTEMPTS: usize = 10;
+/// How many times the pre-flight presses the gold 「領取」 of an event sign-in popup. Several days can
+/// be claimable at once (the real page showed 「可領取」 on two days); the button greys out when
+/// nothing is left, so this only bounds a button that never greys out.
+const MAX_EVENT_SIGNIN_CLAIMS: usize = 3;
 
 /// Safely taps a single named anchor with bounded jitter and runtime forbidden-zone enforcement.
 #[allow(clippy::too_many_arguments)]
@@ -92,6 +96,9 @@ async fn tap_guarded_anchor(
 ///   taps `login_bonus_cancel` (`取消`) instead.
 /// - Never taps right-side purchase buttons on unknown/notice popups; cycles only safe dismiss
 ///   anchors (`reward_dismiss_tap`, `modal_close`, `login_bonus_cancel`).
+/// - On `EventSignInModal` (event sign-in popup such as 「佳節簽到獎勵」), presses the gold
+///   `event_signin_claim` while it is active and its rect holds no diamond icon, then closes the
+///   popup with the top-right X (`modal_close`) once the button is greyed out.
 /// - Fails closed after `MAX_PREFLIGHT_DISMISS_ATTEMPTS` if the bottom nav bar still does not appear.
 #[allow(clippy::too_many_arguments)]
 async fn clear_blocking_modals_before_hub<F>(
@@ -113,6 +120,7 @@ where
 {
     let is_cancelled = || cancel_rx.is_some_and(|rx| *rx.borrow());
     let mut attempted_login_claim = false;
+    let mut event_claim_attempts = 0usize;
 
     for attempt in 0..MAX_PREFLIGHT_DISMISS_ATTEMPTS {
         if cur_diag.bottom_nav_visible && !cur_diag.modal_backdrop_dark {
@@ -232,6 +240,84 @@ where
                     .await?;
                 }
             }
+            MmScreenState::EventSignInModal => {
+                // Event sign-in popup (e.g. 「佳節簽到獎勵」): gold 「領取」 bottom-right, X top-right.
+                // The 1000-diamond icon on this page is a reward and lies outside the claim rect.
+                let claim_rect = profile
+                    .anchors
+                    .get("event_signin_claim")
+                    .copied()
+                    .unwrap_or_else(|| LogicalRect::new(1525.0, 877.0, 260.0, 78.0));
+                let diamond = detect_diamond_icon_in_rect(
+                    &cur_norm.data,
+                    cur_norm.width,
+                    cur_norm.height,
+                    claim_rect,
+                );
+                if diamond.diamond_detected {
+                    *diamond_guard_blocks += 1;
+                    log_warn(
+                        "mementomori",
+                        format!(
+                            "零花鑽護欄攔截：活動簽到「領取」區檢出鑽石圖標 (pixels={}, ratio={:.3})，改點右上角 X 關閉彈窗",
+                            diamond.crystal_pixel_count, diamond.crystal_ratio
+                        ),
+                    );
+                    tap_guarded_anchor(
+                        driver,
+                        profile,
+                        "modal_close",
+                        "活動簽到・關閉（鑽石攔截回退）",
+                        cfg.jitter_radius_px,
+                        settle,
+                        tap_seq,
+                        total_executed_taps,
+                    )
+                    .await?;
+                } else if event_claim_attempts < MAX_EVENT_SIGNIN_CLAIMS
+                    && is_login_bonus_claim_active(
+                        &cur_norm.data,
+                        cur_norm.width,
+                        cur_norm.height,
+                        claim_rect,
+                    )
+                {
+                    event_claim_attempts += 1;
+                    log_info(
+                        "mementomori",
+                        format!(
+                            "前置清理：偵測到活動簽到彈窗且「領取」有效，點擊「領取」 ({event_claim_attempts}/{MAX_EVENT_SIGNIN_CLAIMS})"
+                        ),
+                    );
+                    tap_guarded_anchor(
+                        driver,
+                        profile,
+                        "event_signin_claim",
+                        "活動簽到・領取",
+                        cfg.jitter_radius_px,
+                        settle + 350,
+                        tap_seq,
+                        total_executed_taps,
+                    )
+                    .await?;
+                } else {
+                    log_info(
+                        "mementomori",
+                        "前置清理：活動簽到已領取或無可領取獎勵，點擊右上角 X 關閉",
+                    );
+                    tap_guarded_anchor(
+                        driver,
+                        profile,
+                        "modal_close",
+                        "活動簽到・關閉",
+                        cfg.jitter_radius_px,
+                        settle,
+                        tap_seq,
+                        total_executed_taps,
+                    )
+                    .await?;
+                }
+            }
             MmScreenState::RewardOrNoticePopup => {
                 let (key, label) = match attempt % 3 {
                     0 => ("reward_dismiss_tap", "關閉獎勵/公告彈窗"),
@@ -328,13 +414,22 @@ const MM_TAP_EFFECT_MIN_DIFF: f32 = 0.015;
 const MM_MAX_FAILED_STAGES: u32 = 2;
 /// Poll interval while waiting for a page to finish loading after a tap.
 const MM_SETTLE_POLL_MS: u64 = 300;
-/// Longest a single tap may wait for its page to load before the step is declared failed.
-const MM_SETTLE_MAX_MS: u64 = 20_000;
+/// Longest a single tap may wait for its page to load before the step is declared failed. The real
+/// run (rc.49) met a tower page still blank after 21s while the others took 4-14s.
+const MM_SETTLE_MAX_MS: u64 = 45_000;
 /// A page that is no longer the `Loading` screen but keeps animating (Live2D lobby, clouds) never
 /// reaches "two near-identical polls"; once it has been loaded this long it counts as settled.
 const MM_ANIMATED_PAGE_SETTLE_MS: u64 = 2_500;
 /// How long to wait for the arena battle's `跳過` button to appear after `戰鬥開始`.
 const MM_BATTLE_SKIP_WAIT_MS: u64 = 90_000;
+/// How long a button located by label is waited for before its step is skipped as "not on screen".
+/// A page can look settled while its server-filled panel (the guild raid's `掃蕩`, a claim list) is
+/// still empty; a button that is really absent (used up, not offered today) costs this much per step.
+/// Unit tests wait a token amount so they do not sleep for seconds.
+const MM_BUTTON_WAIT_MS: u64 = if cfg!(test) { 120 } else { 6_000 };
+const MM_BUTTON_POLL_MS: u64 = if cfg!(test) { 20 } else { 1_000 };
+/// Evidence screenshots of "button not found" skips saved per run.
+const MM_MAX_SKIP_EVIDENCE: usize = 8;
 /// Whole-frame changed-pixel ratio between two consecutive polls below which the page is "stable".
 const MM_SETTLE_STABLE_DIFF: f32 = 0.01;
 /// A frame whose content band is at least this bright (median luma) and this flat is the game's
@@ -546,6 +641,41 @@ fn resolve_button(
             }
         }
         None => LiveTarget::Skip,
+    }
+}
+
+/// [`resolve_button`] that keeps looking for up to `max_wait_ms` when the button is not found on
+/// `first`. Returns the target plus the newest frame when one was captured while waiting (the
+/// caller must adopt it as its reference frame). `max_wait_ms == 0` (or a button that needs no
+/// template) never captures.
+async fn resolve_button_waiting(
+    driver: &dyn DeviceDriver,
+    action: &MmTapAction,
+    profile: &MmAnchorProfile,
+    first: &RgbaFrame,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+    max_wait_ms: u64,
+) -> Result<(LiveTarget, Option<RgbaFrame>)> {
+    let target = resolve_button(action, profile, first);
+    if max_wait_ms == 0 || !matches!(target, LiveTarget::Skip) {
+        return Ok((target, None));
+    }
+    let t0 = Instant::now();
+    let mut newest: Option<RgbaFrame> = None;
+    loop {
+        if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+            anyhow::bail!("等待按鈕出現時收到急停信號");
+        }
+        if t0.elapsed().as_millis() as u64 >= max_wait_ms {
+            return Ok((LiveTarget::Skip, newest));
+        }
+        tokio::time::sleep(Duration::from_millis(MM_BUTTON_POLL_MS)).await;
+        let frame = capture_norm_frame(driver).await?;
+        let target = resolve_button(action, profile, &frame);
+        if !matches!(target, LiveTarget::Skip) {
+            return Ok((target, Some(frame)));
+        }
+        newest = Some(frame);
     }
 }
 
@@ -1119,6 +1249,7 @@ where
     };
     let mut failed_stage_streak = 0u32;
     let mut evidence_failures = 0usize;
+    let mut skip_evidence = 0usize;
 
     let debug_dir = data_root.join("mm_debug");
     let _ = std::fs::create_dir_all(&debug_dir);
@@ -1367,6 +1498,10 @@ where
                         );
                         if !probe.enabled {
                             stage_skipped_disabled += 1;
+                            log_info(
+                                "mementomori",
+                                format!("「{}」的按鈕呈置灰狀態，跳過此步", action.label_zh_tw),
+                            );
                             stage_notes.push(format!("{}[按鈕置灰跳過]", action.label_zh_tw));
                             continue;
                         }
@@ -1389,13 +1524,41 @@ where
                         continue;
                     }
                 }
-            } else if let Some(current) = tap_ref_norm.as_ref() {
-                match resolve_button(action, &profile, current) {
+            } else if let Some(frame_now) = tap_ref_norm.clone() {
+                // The button may simply not have appeared yet (server-filled panel): look for it
+                // for a few seconds before deciding the step has nothing to press. `取消` of the
+                // fast-battle dialog is expected to be absent, so it is checked once.
+                let wait_ms = if action.anchor_key == "dialog_cancel" {
+                    0
+                } else {
+                    MM_BUTTON_WAIT_MS
+                };
+                let (found, newer) = resolve_button_waiting(
+                    driver, action, &profile, &frame_now, cancel_rx, wait_ms,
+                )
+                .await?;
+                let current = match newer {
+                    Some(frame) => {
+                        tap_ref_norm = Some(frame.clone());
+                        frame
+                    }
+                    None => frame_now,
+                };
+                match found {
                     LiveTarget::Skip => {
+                        let mut evidence_note = String::new();
+                        if wait_ms > 0 && skip_evidence < MM_MAX_SKIP_EVIDENCE {
+                            skip_evidence += 1;
+                            let path = debug_dir
+                                .join(format!("mm_skip_{ts}_s{idx}_{}.png", action.anchor_key));
+                            if encode_rgba_to_png(&current, &path).is_ok() {
+                                evidence_note = format!("（證據截圖：{}）", path.display());
+                            }
+                        }
                         log_info(
                             "mementomori",
                             format!(
-                                "「{}」的按鈕不在畫面上（模板未匹配），跳過此步",
+                                "「{}」的按鈕不在畫面上（等待 {wait_ms}ms 後模板仍未匹配），跳過此步{evidence_note}",
                                 action.label_zh_tw
                             ),
                         );
@@ -1403,7 +1566,11 @@ where
                         continue;
                     }
                     LiveTarget::Tap { point, button } => {
-                        if let Some(rect) = button {
+                        // A button found by its label is on screen and offering its action. No
+                        // colour probe here: the grey stone buttons (friends `全部領取/贈送`, the
+                        // `掃蕩` buttons) read as "disabled" to it and were skipped silently, while a
+                        // genuinely greyed label does not reach the match threshold (0.46 < 0.55).
+                        if button.is_some() {
                             let off = ((point.x - action.target.x).powi(2)
                                 + (point.y - action.target.y).powi(2))
                             .sqrt();
@@ -1415,20 +1582,6 @@ where
                                         action.label_zh_tw, point.x, point.y
                                     ),
                                 );
-                            }
-                            if action.skip_if_button_disabled {
-                                let probe = is_button_enabled(
-                                    &current.data,
-                                    current.width,
-                                    current.height,
-                                    rect,
-                                );
-                                if !probe.enabled {
-                                    stage_skipped_disabled += 1;
-                                    stage_notes
-                                        .push(format!("{}[按鈕置灰跳過]", action.label_zh_tw));
-                                    continue;
-                                }
                             }
                         }
                         tap_point = point;
@@ -2097,6 +2250,147 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Event sign-in popup (「佳節簽到獎勵」) as on the real page: ivory card, big dark title over the
+    /// right panel, gold (or greyed) 「領取」 bottom-right, optionally a gem icon on the button.
+    fn synthetic_mm_event_signin_frame(
+        gold_claim: bool,
+        paint_diamond_on_claim: bool,
+    ) -> RgbaFrame {
+        let (w, h) = (1920u32, 1080u32);
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        let mut data = vec![0u8; (w as usize) * (h as usize) * 4];
+        for px in data.as_chunks_mut::<4>().0.iter_mut() {
+            *px = [108, 105, 103, 255];
+        }
+        let mut fill = |x0: u32, y0: u32, x1: u32, y1: u32, c: [u8; 4]| {
+            for y in y0..y1 {
+                let row = (y as usize) * (w as usize) * 4;
+                for x in x0..x1 {
+                    let idx = row + (x as usize) * 4;
+                    data[idx..idx + 4].copy_from_slice(&c);
+                }
+            }
+        };
+        fill(0, 1045, 1920, 1080, [32, 29, 28, 255]);
+        fill(60, 36, 1860, 1030, [250, 248, 245, 255]);
+        for x in (1080..1480).step_by(2) {
+            fill(x, 100, x + 1, 180, [40, 38, 36, 255]);
+        }
+        let claim = profile.anchors["event_signin_claim"];
+        let claim_rgb = if gold_claim {
+            [188, 151, 108, 255]
+        } else {
+            [178, 176, 174, 255]
+        };
+        let (cx0, cy0) = (claim.x as u32, claim.y as u32);
+        fill(
+            cx0,
+            cy0,
+            cx0 + claim.width as u32,
+            cy0 + claim.height as u32,
+            claim_rgb,
+        );
+        if paint_diamond_on_claim {
+            fill(cx0 + 30, cy0 + 12, cx0 + 110, cy0 + 60, [75, 210, 255, 255]);
+        }
+        RgbaFrame {
+            width: w,
+            height: h,
+            data,
+            timestamp_ms: 1_700_000_000_000,
+        }
+    }
+
+    fn tap_logical(driver: &MockReplayDriver, idx: usize) -> (f32, f32) {
+        match driver.recorded_inputs()[idx] {
+            core_hal::RecordedInput::Tap { logical, .. } => (logical.x, logical.y),
+            ref other => panic!("expected tap at {idx}, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn live_run_claims_the_event_signin_popup_then_closes_it_with_the_x() {
+        let (ledger, dir) = temp_ledger("event-signin");
+        mark_calibrated(&ledger);
+
+        // Frame 0: popup with the gold 領取 active. Frame 1: after claiming, the button is greyed.
+        // Frame 2+: clean lobby (pre-flight exit + gift_claim_all guard + after shot).
+        let driver = MockReplayDriver::from_frames(
+            "mock://mm-event-signin",
+            "MM Event Sign-in",
+            vec![
+                synthetic_mm_event_signin_frame(true, false),
+                synthetic_mm_event_signin_frame(false, false),
+                synthetic_mm_lobby_frame(false),
+                synthetic_mm_lobby_frame(false),
+                synthetic_mm_lobby_frame(false),
+            ],
+            false,
+        )
+        .unwrap();
+        let res = run_mm_daily_harvest_with_driver(
+            &driver,
+            &live_params(vec!["gift_box_claim".into()]),
+            &ledger,
+            None,
+            |_, _| {},
+        )
+        .await
+        .expect("live run should claim the event sign-in and finish the gift box stage");
+        assert_eq!(res.initial_screen_state, "event_sign_in_modal");
+        assert_eq!(res.completed_stages, 1);
+        assert_eq!(res.diamond_guard_blocks, 0);
+        // First 領取 (bottom-right, ~1655,916), then the top-right X (~1800,87).
+        let (x0, y0) = tap_logical(&driver, 0);
+        assert!(
+            (x0 - 1655.0).abs() <= 15.0 && (y0 - 916.0).abs() <= 15.0,
+            "{x0},{y0}"
+        );
+        let (x1, y1) = tap_logical(&driver, 1);
+        assert!(
+            (x1 - 1800.0).abs() <= 15.0 && (y1 - 87.0).abs() <= 15.0,
+            "{x1},{y1}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn live_run_skips_event_signin_claim_when_gem_icon_is_on_the_button() {
+        let (ledger, dir) = temp_ledger("event-signin-gem");
+        mark_calibrated(&ledger);
+
+        let driver = MockReplayDriver::from_frames(
+            "mock://mm-event-signin-gem",
+            "MM Event Sign-in Gem",
+            vec![
+                synthetic_mm_event_signin_frame(true, true),
+                synthetic_mm_lobby_frame(false),
+                synthetic_mm_lobby_frame(false),
+                synthetic_mm_lobby_frame(false),
+            ],
+            false,
+        )
+        .unwrap();
+        let res = run_mm_daily_harvest_with_driver(
+            &driver,
+            &live_params(vec!["gift_box_claim".into()]),
+            &ledger,
+            None,
+            |_, _| {},
+        )
+        .await
+        .expect("a gem on the claim button is blocked, not a failure");
+        assert_eq!(res.diamond_guard_blocks, 1);
+        assert_eq!(res.completed_stages, 1);
+        // The very first tap is the X, never the 領取.
+        let (x0, y0) = tap_logical(&driver, 0);
+        assert!(
+            (x0 - 1800.0).abs() <= 15.0 && (y0 - 87.0).abs() <= 15.0,
+            "{x0},{y0}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn live_run_fails_closed_when_blocking_modal_cannot_be_dismissed() {
         let (ledger, dir) = temp_ledger("login-bonus-stuck");
@@ -2412,6 +2706,9 @@ mod tests {
     fn template_rgba(name: &str) -> RgbaFrame {
         let bytes: &[u8] = match name {
             "sweep" => include_bytes!("../assets/mm_templates/sweep.png") as &[u8],
+            "claim_gift_all" => {
+                include_bytes!("../assets/mm_templates/claim_gift_all.png") as &[u8]
+            }
             "need" => include_bytes!("../assets/mm_templates/need.png") as &[u8],
             "cancel" => include_bytes!("../assets/mm_templates/cancel.png") as &[u8],
             other => panic!("no test bytes for {other}"),
@@ -2490,6 +2787,103 @@ mod tests {
             resolve_button(&nav, &profile, &empty),
             LiveTarget::Tap { button: None, .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn a_late_button_is_waited_for_and_a_missing_one_is_skipped_after_the_wait() {
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        let action = tap_action("tower_sweep", false, true);
+        let empty = synthetic_mm_lobby_frame(false);
+        let mut with_button = empty.clone();
+        paste_template(&mut with_button, "sweep", 1520, 877);
+
+        // Not on the first look (the panel is still empty), there on the third capture.
+        let driver = MockReplayDriver::from_frames(
+            "mock://mm-late",
+            "MM Late Button",
+            vec![empty.clone(), empty.clone(), with_button],
+            false,
+        )
+        .unwrap();
+        let (found, newer) =
+            resolve_button_waiting(&driver, &action, &profile, &empty, None, 5_000)
+                .await
+                .unwrap();
+        assert!(matches!(found, LiveTarget::Tap { .. }));
+        assert!(
+            newer.is_some(),
+            "the frame the button was found on is handed back"
+        );
+
+        // Never there: skipped once the wait is over, with the newest frame for the evidence shot.
+        let never = MockReplayDriver::from_frames(
+            "mock://mm-never-button",
+            "MM Never Button",
+            vec![empty.clone()],
+            true,
+        )
+        .unwrap();
+        let (found, newer) = resolve_button_waiting(&never, &action, &profile, &empty, None, 100)
+            .await
+            .unwrap();
+        assert!(matches!(found, LiveTarget::Skip));
+        assert!(newer.is_some());
+
+        // No wait budget: looks once and never captures (this driver has no frame left to give).
+        let spent = MockReplayDriver::from_frames(
+            "mock://mm-spent",
+            "MM Spent",
+            vec![empty.clone()],
+            false,
+        )
+        .unwrap();
+        spent.capture_rgba_frame().await.unwrap();
+        let (found, newer) = resolve_button_waiting(&spent, &action, &profile, &empty, None, 0)
+            .await
+            .unwrap();
+        assert!(matches!(found, LiveTarget::Skip) && newer.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_friends_claim_is_pressed_although_it_is_a_grey_stone_button() {
+        // rc.49 skipped this step silently: the colour probe took the grey stone button for a
+        // disabled one. A label found by template is on screen and is pressed.
+        let (ledger, dir) = temp_ledger("friends-claim");
+        mark_calibrated(&ledger);
+        let mut friends_page = recolored_lobby_frame();
+        paste_template(&mut friends_page, "claim_gift_all", 1556, 868); // label centre (1676, 896)
+        let driver = MockReplayDriver::from_frames(
+            "mock://mm-friends",
+            "MM Friends",
+            vec![
+                synthetic_mm_lobby_frame(false),
+                synthetic_mm_lobby_frame(false),
+                friends_page,
+                synthetic_mm_lobby_frame(false),
+                recolored_lobby_frame(),
+                synthetic_mm_lobby_frame(false),
+            ],
+            true,
+        )
+        .unwrap()
+        .with_advance_on_tap();
+        let res = run_mm_daily_harvest_checked(
+            &driver,
+            &live_params(vec!["friend_points".into()]),
+            &ledger,
+            None,
+            |_, _| {},
+            true,
+        )
+        .await
+        .expect("the friends stage must run");
+        assert_eq!(res.stages[0].status, "COMPLETED", "{:?}", res.stages[0]);
+        let taps = driver.recorded_inputs();
+        let pressed = (0..taps.len())
+            .map(|i| tap_logical(&driver, i))
+            .any(|(x, y)| (x - 1676.0).abs() <= 12.0 && (y - 896.0).abs() <= 12.0);
+        assert!(pressed, "全部領取/贈送 was never tapped: {taps:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

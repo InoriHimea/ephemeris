@@ -148,6 +148,12 @@ pub const ANCHOR_CATALOG: &[MmAnchorMeta] = &[
         scan_red_dot: false,
     },
     MmAnchorMeta {
+        key: "event_signin_claim",
+        label_zh_tw: "活動簽到・領取",
+        group: "common",
+        scan_red_dot: false,
+    },
+    MmAnchorMeta {
         key: "adventure_idle_chest",
         label_zh_tw: "冒險・自動戰鬥寶箱",
         group: "adventure",
@@ -381,6 +387,15 @@ impl MmAnchorProfile {
             "login_bonus_claim".into(),
             LogicalRect::new(992.0, 922.0, 260.0, 76.0),
         );
+        // Event sign-in popup (「佳節簽到獎勵」, measured on a real 2026-12-22 frame): the gold
+        // 「領取」 button sits in the bottom-right panel (dense gold pixels x 1525-1784, y 878-953)
+        // and the popup closes with the usual top-right X (`modal_close`, its centre (1800,87) lies
+        // on the X strokes x 1774-1839, y 40-115). The 1000-diamond icon at ~(1290,755) is a
+        // reward, outside this rect: the rect holds no gem pixels on that page.
+        anchors.insert(
+            "event_signin_claim".into(),
+            LogicalRect::new(1525.0, 877.0, 260.0, 78.0),
+        );
 
         // Adventure (主線冒險 & 高速戰鬥, calibrated on 02_adventure / 03_fast_battle)
         anchors.insert(
@@ -600,6 +615,9 @@ pub enum MmScreenState {
     BattleLeague,
     GuildRaid,
     LoginBonusModal,
+    /// Event sign-in popup (e.g. 「佳節簽到獎勵」): full-screen ivory card, big dark title over the
+    /// right panel, gold 「領取」 at the bottom-right (`event_signin_claim`), top-right X.
+    EventSignInModal,
     RewardOrNoticePopup,
     NetworkRetryDialog,
     Unknown,
@@ -620,6 +638,7 @@ impl MmScreenState {
             Self::BattleLeague => "競技場",
             Self::GuildRaid => "公會討伐",
             Self::LoginBonusModal => "登入簽到彈窗",
+            Self::EventSignInModal => "活動簽到彈窗",
             Self::RewardOrNoticePopup => "獎勵/公告彈窗",
             Self::NetworkRetryDialog => "網路重連對話框",
             Self::Unknown => "未識別/過渡畫面",
@@ -801,6 +820,12 @@ pub fn shortest_mm_nav_path(start: MmScreenState, goal: MmScreenState) -> Option
             label_zh_tw: "關閉登入簽到彈窗",
         },
         MmNavStep {
+            from: MmScreenState::EventSignInModal,
+            to: MmScreenState::Lobby,
+            anchor_key: "modal_close",
+            label_zh_tw: "關閉活動簽到彈窗",
+        },
+        MmNavStep {
             from: MmScreenState::RewardOrNoticePopup,
             to: MmScreenState::Lobby,
             anchor_key: "reward_dismiss_tap",
@@ -897,6 +922,25 @@ pub fn is_login_bonus_claim_active(
         && stats.mean_saturation >= 0.22
         && warm >= 0.45
         && (85.0..=220.0).contains(&stats.mean_luma)
+}
+
+/// Title band of the event sign-in popup: the big dark heading (`佳節簽到獎勵` etc.) sits over the
+/// right-hand panel around x 1101-1444, y 113-167 on a 1920x1080 frame.
+const EVENT_SIGNIN_TITLE_BAND: LogicalRect = LogicalRect {
+    x: 1080.0,
+    y: 100.0,
+    width: 400.0,
+    height: 80.0,
+};
+
+/// `true` when the ivory card shown is an event sign-in popup (e.g. 「佳節簽到獎勵」) rather than
+/// the missions / gift-box / formation sheets, told apart by the large dark title in the band
+/// above the right-hand panel. Measured on real frames: event sign-in mean luma 200 / std 72;
+/// missions 232 / 25, gift box 248 / 16, formation 250 / 14. The monthly login bonus (mean 173-182,
+/// std 48-55) also matches here but is classified before this check by its bottom-centre buttons.
+fn is_event_signin_popup(rgba: &[u8], width: u32, height: u32) -> bool {
+    let title = sample_region_color_stats(rgba, width, height, EVENT_SIGNIN_TITLE_BAND);
+    title.mean_luma <= 215.0 && title.luma_std >= 50.0
 }
 
 /// Performs read-only visual inspection on a canonical `1920x1080` (or proportional 16:9) RGBA frame:
@@ -1002,6 +1046,8 @@ pub fn inspect_mm_frame(
 
         if is_login_bonus {
             MmScreenState::LoginBonusModal
+        } else if is_event_signin_popup(rgba, width, height) {
+            MmScreenState::EventSignInModal
         } else {
             // Distinguish Missions (left watercolor art panel x=140..660 has richer color & lower luma
             // than Gift Box's uniform bright list rows) vs Gift Box.
@@ -1073,7 +1119,13 @@ pub fn inspect_mm_frame(
                 height,
                 LogicalRect::new(40.0, 220.0, 560.0, 580.0),
             );
-            if left_margin.mean_luma >= 225.0 && right_margin.mean_luma >= 225.0 {
+            // A page that has not rendered yet is blank cream under the title bar: centre panel
+            // luma >= 240 with almost no variation (measured 253 / std 3.2). Real sub-screens such
+            // as the friends list sit at luma 191-194 / std 32-38. It is a transition, not a page.
+            let blank_loading_page = center_panel.mean_luma >= 240.0 && center_panel.luma_std < 8.0;
+            if blank_loading_page {
+                MmScreenState::Unknown
+            } else if left_margin.mean_luma >= 225.0 && right_margin.mean_luma >= 225.0 {
                 MmScreenState::FriendsModal
             } else if left_half.mean_b >= left_half.mean_r - 2.0 && left_half.mean_luma >= 145.0 {
                 MmScreenState::FountainOfPrayers
@@ -1386,6 +1438,145 @@ mod tests {
         assert_eq!(
             nav.iter().map(|s| s.anchor_key).collect::<Vec<_>>(),
             vec!["login_bonus_cancel"]
+        );
+    }
+
+    /// Full-screen ivory popup card over a dimmed backdrop, like the real pages. `title_ink` paints
+    /// the big dark heading the event sign-in popup has over its right panel; `left_art` paints
+    /// the saturated watercolour panel the missions page has; `claim` paints a button rect.
+    fn ivory_popup_frame(
+        title_ink: bool,
+        left_art: Option<[u8; 4]>,
+        claim: Option<(LogicalRect, [u8; 4])>,
+    ) -> Vec<u8> {
+        let (w, h) = (1920usize, 1080usize);
+        let mut frame = vec![0u8; w * h * 4];
+        for px in frame.as_chunks_mut::<4>().0.iter_mut() {
+            *px = [108, 105, 103, 255];
+        }
+        let fill = |frame: &mut Vec<u8>, x0: usize, y0: usize, x1: usize, y1: usize, c: [u8; 4]| {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let idx = (y * w + x) * 4;
+                    frame[idx..idx + 4].copy_from_slice(&c);
+                }
+            }
+        };
+        fill(&mut frame, 0, 1045, w, h, [32, 29, 28, 255]);
+        fill(&mut frame, 60, 36, 1860, 1030, [250, 248, 245, 255]);
+        if let Some(c) = left_art {
+            fill(&mut frame, 140, 240, 640, 760, c);
+        }
+        if title_ink {
+            // Alternating dark/light columns across the title band: mean luma ~145, std ~105.
+            for x in (1080..1480).step_by(2) {
+                fill(&mut frame, x, 100, x + 1, 180, [40, 38, 36, 255]);
+            }
+        }
+        if let Some((rect, c)) = claim {
+            fill(
+                &mut frame,
+                rect.x as usize,
+                rect.y as usize,
+                (rect.x + rect.width) as usize,
+                (rect.y + rect.height) as usize,
+                c,
+            );
+        }
+        frame
+    }
+
+    #[test]
+    fn inspect_mm_frame_tells_the_event_signin_popup_from_missions_and_gift_box() {
+        let (w, h) = (1920u32, 1080u32);
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        let claim_rect = profile.anchors["event_signin_claim"];
+        let gold = [188, 151, 108, 255];
+
+        // Real page: dark title, gold 領取 bottom-right -> event sign-in popup, claim active.
+        let event = ivory_popup_frame(true, Some([196, 176, 169, 255]), Some((claim_rect, gold)));
+        let diag = inspect_mm_frame(&event, w, h, &profile);
+        assert_eq!(diag.screen_state, MmScreenState::EventSignInModal);
+        assert!(diag.modal_backdrop_dark && !diag.bottom_nav_visible);
+        assert!(is_login_bonus_claim_active(&event, w, h, claim_rect));
+
+        // The same popup once everything is claimed: button greyed, still recognised, not active.
+        let claimed = ivory_popup_frame(
+            true,
+            Some([196, 176, 169, 255]),
+            Some((claim_rect, [178, 176, 174, 255])),
+        );
+        let diag = inspect_mm_frame(&claimed, w, h, &profile);
+        assert_eq!(diag.screen_state, MmScreenState::EventSignInModal);
+        assert!(!is_login_bonus_claim_active(&claimed, w, h, claim_rect));
+
+        // Missions (saturated left art, light title) and gift box (plain) keep their own states.
+        let missions = ivory_popup_frame(false, Some([200, 150, 120, 255]), None);
+        assert_eq!(
+            inspect_mm_frame(&missions, w, h, &profile).screen_state,
+            MmScreenState::MissionsModal
+        );
+        let gift = ivory_popup_frame(false, None, None);
+        assert_eq!(
+            inspect_mm_frame(&gift, w, h, &profile).screen_state,
+            MmScreenState::GiftBoxModal
+        );
+
+        // The popup closes with the shared top-right X.
+        let nav = shortest_mm_nav_path(MmScreenState::EventSignInModal, MmScreenState::Lobby)
+            .expect("event sign-in -> lobby path must exist");
+        assert_eq!(
+            nav.iter().map(|s| s.anchor_key).collect::<Vec<_>>(),
+            vec!["modal_close"]
+        );
+        // The measured anchors: claim button centre on the gold button, X anchor centred on the X.
+        let c = profile.anchor_center("event_signin_claim").unwrap();
+        assert!((c.x - 1655.0).abs() < 1.0 && (c.y - 916.0).abs() < 1.0);
+        let x = profile.anchor_center("modal_close").unwrap();
+        assert!((1774.0..=1839.0).contains(&x.x) && (40.0..=115.0).contains(&x.y));
+    }
+
+    /// A non-modal sub-screen: cream page with a dark textured bottom nav bar. `centre_ink` paints
+    /// list-like content (alternating bands) over the centre panel; without it the page is blank.
+    fn sub_screen_frame(centre_ink: bool) -> Vec<u8> {
+        let (w, h) = (1920usize, 1080usize);
+        let mut frame = vec![0u8; w * h * 4];
+        for px in frame.as_chunks_mut::<4>().0.iter_mut() {
+            *px = [252, 250, 246, 255];
+        }
+        for y in 975..1075 {
+            for x in 80..1840 {
+                let idx = (y * w + x) * 4;
+                let shade = if (x / 10) % 2 == 0 { 92 } else { 40 };
+                frame[idx..idx + 4].copy_from_slice(&[shade, shade, shade + 10, 255]);
+            }
+        }
+        if centre_ink {
+            for y in (240..800).step_by(2) {
+                for x in 600..1320 {
+                    let idx = (y * w + x) * 4;
+                    frame[idx..idx + 4].copy_from_slice(&[150, 146, 140, 255]);
+                }
+            }
+        }
+        frame
+    }
+
+    #[test]
+    fn a_blank_loading_page_is_a_transition_not_the_friends_list() {
+        let (w, h) = (1920u32, 1080u32);
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        // The tower page that had not rendered yet (real run, rc.49) was taken for the friends list
+        // because its side margins are bright.
+        let blank = sub_screen_frame(false);
+        let diag = inspect_mm_frame(&blank, w, h, &profile);
+        assert!(diag.bottom_nav_visible);
+        assert_eq!(diag.screen_state, MmScreenState::Unknown);
+        // A page with list content between bright margins is still the friends list.
+        let friends = sub_screen_frame(true);
+        assert_eq!(
+            inspect_mm_frame(&friends, w, h, &profile).screen_state,
+            MmScreenState::FriendsModal
         );
     }
 }
