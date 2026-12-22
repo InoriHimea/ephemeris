@@ -228,8 +228,20 @@ fn anchor_tolerates_no_change(anchor_key: &str) -> bool {
             | "fountain_auto_dispatch"
             | "cave_skip"
             | "cave_skip_confirm"
+            | "friends_send_receive_all"
+            | "tower_sweep"
+            | "tower_result_dismiss"
+            | "popup_outside_tap"
+            | "missions_tab_weekly"
+            | "missions_chest_1"
+            | "missions_chest_2"
+            | "missions_chest_3"
+            | "missions_chest_4"
     ) || anchor_key.starts_with("nav_")
 }
+
+/// Gold 「領取」 rows claimed per mission tab (a tab never lists more than a few claimable rows).
+const MM_MISSION_ROW_CLAIMS: usize = 5;
 
 /// Complete execution plan for one Tier-1 harvest task stage.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -631,11 +643,13 @@ pub fn plan_daily_harvest(
                     None,
                     false,
                 )?;
+                // Collected-today state: the stone button is inert and the tap changes nothing
+                // (rc.55 live run). That is a finished stage, not a failed one.
                 push_action(
                     &mut actions,
                     profile,
                     "friends_send_receive_all",
-                    "一鍵送禮與領取好友點數",
+                    "一鍵送禮與領取好友點數（今日已收則無變化）",
                     delay + 350,
                     None,
                     true,
@@ -781,7 +795,6 @@ pub fn plan_daily_harvest(
             }
             MmDailyTaskId::TowerOfInfinitySweep => {
                 red_dot_anchor_key = Some("trials_tower".into());
-                let sweeps = config.max_tower_sweeps.clamp(1, 3);
                 push_action(
                     &mut actions,
                     profile,
@@ -818,26 +831,36 @@ pub fn plan_daily_harvest(
                     None,
                     false,
                 )?;
-                for idx in 1..=sweeps {
-                    push_action(
-                        &mut actions,
-                        profile,
-                        "tower_sweep",
-                        &format!("無窮之塔掃蕩（第 {idx}/{sweeps} 次）"),
-                        delay + 450,
-                        Some("tower_price_roi"),
-                        true,
-                    )?;
-                    push_action(
-                        &mut actions,
-                        profile,
-                        "reward_dismiss_tap",
-                        "關閉掃蕩結算彈窗",
-                        delay,
-                        None,
-                        false,
-                    )?;
-                }
+                // 掃蕩 opens the 「自動掃蕩」 dialog (slider defaults to every remaining attempt,
+                // 取消/掃蕩, no price). One confirm sweeps them all; rc.55 pressed 掃蕩 three times
+                // and never confirmed, so nothing was swept. `max_tower_sweeps` no longer applies.
+                push_action(
+                    &mut actions,
+                    profile,
+                    "tower_sweep",
+                    "點「掃蕩」開啟自動掃蕩視窗",
+                    delay + 450,
+                    Some("tower_price_roi"),
+                    true,
+                )?;
+                push_action(
+                    &mut actions,
+                    profile,
+                    "tower_sweep_confirm",
+                    "確認自動掃蕩（次數滑塊預設最大，右側「掃蕩」）",
+                    delay + 900,
+                    None,
+                    false,
+                )?;
+                push_action(
+                    &mut actions,
+                    profile,
+                    "tower_result_dismiss",
+                    "關閉戰利品結算（點彈窗外左側空白）",
+                    delay,
+                    None,
+                    false,
+                )?;
                 push_action(
                     &mut actions,
                     profile,
@@ -856,8 +879,9 @@ pub fn plan_daily_harvest(
                     None,
                     false,
                 )?;
-                safety_notes
-                    .push("掃蕩只在已通關樓層出現；按鈕不存在時自動跳過，絕不點「挑戰」".into());
+                safety_notes.push(
+                    "掃蕩只在已通關樓層出現；按鈕不存在時自動跳過，絕不點「挑戰」；確認框無價格，一次確認掃完當日剩餘次數".into(),
+                );
             }
             MmDailyTaskId::TimeCaveSkip => {
                 red_dot_anchor_key = Some("trials_time_cave".into());
@@ -1082,25 +1106,69 @@ pub fn plan_daily_harvest(
                     None,
                     false,
                 )?;
-                for idx in 1..=3 {
-                    push_action(
-                        &mut actions,
-                        profile,
-                        "missions_claim_all",
-                        &format!("領取任務獎勵（第 {idx}/3 次，逐行領取）"),
-                        delay + 350,
-                        None,
-                        true,
-                    )?;
-                    push_action(
-                        &mut actions,
-                        profile,
-                        "reward_dismiss_tap",
-                        "關閉獎勵彈窗",
-                        delay,
-                        None,
-                        false,
-                    )?;
+                // Daily tab, then the weekly tab: claim every gold row, then the activity chests.
+                for tab in 0..2 {
+                    if tab == 1 {
+                        push_action(
+                            &mut actions,
+                            profile,
+                            "missions_tab_weekly",
+                            "切換到「每週」任務頁簽",
+                            delay + 400,
+                            None,
+                            false,
+                        )?;
+                    }
+                    let tab_name = if tab == 0 { "每日" } else { "每週" };
+                    for idx in 1..=MM_MISSION_ROW_CLAIMS {
+                        push_action(
+                            &mut actions,
+                            profile,
+                            "missions_claim_row",
+                            &format!(
+                                "領取{tab_name}任務獎勵（第 {idx}/{MM_MISSION_ROW_CLAIMS} 次，掃描金色「領取」）"
+                            ),
+                            delay + 350,
+                            None,
+                            true,
+                        )?;
+                        push_action(
+                            &mut actions,
+                            profile,
+                            "popup_outside_tap",
+                            "關閉獎勵彈窗",
+                            delay,
+                            None,
+                            false,
+                        )?;
+                    }
+                    // One tap on a claimable chest claims all reached chests; the others only
+                    // open a read-only 「確認獎勵」 popup, so all four are tried and dismissed.
+                    for chest in [
+                        "missions_chest_1",
+                        "missions_chest_2",
+                        "missions_chest_3",
+                        "missions_chest_4",
+                    ] {
+                        push_action(
+                            &mut actions,
+                            profile,
+                            chest,
+                            &format!("領取{tab_name}活躍度寶箱"),
+                            delay + 350,
+                            None,
+                            false,
+                        )?;
+                        push_action(
+                            &mut actions,
+                            profile,
+                            "popup_outside_tap",
+                            "關閉獎勵彈窗",
+                            delay,
+                            None,
+                            false,
+                        )?;
+                    }
                 }
                 push_action(
                     &mut actions,
@@ -1112,7 +1180,7 @@ pub fn plan_daily_harvest(
                     false,
                 )?;
                 safety_notes.push(
-                    "任務頁只有逐行「領取」，沒有「全部領取」；每次領取當前第一個可領行".into(),
+                    "任務頁只有逐行「領取」，沒有「全部領取」；掃描金色「領取」逐行領，已領取/未達成是暗色不會被點；每日與每週兩個頁簽都處理".into(),
                 );
             }
         }
@@ -1500,6 +1568,59 @@ mod tests {
     }
 
     #[test]
+    fn the_tower_stage_confirms_the_auto_sweep_dialog_exactly_once() {
+        // rc.55 pressed 掃蕩 three times and never confirmed the 「自動掃蕩」 dialog, so nothing was
+        // swept. One 掃蕩 opens the dialog (slider already at every remaining attempt), one confirm
+        // sweeps them all, then the loot popup is closed by tapping outside it.
+        let keys = stage_keys(MmDailyTaskId::TowerOfInfinitySweep);
+        let count = |name: &str| keys.iter().filter(|k| k.as_str() == name).count();
+        assert_eq!(count("tower_sweep"), 1, "{keys:?}");
+        assert_eq!(count("tower_sweep_confirm"), 1, "{keys:?}");
+        let sweep = keys.iter().position(|k| k == "tower_sweep").unwrap();
+        let confirm = keys
+            .iter()
+            .position(|k| k == "tower_sweep_confirm")
+            .unwrap();
+        let dismiss = keys
+            .iter()
+            .position(|k| k == "tower_result_dismiss")
+            .unwrap();
+        assert!(sweep < confirm && confirm < dismiss, "{keys:?}");
+    }
+
+    #[test]
+    fn the_missions_stage_claims_gold_rows_then_chests_on_both_tabs() {
+        let keys = stage_keys(MmDailyTaskId::DailyMissionsClaim);
+        let count = |name: &str| keys.iter().filter(|k| k.as_str() == name).count();
+        assert_eq!(
+            count("missions_claim_row"),
+            2 * MM_MISSION_ROW_CLAIMS,
+            "{keys:?}"
+        );
+        assert_eq!(count("missions_tab_weekly"), 1, "{keys:?}");
+        assert_eq!(count("missions_claim_all"), 0, "{keys:?}");
+        let chests = keys
+            .iter()
+            .filter(|k| k.starts_with("missions_chest_"))
+            .count();
+        assert_eq!(chests, 8, "{keys:?}");
+        // The weekly tab is opened after the daily rows and chests, before the weekly ones.
+        let tab = keys
+            .iter()
+            .position(|k| k == "missions_tab_weekly")
+            .unwrap();
+        let first_row = keys.iter().position(|k| k == "missions_claim_row").unwrap();
+        let last_row = keys
+            .iter()
+            .rposition(|k| k == "missions_claim_row")
+            .unwrap();
+        assert!(first_row < tab && tab < last_row, "{keys:?}");
+        // Every popup is dismissed outside its card, never on the reward card itself.
+        assert!(!keys.iter().any(|k| k == "reward_dismiss_tap"), "{keys:?}");
+        assert_eq!(keys.last().map(String::as_str), Some("modal_close"));
+    }
+
+    #[test]
     fn arena_stage_challenges_and_skips_instead_of_sweeping() {
         let keys = stage_keys(MmDailyTaskId::BattleLeagueFree);
         assert!(!keys.iter().any(|k| k.contains("sweep")), "{keys:?}");
@@ -1536,6 +1657,15 @@ mod tests {
                     | "fountain_auto_dispatch"
                     | "cave_skip"
                     | "cave_skip_confirm"
+                    | "friends_send_receive_all"
+                    | "tower_sweep"
+                    | "tower_result_dismiss"
+                    | "popup_outside_tap"
+                    | "missions_tab_weekly"
+                    | "missions_chest_1"
+                    | "missions_chest_2"
+                    | "missions_chest_3"
+                    | "missions_chest_4"
             ) || a.anchor_key.starts_with("nav_");
             assert_eq!(a.tolerate_no_change, expect_tolerant, "{}", a.anchor_key);
         }
@@ -1543,7 +1673,12 @@ mod tests {
         let sweep_tolerant = stages
             .iter()
             .flat_map(|s| s.actions.iter())
-            .filter(|a| a.anchor_key.ends_with("sweep") || a.anchor_key.contains("claim"))
+            // `tower_sweep` is the one exception: with no attempts left its button stays on the
+            // page but does nothing, and the confirm step is gated on this tap having worked.
+            .filter(|a| {
+                (a.anchor_key.ends_with("sweep") || a.anchor_key.contains("claim"))
+                    && a.anchor_key != "tower_sweep"
+            })
             .any(|a| a.tolerate_no_change);
         assert!(!sweep_tolerant);
     }

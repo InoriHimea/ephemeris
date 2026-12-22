@@ -141,6 +141,7 @@ class DaemonService extends ChangeNotifier {
         _startPollTimer();
         await refreshAll();
         _restartPreviewTimer();
+        _syncMmAutoRefreshTimer();
       } else {
         connected = false;
         lastError = '无法连接 ephemerisd，请确认 ephemerisd.exe 与 ephemeris-cli.exe 位于同目录。';
@@ -2271,6 +2272,76 @@ class DaemonService extends ChangeNotifier {
   MmInspectResultModel? lastMmInspect;
   MmDailyHarvestResultModel? lastMmHarvest;
   bool mmBusy = false;
+  bool mmAutoRefresh = true;
+  int mmRefreshIntervalSec = 5;
+  bool _mmPreviewInFlight = false;
+  Timer? _mmPreviewTimer;
+  bool _mmPageWantsRefresh = false;
+
+  /// The shell calls this while the MM page is the visible tab; it stops the
+  /// timer again with [stopMmAutoRefresh], so the tab does not screenshot the
+  /// emulator in the background.
+  void startMmAutoRefresh() {
+    _mmPageWantsRefresh = true;
+    _syncMmAutoRefreshTimer();
+  }
+
+  /// Runs one refresh immediately (after the target device changes, for
+  /// example); ignored while a harvest or another diagnosis is running.
+  void refreshMmNow() => _tickMmAutoRefresh();
+
+  void _startMmPreviewLoop() {
+    _mmPreviewTimer = Timer.periodic(
+      Duration(seconds: mmRefreshIntervalSec.clamp(2, 30)),
+      (_) => _tickMmAutoRefresh(),
+    );
+    _tickMmAutoRefresh();
+  }
+
+  void stopMmAutoRefresh() {
+    _mmPageWantsRefresh = false;
+    _mmPreviewTimer?.cancel();
+    _mmPreviewTimer = null;
+  }
+
+  void setMmAutoRefresh(bool enabled, {int? intervalSec}) {
+    mmAutoRefresh = enabled;
+    if (intervalSec != null && intervalSec > 0) {
+      mmRefreshIntervalSec = intervalSec;
+    }
+    notifyListeners();
+    _syncMmAutoRefreshTimer();
+  }
+
+  /// Restarts the MM timer when the MM page owns it and auto-refresh is on;
+  /// clears it otherwise (page hidden, refresh disabled or daemon offline).
+  void _syncMmAutoRefreshTimer() {
+    final shouldRun = _mmPageWantsRefresh && mmAutoRefresh && connected;
+    if (shouldRun) {
+      if (_mmPreviewTimer?.isActive != true) _startMmPreviewLoop();
+    } else {
+      _mmPreviewTimer?.cancel();
+      _mmPreviewTimer = null;
+    }
+  }
+
+  void _tickMmAutoRefresh() {
+    if (!connected || mmBusy || _mmPreviewInFlight) return;
+    if (activeSessionsCount > 0) return;
+    final dev = selectedDeviceUri;
+    if (dev == null) return;
+    if (!devices.any((d) => d.deviceUri == dev && d.isRunning)) return;
+    unawaited(_mmAutoRefreshOnce(dev));
+  }
+
+  Future<void> _mmAutoRefreshOnce(String dev) async {
+    _mmPreviewInFlight = true;
+    try {
+      await inspectMementoMori(deviceUri: dev, silent: true);
+    } finally {
+      _mmPreviewInFlight = false;
+    }
+  }
 
   Future<MmAnchorProfileModel?> refreshMmAnchors() async {
     if (!connected) return null;
@@ -2326,9 +2397,29 @@ class DaemonService extends ChangeNotifier {
   Future<MmInspectResultModel?> inspectMementoMori({
     String? deviceUri,
     String? imagePath,
+    bool silent = false,
   }) async {
     if (!connected) return null;
     final dev = deviceUri ?? selectedDeviceUri ?? 'mumu12://0';
+    if (silent) {
+      // Background refresh: keep buttons enabled and the status bar untouched;
+      // a failed tick is ignored and the next one retries.
+      try {
+        final raw = await _call(
+          'mm.inspect',
+          {'device_uri': dev},
+          timeout: const Duration(seconds: 30),
+        ) as Map<String, dynamic>;
+        // A harvest or a manual diagnosis may have started while this call
+        // was in flight; do not overwrite the screen they own.
+        if (mmBusy) return null;
+        lastMmInspect = MmInspectResultModel.fromJson(raw);
+        notifyListeners();
+        return lastMmInspect;
+      } catch (_) {
+        return null;
+      }
+    }
     mmBusy = true;
     lastError = null;
     statusMessage = '正在對 MementoMori ($dev) 執行截屏紅點與錨點診斷...';
@@ -2762,6 +2853,7 @@ class DaemonService extends ChangeNotifier {
     } catch (_) {}
     _pollTimer?.cancel();
     _previewTimer?.cancel();
+    _mmPreviewTimer?.cancel();
     await _closeBridge();
     connected = false;
     notifyListeners();
@@ -2771,6 +2863,7 @@ class DaemonService extends ChangeNotifier {
   void dispose() {
     _pollTimer?.cancel();
     _previewTimer?.cancel();
+    _mmPreviewTimer?.cancel();
     unawaited(_closeBridge());
     super.dispose();
   }

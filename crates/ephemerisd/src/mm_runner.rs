@@ -555,6 +555,156 @@ fn frame_looks_loading(frame: &RgbaFrame) -> bool {
         && std <= MM_LOADING_MAX_STD
 }
 
+/// Pause between looks while the game logs back in, and the longest a re-login may take.
+const MM_RELOGIN_POLL_MS: u64 = if cfg!(test) { 20 } else { 4_000 };
+const MM_RELOGIN_MAX_MS: u64 = if cfg!(test) { 3_000 } else { 240_000 };
+
+/// Why the game session is no longer usable. Seen live (2026-12-22): a tap that talks to the
+/// server sometimes gets `系統錯誤 — 請檢查網路連線。系統錯誤代碼：3`; closing it sends the game
+/// to its title screen, and one tap on `TAP TO START` logs back in. Repeating the failed
+/// operation then works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionLoss {
+    /// The `系統錯誤` dialog (connection lost).
+    ErrorDialog,
+    /// The title screen (after the dialog was closed, or after a restart).
+    TitleScreen,
+}
+
+/// Mean and standard deviation of the luma over a (2-pixel sampled) rectangle of `frame`.
+fn region_luma(frame: &RgbaFrame, x: u32, y: u32, w: u32, h: u32) -> (f32, f32) {
+    let (mut sum, mut sum2, mut n) = (0f64, 0f64, 0f64);
+    let mut yy = y;
+    while yy < (y + h).min(frame.height) {
+        let mut xx = x;
+        while xx < (x + w).min(frame.width) {
+            let i = ((yy * frame.width + xx) * 4) as usize;
+            let l = 0.299 * f64::from(frame.data[i])
+                + 0.587 * f64::from(frame.data[i + 1])
+                + 0.114 * f64::from(frame.data[i + 2]);
+            sum += l;
+            sum2 += l * l;
+            n += 1.0;
+            xx += 2;
+        }
+        yy += 2;
+    }
+    if n == 0.0 {
+        return (0.0, 0.0);
+    }
+    let mean = sum / n;
+    let var = (sum2 / n - mean * mean).max(0.0);
+    (mean as f32, var.sqrt() as f32)
+}
+
+/// Share of a normalized frame that is purple/magenta-tinted (the title screen art).
+fn purple_fraction(frame: &RgbaFrame) -> f32 {
+    let (mut purple, mut total) = (0u32, 0u32);
+    for y in (0..frame.height).step_by(4) {
+        for x in (0..frame.width).step_by(4) {
+            let i = ((y * frame.width + x) * 4) as usize;
+            let (r, g, b) = (
+                i32::from(frame.data[i]),
+                i32::from(frame.data[i + 1]),
+                i32::from(frame.data[i + 2]),
+            );
+            if b > g + 12 && r > g + 8 && r.max(g).max(b) > 60 {
+                purple += 1;
+            }
+            total += 1;
+        }
+    }
+    if total == 0 {
+        0.0
+    } else {
+        purple as f32 / total as f32
+    }
+}
+
+/// Recognises the connection-lost dialog and the title screen on a normalized 1080p frame.
+///
+/// Measured on real frames (201 other screenshots, none matched):
+/// - dialog: an ivory card whose two flanks beside the single centred 關閉 button are perfectly
+///   flat (mean 253-254, std 1; every two-button dialog has std >= 28 there) and whose title and
+///   button regions carry text/texture;
+/// - title: purple art over 15% of the frame and no dark nav bar at the bottom (title 0.186-0.188,
+///   lobby wallpapers at most 0.113; bottom strip luma 140 vs 59 with the nav bar).
+fn detect_session_loss(frame: &RgbaFrame) -> Option<SessionLoss> {
+    if frame.width != 1920 || frame.height != 1080 || frame.data.len() < 1920 * 1080 * 4 {
+        return None;
+    }
+    let (left_mean, left_std) = region_luma(frame, 690, 640, 120, 56);
+    let (right_mean, right_std) = region_luma(frame, 1110, 640, 120, 56);
+    if left_mean > 245.0 && right_mean > 245.0 && left_std < 4.0 && right_std < 4.0 {
+        let (card_mean, _) = region_luma(frame, 500, 330, 920, 420);
+        let (_, button_std) = region_luma(frame, 850, 640, 220, 56);
+        let (_, title_std) = region_luma(frame, 760, 350, 400, 60);
+        if card_mean > 235.0 && button_std > 25.0 && title_std > 20.0 {
+            return Some(SessionLoss::ErrorDialog);
+        }
+    }
+    let (bottom_mean, _) = region_luma(frame, 0, 1000, 1920, 80);
+    if bottom_mean > 90.0 && purple_fraction(frame) > 0.15 {
+        return Some(SessionLoss::TitleScreen);
+    }
+    None
+}
+
+/// Gets the game back after a connection loss: closes the error dialog, taps `TAP TO START` on the
+/// title screen and waits (bounded) until a normal, loaded game frame is on screen. Returns that
+/// frame; errors when the game does not come back in time or the run is cancelled.
+#[allow(clippy::too_many_arguments)]
+async fn recover_lost_session(
+    driver: &dyn DeviceDriver,
+    profile: &MmAnchorProfile,
+    first: SessionLoss,
+    cfg: &MmDailyConfig,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+    tap_seq: &mut usize,
+    total_executed_taps: &mut usize,
+) -> Result<RgbaFrame> {
+    let t0 = Instant::now();
+    let mut pending = Some(first);
+    loop {
+        if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+            anyhow::bail!("收到急停信號，已中止重新登入");
+        }
+        if t0.elapsed() > Duration::from_millis(MM_RELOGIN_MAX_MS) {
+            anyhow::bail!(
+                "連線中斷後 {} 秒內沒有回到遊戲畫面（系統錯誤視窗/標題畫面），已中止收菜；請手動重新登入遊戲後再試",
+                MM_RELOGIN_MAX_MS / 1000
+            );
+        }
+        if let Some(loss) = pending.take() {
+            let (key, label) = match loss {
+                SessionLoss::ErrorDialog => ("system_error_close", "關閉「系統錯誤」連線中斷視窗"),
+                SessionLoss::TitleScreen => {
+                    ("title_tap_start", "標題畫面點「TAP TO START」重新登入")
+                }
+            };
+            log_warn("mementomori", format!("連線中斷：{label}"));
+            tap_guarded_anchor(
+                driver,
+                profile,
+                key,
+                label,
+                cfg.jitter_radius_px,
+                cfg.step_delay_ms,
+                tap_seq,
+                total_executed_taps,
+            )
+            .await?;
+        }
+        tokio::time::sleep(Duration::from_millis(MM_RELOGIN_POLL_MS)).await;
+        let frame = capture_norm_frame(driver).await?;
+        match detect_session_loss(&frame) {
+            Some(loss) => pending = Some(loss),
+            None if frame_looks_loading(&frame) => {}
+            None => return Ok(frame),
+        }
+    }
+}
+
 async fn capture_norm_frame(driver: &dyn DeviceDriver) -> Result<RgbaFrame> {
     let raw = driver.capture_rgba_frame().await?;
     let cal = ViewportCalibrator::calibrate_frame(&raw)?;
@@ -647,6 +797,7 @@ fn gold_claim_anchors() -> &'static [&'static str] {
         "login_bonus_claim",
         "event_signin_claim",
         "world_reward_claim",
+        "missions_claim_row",
     ]
 }
 
@@ -658,6 +809,10 @@ fn gold_scan_for(anchor_key: &str) -> Option<(LogicalRect, f32, f32)> {
         // 世界獎勵: the gold 領取 sits in the right column of the tier list; claimed (「已領取」)
         // and not-yet-reached tiers are dim, so a gold window is always a claimable tier.
         "world_reward_claim" => Some((LogicalRect::new(1330.0, 240.0, 260.0, 700.0), 200.0, 64.0)),
+        // 任務: every row has its own gold 領取 at the right edge of the list (rows without
+        // progress show a stone 前往, finished rows a dim 已領取); the first claimable row sits
+        // at the top because claimed rows sink to the bottom.
+        "missions_claim_row" => Some((LogicalRect::new(1480.0, 330.0, 300.0, 640.0), 200.0, 64.0)),
         _ => None,
     }
 }
@@ -669,7 +824,10 @@ fn gold_scan_for(anchor_key: &str) -> Option<(LogicalRect, f32, f32)> {
 fn needs_previous_effect(anchor_key: &str) -> bool {
     matches!(
         anchor_key,
-        "stage_sweep_confirm" | "cave_skip_confirm" | "fountain_auto_dispatch"
+        "stage_sweep_confirm"
+            | "cave_skip_confirm"
+            | "fountain_auto_dispatch"
+            | "tower_sweep_confirm"
     )
 }
 
@@ -1401,6 +1559,33 @@ where
     let mut stage_outcomes = Vec::with_capacity(total_stages);
     let mut tap_seq = 0usize;
 
+    // The game may be sitting on its title screen or an error dialog when the run starts.
+    let (initial_norm, initial_diag) = if verify_tap_effect && !cfg.dry_run {
+        match detect_session_loss(&initial_norm) {
+            Some(loss) => {
+                log_warn(
+                    "mementomori",
+                    "收菜開始時遊戲不在遊戲內畫面（系統錯誤視窗/標題畫面），先重新登入",
+                );
+                let frame = recover_lost_session(
+                    driver,
+                    &profile,
+                    loss,
+                    &cfg,
+                    cancel_rx,
+                    &mut tap_seq,
+                    &mut total_executed_taps,
+                )
+                .await?;
+                let diag = inspect_mm_frame(&frame.data, frame.width, frame.height, &profile);
+                (frame, diag)
+            }
+            None => (initial_norm, initial_diag),
+        }
+    } else {
+        (initial_norm, initial_diag)
+    };
+
     // In live mode, automatically clear startup modals (e.g. Monthly Login Bonus, notices,
     // reward popups) before red-dot scanning and Stage 1 so taps never land on a covered nav bar.
     let working_norm = if !cfg.dry_run
@@ -1440,7 +1625,18 @@ where
         tap_ref_norm = Some(working_norm.clone());
     }
 
-    for (idx, stage) in planned_stages.iter().enumerate() {
+    // A stage cut short by a lost connection is put back at the front once, after the game is
+    // logged in again.
+    let mut queue: std::collections::VecDeque<(
+        usize,
+        &mm_daily_routine::MmHarvestStagePlan,
+        bool,
+    )> = planned_stages
+        .iter()
+        .enumerate()
+        .map(|(i, st)| (i, st, false))
+        .collect();
+    while let Some((idx, stage, is_retry)) = queue.pop_front() {
         if is_cancelled() {
             log_warn(
                 "mementomori",
@@ -1484,7 +1680,9 @@ where
             })
         });
 
-        total_planned_taps += stage.actions.len();
+        if !is_retry {
+            total_planned_taps += stage.actions.len();
+        }
 
         if cfg.only_when_red_dot_present && red_dot_seen == Some(false) {
             skipped_stages += 1;
@@ -1545,11 +1743,20 @@ where
         // Whether the step before this one really changed the screen (see
         // `needs_previous_effect`). A stage starts with a nav tap, so it begins as true.
         let mut prev_step_took_effect = true;
+        // Set when the screen turns into the connection-lost dialog / title screen.
+        let mut session_lost: Option<SessionLoss> = None;
 
         for action in &stage.actions {
             if is_cancelled() {
                 stage_notes.push("中途收到急停信號".into());
                 break;
+            }
+
+            if let Some(current) = tap_ref_norm.as_ref() {
+                if let Some(loss) = detect_session_loss(current) {
+                    session_lost = Some(loss);
+                    break;
+                }
             }
 
             if needs_previous_effect(&action.anchor_key) && !prev_step_took_effect {
@@ -1565,7 +1772,10 @@ where
             }
             prev_step_took_effect = false;
 
-            if action.anchor_key == "reward_dismiss_tap" {
+            if matches!(
+                action.anchor_key.as_str(),
+                "reward_dismiss_tap" | "popup_outside_tap"
+            ) {
                 if skip_next_dismiss {
                     skip_next_dismiss = false;
                     continue;
@@ -1822,7 +2032,9 @@ where
             }
 
             tap_seq += 1;
-            if gold_claim_anchors().contains(&action.anchor_key.as_str()) {
+            if gold_claim_anchors().contains(&action.anchor_key.as_str())
+                || action.anchor_key.starts_with("missions_chest_")
+            {
                 claimed_any = true;
             }
             let jittered = bounded_human_jitter(tap_point, tap_seq, cfg.jitter_radius_px);
@@ -1896,6 +2108,75 @@ where
                 total_executed_taps += 1;
                 tokio::time::sleep(Duration::from_millis(action.settle_ms)).await;
                 prev_step_took_effect = true;
+            }
+        }
+
+        if session_lost.is_none() {
+            if let Some(current) = tap_ref_norm.as_ref() {
+                session_lost = detect_session_loss(current);
+            }
+        }
+        if let Some(loss) = session_lost {
+            log_warn(
+                "mementomori",
+                format!(
+                    "階段「{}」被連線中斷打斷（{}），重新登入遊戲",
+                    stage.title_zh_tw,
+                    match loss {
+                        SessionLoss::ErrorDialog => "系統錯誤視窗",
+                        SessionLoss::TitleScreen => "已回到標題畫面",
+                    }
+                ),
+            );
+            let frame = recover_lost_session(
+                driver,
+                &profile,
+                loss,
+                &cfg,
+                cancel_rx,
+                &mut tap_seq,
+                &mut total_executed_taps,
+            )
+            .await?;
+            let diag = inspect_mm_frame(&frame.data, frame.width, frame.height, &profile);
+            let frame = if !diag.bottom_nav_visible || diag.modal_backdrop_dark {
+                clear_blocking_modals_before_hub(
+                    driver,
+                    &profile,
+                    &cfg,
+                    &debug_dir,
+                    ts,
+                    cancel_rx,
+                    frame,
+                    diag,
+                    &mut tap_seq,
+                    &mut total_executed_taps,
+                    &mut diamond_guard_blocks,
+                    &mut on_progress,
+                )
+                .await?
+                .0
+            } else {
+                frame
+            };
+            tap_ref_norm = Some(frame);
+            if !is_retry {
+                stage_outcomes.push(MmStageOutcomeDto {
+                    task_id: stage.task_id.as_str().to_owned(),
+                    title_zh_tw: stage.title_zh_tw.clone(),
+                    status: "RECONNECTED".into(),
+                    planned_taps: stage.actions.len(),
+                    executed_taps: stage_executed,
+                    skipped_disabled_taps: stage_skipped_disabled,
+                    blocked_diamond_guard_taps: stage_blocked_diamond,
+                    red_dot_seen,
+                    detail: "連線中斷（系統錯誤/回到標題），已重新登入，重試本階段".into(),
+                });
+                queue.push_front((idx, stage, true));
+                continue;
+            }
+            if stage_failure.is_none() {
+                stage_failure = Some("連線反覆中斷（重新登入並重試後仍被中斷）".into());
             }
         }
 
@@ -3289,6 +3570,124 @@ mod tests {
 
     /// The adventure map with the 報酬領取提示 popup open: a recoloured page whose 「領取」 button
     /// (`idle_reward_claim`) is painted in `claim_rgb`.
+    /// The `系統錯誤` dialog: grey scene, ivory card, a single stone 關閉 button in the middle,
+    /// text (stripes) in the title and button bands, flat ivory flanks.
+    fn synthetic_system_error_frame() -> RgbaFrame {
+        let mut f = synthetic_mm_lobby_frame(false);
+        paint_rect(&mut f, 0, 0, 1920, 1080, [120, 116, 116, 255]);
+        paint_rect(&mut f, 500, 330, 920, 420, [250, 249, 244, 255]);
+        for k in 0..40u32 {
+            paint_rect(&mut f, 760 + k * 10, 350, 4, 60, [60, 50, 45, 255]);
+        }
+        for k in 0..22u32 {
+            paint_rect(&mut f, 850 + k * 10, 640, 4, 56, [140, 140, 140, 255]);
+        }
+        f
+    }
+
+    fn synthetic_title_frame() -> RgbaFrame {
+        let mut f = synthetic_mm_lobby_frame(false);
+        paint_rect(&mut f, 0, 0, 1920, 1080, [150, 100, 170, 255]);
+        f
+    }
+
+    #[test]
+    fn the_connection_lost_dialog_and_the_title_screen_are_recognised_and_nothing_else_is() {
+        assert_eq!(
+            detect_session_loss(&synthetic_system_error_frame()),
+            Some(SessionLoss::ErrorDialog)
+        );
+        assert_eq!(
+            detect_session_loss(&synthetic_title_frame()),
+            Some(SessionLoss::TitleScreen)
+        );
+        assert_eq!(detect_session_loss(&synthetic_mm_lobby_frame(false)), None);
+        assert_eq!(detect_session_loss(&recolored_lobby_frame()), None);
+        // A two-button dialog on the same card (取消 / 確認 flanking the middle) is not the error
+        // dialog: its flanks are stone buttons, not flat ivory.
+        let mut two = synthetic_system_error_frame();
+        paint_rect(&mut two, 690, 640, 160, 56, [150, 150, 150, 255]);
+        paint_rect(&mut two, 1070, 640, 160, 56, [150, 150, 150, 255]);
+        assert_eq!(detect_session_loss(&two), None);
+    }
+
+    #[test]
+    fn the_mission_row_scan_finds_the_first_claimable_row_only() {
+        let (search, w, h) = gold_scan_for("missions_claim_row").expect("scan anchor");
+        assert!(gold_claim_anchors().contains(&"missions_claim_row"));
+        let mut list = RgbaFrame::solid(1920, 1080, [200, 196, 188, 255], 0);
+        // 前往 (stone), 已領取 (dim) rows: nothing to claim.
+        paint_rect(&mut list, 1522, 490, 200, 58, [130, 140, 150, 255]);
+        paint_rect(&mut list, 1522, 650, 200, 58, [110, 108, 104, 255]);
+        assert!(locate_gold_button(&list, search, w, h).is_none());
+        // A gold 領取 on the first row is found at its centre (1622, 379).
+        paint_rect(&mut list, 1522, 350, 200, 58, [212, 178, 92, 255]);
+        let found = locate_gold_button(&list, search, w, h).expect("gold row");
+        let (cx, cy) = (found.x + found.width / 2.0, found.y + found.height / 2.0);
+        assert!(
+            (cx - 1622.0).abs() <= 30.0 && (cy - 379.0).abs() <= 24.0,
+            "centre ({cx},{cy})"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_connection_is_logged_back_in_and_the_stage_is_retried() {
+        // rc.55 live run: the game threw `系統錯誤 代碼 3`, fell back to its title screen, and the
+        // runner kept tapping the wrong pages. Now: close the dialog, tap TAP TO START, wait for the
+        // game, then run the interrupted stage again.
+        let (ledger, dir) = temp_ledger("session-loss");
+        mark_calibrated(&ledger);
+        let mut friends_page = recolored_lobby_frame();
+        paste_template(&mut friends_page, "claim_gift_all", 1556, 868);
+        let driver = MockReplayDriver::from_frames(
+            "mock://mm-session-loss",
+            "MM Session Loss",
+            vec![
+                synthetic_mm_lobby_frame(false), // 0: initial
+                synthetic_system_error_frame(),  // 1: after nav_lobby the connection is lost
+                synthetic_title_frame(),         // 2: after closing the dialog
+                synthetic_mm_lobby_frame(false), // 3: after TAP TO START
+                synthetic_mm_lobby_frame(false), // 4: retry, nav_lobby
+                friends_page,                    // 5: lobby_friends
+                synthetic_mm_lobby_frame(false), // 6: claim
+                recolored_lobby_frame(),         // 7: dismiss
+                synthetic_mm_lobby_frame(false), // 8: back
+            ],
+            true,
+        )
+        .unwrap()
+        .with_advance_on_tap();
+        let res = run_mm_daily_harvest_checked(
+            &driver,
+            &live_params(vec!["friend_points".into()]),
+            &ledger,
+            None,
+            |_, _| {},
+            true,
+        )
+        .await
+        .expect("the run must survive a lost connection");
+        assert!(
+            res.stages.iter().any(|s| s.status == "RECONNECTED"),
+            "{:?}",
+            res.stages
+        );
+        let last = res.stages.last().unwrap();
+        assert_eq!(last.status, "COMPLETED", "{last:?}");
+        assert_eq!(res.completed_stages, 1);
+        let (x1, y1) = tap_logical(&driver, 1);
+        assert!(
+            (x1 - 960.0).abs() <= 12.0 && (y1 - 676.0).abs() <= 12.0,
+            "the dialog 關閉 was not tapped: ({x1},{y1})"
+        );
+        let (x2, y2) = tap_logical(&driver, 2);
+        assert!(
+            (x2 - 960.0).abs() <= 12.0 && (y2 - 960.0).abs() <= 12.0,
+            "TAP TO START was not tapped: ({x2},{y2})"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn idle_popup_frame(claim_rgb: [u8; 4]) -> RgbaFrame {
         let mut frame = recolored_lobby_frame();
         paint_rect(&mut frame, 830, 900, 260, 74, claim_rgb);
@@ -3361,6 +3760,7 @@ mod tests {
             "stage_sweep_confirm",
             "cave_skip_confirm",
             "fountain_auto_dispatch",
+            "tower_sweep_confirm",
         ] {
             assert!(needs_previous_effect(key), "{key}");
         }

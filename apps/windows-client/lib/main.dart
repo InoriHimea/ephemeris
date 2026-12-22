@@ -47,6 +47,7 @@ class _EphemerisShellState extends State<EphemerisShell> {
   final DaemonService _daemon = DaemonService();
   late final AppLifecycleListener _lifecycleListener;
   int _navIndex = 0;
+  bool _mmPageActive = false;
   bool _exitDialogOpen = false;
 
   @override
@@ -61,6 +62,8 @@ class _EphemerisShellState extends State<EphemerisShell> {
 
   @override
   void dispose() {
+    _mmPageActive = false;
+    _daemon.stopMmAutoRefresh();
     _lifecycleListener.dispose();
     _daemon.dispose();
     super.dispose();
@@ -70,6 +73,24 @@ class _EphemerisShellState extends State<EphemerisShell> {
     if (!mounted) return AppExitResponse.exit;
     final shouldExit = await _showExitConfirmationDialog(context);
     return shouldExit ? AppExitResponse.exit : AppExitResponse.cancel;
+  }
+
+  void _selectNav(int i) {
+    setState(() => _navIndex = i);
+    _syncMmAutoRefresh();
+  }
+
+  /// The MM page screenshots the emulator on a timer only while it is the
+  /// visible tab (index 8).
+  void _syncMmAutoRefresh() {
+    final active = _navIndex == 8;
+    if (active == _mmPageActive) return;
+    _mmPageActive = active;
+    if (active) {
+      _daemon.startMmAutoRefresh();
+    } else {
+      _daemon.stopMmAutoRefresh();
+    }
   }
 
   @override
@@ -162,7 +183,7 @@ class _EphemerisShellState extends State<EphemerisShell> {
                             : (_daemon.connecting ? '连接中...' : '未连接守护进程'),
                         style: const TextStyle(fontSize: 12),
                       ),
-                      onPressed: () => setState(() => _navIndex = 8),
+                      onPressed: () => _selectNav(8),
                     ),
                   ),
                   if (!_daemon.connected && !_daemon.connecting)
@@ -215,7 +236,7 @@ class _EphemerisShellState extends State<EphemerisShell> {
                                 child: IntrinsicHeight(
                                   child: NavigationRail(
                                     selectedIndex: _navIndex,
-                                    onDestinationSelected: (i) => setState(() => _navIndex = i),
+                                    onDestinationSelected: _selectNav,
                                     labelType: NavigationRailLabelType.all,
                                     destinations: [
                                       const NavigationRailDestination(
@@ -288,7 +309,7 @@ class _EphemerisShellState extends State<EphemerisShell> {
                   ),
                   // Live status footer bar (click to jump straight to Live Runtime Logs)
                   InkWell(
-                    onTap: () => setState(() => _navIndex = 7),
+                    onTap: () => _selectNav(7),
                     child: Container(
                       width: double.infinity,
                       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),

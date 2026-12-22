@@ -211,6 +211,18 @@ class _MementoMoriPageState extends State<MementoMoriPage> {
     ctrl.dispose();
   }
 
+  static String? _newestOverlay(String? a, String? b) {
+    if (a == null) return b;
+    if (b == null) return a;
+    try {
+      return File(b).lastModifiedSync().isAfter(File(a).lastModifiedSync())
+          ? b
+          : a;
+    } catch (_) {
+      return a;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final d = widget.daemon;
@@ -220,8 +232,12 @@ class _MementoMoriPageState extends State<MementoMoriPage> {
     final anchors = d.mmAnchors;
     final inspect = d.lastMmInspect;
     final harvest = d.lastMmHarvest;
-    final previewPath =
-        harvest?.beforeOverlayPath ?? inspect?.overlayOutputPath;
+    // Show whichever overlay is newer: the live diagnosis or the one a
+    // harvest captured before its first tap.
+    final previewPath = _newestOverlay(
+      inspect?.overlayOutputPath,
+      harvest?.beforeOverlayPath,
+    );
 
     return Padding(
       padding: const EdgeInsets.all(16),
@@ -306,7 +322,10 @@ class _MementoMoriPageState extends State<MementoMoriPage> {
                                   ))
                               .toList(),
                           onChanged: (v) {
-                            if (v != null) d.selectDevice(v);
+                            if (v != null) {
+                              d.selectDevice(v);
+                              d.refreshMmNow();
+                            }
                           },
                         ),
                       ),
@@ -373,6 +392,31 @@ class _MementoMoriPageState extends State<MementoMoriPage> {
                                 d.inspectMementoMori(deviceUri: activeDevice),
                         icon: const Icon(Icons.camera_alt_outlined, size: 18),
                         label: const Text('實機截屏診斷（紅點 & 錨點疊加圖）'),
+                      ),
+                      FilterChip(
+                        visualDensity: VisualDensity.compact,
+                        selected: d.mmAutoRefresh,
+                        label: Text(
+                          d.mmAutoRefresh
+                              ? '定時刷新 ${d.mmRefreshIntervalSec}s'
+                              : '定時刷新已關',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                        onSelected: (v) => d.setMmAutoRefresh(v),
+                      ),
+                      DropdownButton<int>(
+                        value: d.mmRefreshIntervalSec,
+                        isDense: true,
+                        underline: const SizedBox.shrink(),
+                        items: const [2, 3, 5, 10, 30]
+                            .map((sec) => DropdownMenuItem(
+                                value: sec, child: Text('$sec 秒')))
+                            .toList(),
+                        onChanged: (sec) {
+                          if (sec != null) {
+                            d.setMmAutoRefresh(true, intervalSec: sec);
+                          }
+                        },
                       ),
                       FilledButton.icon(
                         onPressed:
@@ -512,7 +556,7 @@ class _MementoMoriPageState extends State<MementoMoriPage> {
                                     )
                                   : const Center(
                                       child: Text(
-                                        '點擊上方「實機截屏診斷」或「收菜試運行 (Dry-Run)」後，\n這裡會顯示帶紅點/錨點/抽卡禁區框的 MuMu 12 畫面。',
+                                        '開啟「定時刷新」或點擊上方「實機截屏診斷」後，\n這裡會顯示帶紅點/錨點/抽卡禁區框的 MuMu 12 畫面。',
                                         textAlign: TextAlign.center,
                                         style: TextStyle(color: Colors.white70),
                                       ),
@@ -590,7 +634,9 @@ class _MementoMoriPageState extends State<MementoMoriPage> {
                                               ? Colors.green.shade700
                                               : (st.status == 'DRY_RUN_PLANNED'
                                                   ? Colors.blue.shade700
-                                                  : Colors.grey.shade600));
+                                                  : (st.status == 'RECONNECTED'
+                                                      ? Colors.amber.shade800
+                                                      : Colors.grey.shade600)));
                                       return ListTile(
                                         dense: true,
                                         leading: Icon(

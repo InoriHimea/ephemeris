@@ -381,6 +381,72 @@ pub const ANCHOR_CATALOG: &[MmAnchorMeta] = &[
         group: "guard",
         scan_red_dot: false,
     },
+    MmAnchorMeta {
+        key: "tower_sweep_confirm",
+        label_zh_tw: "無窮之塔・自動掃蕩確認「掃蕩」",
+        group: "trials",
+        scan_red_dot: false,
+    },
+    MmAnchorMeta {
+        key: "tower_result_dismiss",
+        label_zh_tw: "無窮之塔・關閉戰利品（點彈窗外左側空白）",
+        group: "trials",
+        scan_red_dot: false,
+    },
+    MmAnchorMeta {
+        key: "missions_claim_row",
+        label_zh_tw: "任務・逐行金色領取（掃描定位）",
+        group: "lobby",
+        scan_red_dot: false,
+    },
+    MmAnchorMeta {
+        key: "missions_chest_1",
+        label_zh_tw: "任務・活躍度寶箱 20",
+        group: "lobby",
+        scan_red_dot: false,
+    },
+    MmAnchorMeta {
+        key: "missions_chest_2",
+        label_zh_tw: "任務・活躍度寶箱 40",
+        group: "lobby",
+        scan_red_dot: false,
+    },
+    MmAnchorMeta {
+        key: "missions_chest_3",
+        label_zh_tw: "任務・活躍度寶箱 60",
+        group: "lobby",
+        scan_red_dot: false,
+    },
+    MmAnchorMeta {
+        key: "missions_chest_4",
+        label_zh_tw: "任務・活躍度寶箱 80",
+        group: "lobby",
+        scan_red_dot: false,
+    },
+    MmAnchorMeta {
+        key: "missions_tab_weekly",
+        label_zh_tw: "任務・「每週」頁簽",
+        group: "lobby",
+        scan_red_dot: false,
+    },
+    MmAnchorMeta {
+        key: "popup_outside_tap",
+        label_zh_tw: "通用・點彈窗外下方空白關閉獎勵/確認獎勵",
+        group: "common",
+        scan_red_dot: false,
+    },
+    MmAnchorMeta {
+        key: "system_error_close",
+        label_zh_tw: "系統錯誤（連線中斷）・關閉",
+        group: "common",
+        scan_red_dot: false,
+    },
+    MmAnchorMeta {
+        key: "title_tap_start",
+        label_zh_tw: "標題畫面・TAP TO START",
+        group: "common",
+        scan_red_dot: false,
+    },
 ];
 
 /// Persistent, user-calibratable `1920x1080` anchor & forbidden-zone profile for MementoMori.
@@ -678,6 +744,53 @@ impl MmAnchorProfile {
         anchors.insert(
             "stage_sweep_confirm".into(),
             LogicalRect::new(1056.0, 672.0, 120.0, 56.0),
+        );
+
+        // Added 2026-12-23 (rc.56) from the 2026-12-22/23 live run: tower auto-sweep dialog,
+        // mission rows / activity chests / weekly tab, and connection-loss recovery.
+        anchors.insert(
+            "tower_sweep_confirm".into(),
+            LogicalRect::new(1054.0, 672.0, 120.0, 56.0),
+        );
+        anchors.insert(
+            "tower_result_dismiss".into(),
+            LogicalRect::new(140.0, 332.0, 120.0, 56.0),
+        );
+        anchors.insert(
+            "missions_claim_row".into(),
+            LogicalRect::new(1522.0, 350.0, 200.0, 58.0),
+        );
+        anchors.insert(
+            "missions_chest_1".into(),
+            LogicalRect::new(226.0, 820.0, 80.0, 72.0),
+        );
+        anchors.insert(
+            "missions_chest_2".into(),
+            LogicalRect::new(328.0, 820.0, 80.0, 72.0),
+        );
+        anchors.insert(
+            "missions_chest_3".into(),
+            LogicalRect::new(432.0, 820.0, 80.0, 72.0),
+        );
+        anchors.insert(
+            "missions_chest_4".into(),
+            LogicalRect::new(536.0, 820.0, 80.0, 72.0),
+        );
+        anchors.insert(
+            "missions_tab_weekly".into(),
+            LogicalRect::new(860.0, 135.0, 200.0, 64.0),
+        );
+        anchors.insert(
+            "popup_outside_tap".into(),
+            LogicalRect::new(900.0, 962.0, 120.0, 46.0),
+        );
+        anchors.insert(
+            "system_error_close".into(),
+            LogicalRect::new(900.0, 648.0, 120.0, 56.0),
+        );
+        anchors.insert(
+            "title_tap_start".into(),
+            LogicalRect::new(840.0, 932.0, 240.0, 56.0),
         );
 
         let forbidden_zones = vec![
