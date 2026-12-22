@@ -615,6 +615,9 @@ fn button_template_for(anchor_key: &str) -> Option<(&'static str, f32, f32)> {
         // Rows move up as they are claimed, so look further down the list than the first row.
         "missions_claim_all" => ("claim_row", 150.0, 260.0),
         "guild_raid_sweep" | "tower_sweep" => ("sweep", 170.0, 80.0),
+        // The main-line stage popup shows the same stone `掃蕩`: gating it by label means a popup
+        // that never opened skips the step instead of tapping a map node (which starts a battle).
+        "stage_sweep" => ("sweep", 170.0, 80.0),
         "adventure_fast_battle_execute" => ("fast_battle", 150.0, 80.0),
         "arena_challenge_open" => ("arena_challenge", 100.0, 90.0),
         "arena_battle_start" => ("start_battle", 150.0, 80.0),
@@ -657,6 +660,17 @@ fn gold_scan_for(anchor_key: &str) -> Option<(LogicalRect, f32, f32)> {
         "world_reward_claim" => Some((LogicalRect::new(1330.0, 240.0, 260.0, 700.0), 200.0, 64.0)),
         _ => None,
     }
+}
+
+/// Confirmation buttons of a dialog that the step before them is supposed to have opened. They
+/// are blind fixed anchors: pressed while their dialog is absent they land on the page behind it
+/// (the `掃蕩` confirm anchor sits mid-screen, over the adventure map when its popup is absent),
+/// so they are only pressed when the previous step really changed the screen.
+fn needs_previous_effect(anchor_key: &str) -> bool {
+    matches!(
+        anchor_key,
+        "stage_sweep_confirm" | "cave_skip_confirm" | "fountain_auto_dispatch"
+    )
 }
 
 /// Finds the bright-gold button inside `search`: slides a `w`x`h` window over it and returns the
@@ -1528,12 +1542,28 @@ where
         // The claim just before was skipped (dim), so the reward popup that would follow it does
         // not exist: its dismiss tap would land on the open page for no reason.
         let mut skip_next_dismiss = false;
+        // Whether the step before this one really changed the screen (see
+        // `needs_previous_effect`). A stage starts with a nav tap, so it begins as true.
+        let mut prev_step_took_effect = true;
 
         for action in &stage.actions {
             if is_cancelled() {
                 stage_notes.push("中途收到急停信號".into());
                 break;
             }
+
+            if needs_previous_effect(&action.anchor_key) && !prev_step_took_effect {
+                log_info(
+                    "mementomori",
+                    format!(
+                        "「{}」的確認視窗沒有出現（上一步未生效），跳過此步以免誤點背後頁面",
+                        action.label_zh_tw
+                    ),
+                );
+                stage_notes.push(format!("{}[確認視窗未出現，已跳過]", action.label_zh_tw));
+                continue;
+            }
+            prev_step_took_effect = false;
 
             if action.anchor_key == "reward_dismiss_tap" {
                 if skip_next_dismiss {
@@ -1816,6 +1846,7 @@ where
                 total_executed_taps += 1;
                 tokio::time::sleep(Duration::from_millis(action.settle_ms)).await;
                 tap_ref_norm = Some(capture_norm_frame(driver).await?);
+                prev_step_took_effect = true;
                 continue;
             }
 
@@ -1832,6 +1863,8 @@ where
                 .await?;
                 stage_executed += taps;
                 total_executed_taps += taps;
+                // Computed before the `if let`, which moves the failure reason out of `verdict`.
+                let took_effect = matches!(verdict, TapVerdict::Effect);
                 if let TapVerdict::Failed(reason) = verdict {
                     let mut evidence = Vec::new();
                     if evidence_failures < MM_MAX_EVIDENCE_FAILURES {
@@ -1855,12 +1888,14 @@ where
                     tap_ref_norm = Some(after);
                     break;
                 }
+                prev_step_took_effect = took_effect;
                 tap_ref_norm = Some(after);
             } else {
                 driver.tap(jittered, Duration::from_millis(75)).await?;
                 stage_executed += 1;
                 total_executed_taps += 1;
                 tokio::time::sleep(Duration::from_millis(action.settle_ms)).await;
+                prev_step_took_effect = true;
             }
         }
 
@@ -3016,6 +3051,7 @@ mod tests {
             "missions_claim_all",
             "guild_raid_sweep",
             "tower_sweep",
+            "stage_sweep",
             "adventure_fast_battle_execute",
             "arena_challenge_open",
             "arena_battle_start",
@@ -3317,6 +3353,64 @@ mod tests {
                 .any(|(x, y)| (x - 960.0).abs() <= 20.0 && (y - 940.0).abs() <= 20.0),
             "a dim 領取 must not be tapped: {taps:?}"
         );
+    }
+
+    #[test]
+    fn dependent_confirm_steps_are_exactly_the_blind_dialog_confirmations() {
+        for key in [
+            "stage_sweep_confirm",
+            "cave_skip_confirm",
+            "fountain_auto_dispatch",
+        ] {
+            assert!(needs_previous_effect(key), "{key}");
+        }
+        // Ordinary steps are never gated on the one before them.
+        for key in [
+            "nav_lobby",
+            "stage_sweep",
+            "idle_reward_claim",
+            "back_button",
+        ] {
+            assert!(!needs_previous_effect(key), "{key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sweep_confirm_is_not_pressed_when_the_stage_popup_never_opened() {
+        // Pressing the confirm anchor over the bare adventure map would tap whatever is behind the
+        // missing popup (a map node). With no 「掃蕩」 label on screen (the popup is not
+        // open) the sweep step is skipped, and the confirm that depends on it must be skipped
+        // too instead of being tapped blind.
+        let (ledger, dir) = temp_ledger("sweep-no-popup");
+        mark_calibrated(&ledger);
+        let driver = MockReplayDriver::from_frames(
+            "mock://mm-sweep-no-popup",
+            "MM Sweep No Popup",
+            vec![synthetic_mm_lobby_frame(false)],
+            true,
+        )
+        .unwrap();
+        let res = run_mm_daily_harvest_checked(
+            &driver,
+            &live_params(vec!["stage_sweep".into()]),
+            &ledger,
+            None,
+            |_, _| {},
+            true,
+        )
+        .await
+        .expect("a missing popup is a skip, not an error");
+        assert!(
+            res.stages[0].detail.contains("確認視窗未出現"),
+            "{:?}",
+            res.stages[0]
+        );
+        let confirm = (1116.0, 700.0);
+        let pressed = (0..driver.recorded_inputs().len())
+            .map(|i| tap_logical(&driver, i))
+            .any(|(x, y)| (x - confirm.0).abs() <= 25.0 && (y - confirm.1).abs() <= 25.0);
+        assert!(!pressed, "the confirm anchor was tapped blind");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

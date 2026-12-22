@@ -615,7 +615,7 @@ impl MmAnchorProfile {
         // world reward, fountain auto-expedition, time-space cave and the reserved trials pages.
         anchors.insert(
             "adventure_idle_bag".into(),
-            LogicalRect::new(880.0, 690.0, 160.0, 110.0),
+            LogicalRect::new(720.0, 630.0, 160.0, 120.0),
         );
         anchors.insert(
             "idle_reward_claim".into(),
@@ -623,15 +623,15 @@ impl MmAnchorProfile {
         );
         anchors.insert(
             "lobby_monthly_signin".into(),
-            LogicalRect::new(130.0, 330.0, 175.0, 140.0),
+            LogicalRect::new(90.0, 285.0, 160.0, 120.0),
         );
         anchors.insert(
             "lobby_event_signin".into(),
-            LogicalRect::new(134.0, 600.0, 150.0, 150.0),
+            LogicalRect::new(100.0, 575.0, 150.0, 130.0),
         );
         anchors.insert(
             "lobby_world_reward".into(),
-            LogicalRect::new(321.0, 190.0, 170.0, 110.0),
+            LogicalRect::new(311.0, 167.0, 170.0, 110.0),
         );
         anchors.insert(
             "world_reward_claim".into(),

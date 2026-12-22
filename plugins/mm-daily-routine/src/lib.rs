@@ -222,6 +222,7 @@ fn anchor_tolerates_no_change(anchor_key: &str) -> bool {
             | "arena_battle_skip"
             | "login_bonus_cancel"
             | "adventure_idle_bag"
+            | "stage_node_next"
             | "lobby_event_signin"
             | "fountain_auto_expedition"
             | "fountain_auto_dispatch"
@@ -977,7 +978,7 @@ pub fn plan_daily_harvest(
                     false,
                 )?;
                 safety_notes.push(
-                    "掃蕩消耗免費挑戰次數（非鑽石）；「＋」買次數在禁區；結算關閉後直接回大廳，不點畫面中部（曾誤觸節點開戰）".into(),
+                    "掃蕩消耗免費挑戰次數（非鑽石）；「＋」買次數在禁區；結算關閉後直接回大廳，不連點畫面中部（避免點到背後地圖節點）".into(),
                 );
             }
             MmDailyTaskId::BattleLeagueFree => {
@@ -1516,6 +1517,9 @@ mod tests {
         let profile = MmAnchorProfile::default_global_zh_tw();
         let stages = plan_daily_harvest(&MmDailyConfig::default(), &profile).unwrap();
         for a in stages.iter().flat_map(|s| s.actions.iter()) {
+            // Dismiss-style taps, plus conditional open/confirm taps whose target may legitimately
+            // be absent (a popup already closed, an event icon after the event ended, the cave
+            // sandglass used up today, an all-dispatched fountain, a map node that moved on).
             let expect_tolerant = matches!(
                 a.anchor_key.as_str(),
                 "reward_dismiss_tap"
@@ -1524,6 +1528,14 @@ mod tests {
                     | "dialog_cancel"
                     | "dialog_close"
                     | "arena_battle_skip"
+                    | "login_bonus_cancel"
+                    | "adventure_idle_bag"
+                    | "stage_node_next"
+                    | "lobby_event_signin"
+                    | "fountain_auto_expedition"
+                    | "fountain_auto_dispatch"
+                    | "cave_skip"
+                    | "cave_skip_confirm"
             ) || a.anchor_key.starts_with("nav_");
             assert_eq!(a.tolerate_no_change, expect_tolerant, "{}", a.anchor_key);
         }
