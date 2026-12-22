@@ -738,7 +738,9 @@ pub fn shortest_mm_nav_path(start: MmScreenState, goal: MmScreenState) -> Option
         MmNavStep {
             from: MmScreenState::GiftBoxModal,
             to: MmScreenState::Lobby,
-            anchor_key: "modal_close",
+            // The top-right icon of this sheet is the 「？」help button (it opens the 指南 page);
+            // the way out is the stone 「關閉」 at the bottom centre.
+            anchor_key: "dialog_close",
             label_zh_tw: "關閉禮物箱",
         },
         MmNavStep {
@@ -922,6 +924,21 @@ pub fn is_login_bonus_claim_active(
         && stats.mean_saturation >= 0.22
         && warm >= 0.45
         && (85.0..=220.0).contains(&stats.mean_luma)
+}
+
+/// Stricter sibling of [`is_login_bonus_claim_active`] for the gold 「全部領取」 button of the gift
+/// box: `true` only while the button shows its bright gold fill (a claimable gift). A greyed
+/// button — nothing left to claim — is a dim brown. Measured on real frames with the rect placed
+/// by template matching and jittered ±10px: claimable sat 0.30–0.38 / warm 0.73–0.78 / luma 144–168;
+/// greyed sat 0.29–0.37 / warm 0.21–0.44 / luma 77–94. The thresholds sit mid-gap on warm and luma
+/// (the loose probe's 85 luma floor was only a few units above the greyed button).
+pub fn is_gold_button_active(rgba: &[u8], width: u32, height: u32, rect: LogicalRect) -> bool {
+    let stats = sample_region_color_stats(rgba, width, height, rect);
+    let warm = nav_slot_warm_glow_ratio(rgba, width, height, rect);
+    stats.pixel_count > 0
+        && stats.mean_saturation >= 0.22
+        && warm >= 0.60
+        && (115.0..=220.0).contains(&stats.mean_luma)
 }
 
 /// Title band of the event sign-in popup: the big dark heading (`佳節簽到獎勵` etc.) sits over the
@@ -1534,6 +1551,69 @@ mod tests {
         assert!((c.x - 1655.0).abs() < 1.0 && (c.y - 916.0).abs() < 1.0);
         let x = profile.anchor_center("modal_close").unwrap();
         assert!((1774.0..=1839.0).contains(&x.x) && (40.0..=115.0).contains(&x.y));
+    }
+
+    #[test]
+    fn the_gold_probe_tells_a_claimable_gift_button_from_a_spent_one() {
+        let (w, h) = (1920u32, 1080u32);
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        let rect = profile.anchors["gift_claim_all"];
+        let paint = |rgb: [u8; 4]| -> Vec<u8> {
+            let mut f = vec![0u8; (w * h * 4) as usize];
+            for px in f.as_chunks_mut::<4>().0.iter_mut() {
+                *px = [250, 248, 245, 255];
+            }
+            for y in (rect.y as u32)..((rect.y + rect.height) as u32) {
+                for x in (rect.x as u32)..((rect.x + rect.width) as u32) {
+                    let i = ((y * w + x) * 4) as usize;
+                    f[i..i + 4].copy_from_slice(&rgb);
+                }
+            }
+            f
+        };
+        // Bright gold = a gift can be claimed (real frame: sat 0.37 / warm 0.78 / luma 156).
+        assert!(is_gold_button_active(
+            &paint([212, 178, 92, 255]),
+            w,
+            h,
+            rect
+        ));
+        // The spent button is a dim brown (real frame: warm 0.35 / luma 82): not claimable, and it
+        // sits only a few luma units under the loose probe's floor, hence the stricter gate.
+        assert!(!is_gold_button_active(
+            &paint([100, 76, 56, 255]),
+            w,
+            h,
+            rect
+        ));
+        // A flat grey stone button and the ivory page behind are not gold either.
+        assert!(!is_gold_button_active(
+            &paint([150, 148, 146, 255]),
+            w,
+            h,
+            rect
+        ));
+        assert!(!is_gold_button_active(
+            &paint([250, 248, 245, 255]),
+            w,
+            h,
+            rect
+        ));
+    }
+
+    #[test]
+    fn the_gift_box_is_left_by_its_bottom_close_not_the_help_icon() {
+        // Its top-right icon is the 「？」 help button; `modal_close` there opens the 指南 page.
+        let nav = shortest_mm_nav_path(MmScreenState::GiftBoxModal, MmScreenState::Lobby)
+            .expect("gift box -> lobby path must exist");
+        assert_eq!(
+            nav.iter().map(|s| s.anchor_key).collect::<Vec<_>>(),
+            vec!["dialog_close"]
+        );
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        let c = profile.anchor_center("dialog_close").unwrap();
+        // Real 關閉 button: x 830-1090, y 921-999 on 1920x1080.
+        assert!((830.0..=1090.0).contains(&c.x) && (921.0..=999.0).contains(&c.y));
     }
 
     /// A non-modal sub-screen: cream page with a dark textured bottom nav bar. `centre_ink` paints

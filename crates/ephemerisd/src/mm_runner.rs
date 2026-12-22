@@ -34,8 +34,8 @@ use core_vision::{
 };
 use ephemeris_plugin_sdk::{LogicalPoint, LogicalRect, SessionId, LOGICAL_HEIGHT, LOGICAL_WIDTH};
 use game_mementomori::{
-    inspect_mm_frame, is_login_bonus_claim_active, MmAnchorProfile, MmFrameDiagnostic,
-    MmScreenState, GAME_ID,
+    inspect_mm_frame, is_gold_button_active, is_login_bonus_claim_active, MmAnchorProfile,
+    MmFrameDiagnostic, MmScreenState, GAME_ID,
 };
 use mm_daily_routine::{plan_daily_harvest, MmDailyConfig, MmDailyTaskId, MmTapAction, PLUGIN_ID};
 use serde_json::json;
@@ -337,7 +337,27 @@ where
                 )
                 .await?;
             }
-            MmScreenState::MissionsModal | MmScreenState::GiftBoxModal => {
+            MmScreenState::GiftBoxModal => {
+                // The gift box's top-right icon is the 「？」 help button (it opens the 指南 page),
+                // so only the stone 「關閉」 at the bottom centre is a safe way out. The claim-all
+                // button is owned by the gift-box stage; preflight never taps it.
+                log_info(
+                    "mementomori",
+                    "前置清理：禮物箱彈窗（右上角是幫助按鈕），點底部「關閉」退出",
+                );
+                tap_guarded_anchor(
+                    driver,
+                    profile,
+                    "dialog_close",
+                    "禮物箱・關閉",
+                    cfg.jitter_radius_px,
+                    settle,
+                    tap_seq,
+                    total_executed_taps,
+                )
+                .await?;
+            }
+            MmScreenState::MissionsModal => {
                 let (key, label) = match attempt % 3 {
                     0 => ("modal_close", "關閉全螢幕彈窗 (X)"),
                     1 => ("login_bonus_cancel", "回退點擊取消關閉彈窗"),
@@ -439,6 +459,10 @@ const MM_SETTLE_STABLE_DIFF: f32 = 0.01;
 /// real page seen; sparse cream sub-pages are untested.
 const MM_LOADING_MIN_MEDIAN_LUMA: u8 = 225;
 const MM_LOADING_MIN_FLAT_RATIO: f32 = 0.80;
+/// A real `Loading` page is almost perfectly uniform (measured std 7.8–8.5 on real frames); a
+/// rendered bright page such as the 指南 help sheet (median 252, flat 0.844 but std 52.7 — it has
+/// text rows) must not be mistaken for one, or the settle wait stalls 45s on a finished page.
+const MM_LOADING_MAX_STD: f32 = 15.0;
 /// Failure-evidence screenshot pairs saved per run (before/after PNG of the step that failed).
 const MM_MAX_EVIDENCE_FAILURES: usize = 6;
 /// Mean luma (0-255) below which a frame counts as a blank/black screen — what a vanished or
@@ -472,12 +496,13 @@ fn frame_change_ratio(before: &RgbaFrame, after: &RgbaFrame) -> f32 {
     )
 }
 
-/// `(median luma, share of content-band pixels within ±12 of that median)` of a normalized frame.
-/// The band is rows 130..930 of the 1080p frame (between the title bar and the bottom nav).
-fn frame_flatness(frame: &RgbaFrame) -> (u8, f32) {
+/// `(median luma, share of content-band pixels within ±12 of that median, luma std)` of a
+/// normalized frame. The band is rows 130..930 of the 1080p frame (between the title bar and the
+/// bottom nav).
+fn frame_flatness(frame: &RgbaFrame) -> (u8, f32, f32) {
     let (w, h) = (frame.width as usize, frame.height as usize);
     if w == 0 || h < 931 || frame.data.len() < w * h * 4 {
-        return (0, 0.0);
+        return (0, 0.0, 0.0);
     }
     let (y0, y1) = (130 * h / 1080, 930 * h / 1080);
     let mut hist = [0u32; 256];
@@ -495,7 +520,7 @@ fn frame_flatness(frame: &RgbaFrame) -> (u8, f32) {
         }
     }
     if total == 0 {
-        return (0, 0.0);
+        return (0, 0.0, 0.0);
     }
     let (mut acc, mut median) = (0u32, 0usize);
     for (v, n) in hist.iter().enumerate() {
@@ -508,7 +533,14 @@ fn frame_flatness(frame: &RgbaFrame) -> (u8, f32) {
     let lo = median.saturating_sub(12);
     let hi = (median + 12).min(255);
     let flat: u32 = hist[lo..=hi].iter().sum();
-    (median as u8, flat as f32 / total as f32)
+    // Std over the same sampled band (two-pass on the histogram, no second frame scan).
+    let mut var_sum = 0u64;
+    for (v, n) in hist.iter().enumerate() {
+        let d = v as i64 - median as i64;
+        var_sum += (*n as u64) * (d * d) as u64;
+    }
+    let std = (var_sum as f64 / total as f64).sqrt() as f32;
+    (median as u8, flat as f32 / total as f32, std)
 }
 
 /// `true` while the game shows its blank cream `Loading` page (or a black frame between scenes):
@@ -517,8 +549,10 @@ fn frame_looks_loading(frame: &RgbaFrame) -> bool {
     if frame_is_blank(frame) {
         return true;
     }
-    let (median, flat) = frame_flatness(frame);
-    median >= MM_LOADING_MIN_MEDIAN_LUMA && flat >= MM_LOADING_MIN_FLAT_RATIO
+    let (median, flat, std) = frame_flatness(frame);
+    median >= MM_LOADING_MIN_MEDIAN_LUMA
+        && flat >= MM_LOADING_MIN_FLAT_RATIO
+        && std <= MM_LOADING_MAX_STD
 }
 
 async fn capture_norm_frame(driver: &dyn DeviceDriver) -> Result<RgbaFrame> {
@@ -594,6 +628,17 @@ fn button_template_for(anchor_key: &str) -> Option<(&'static str, f32, f32)> {
 /// there is nothing to "settle" on. The next step waits for the `跳過` button instead.
 fn is_blind_tap(anchor_key: &str) -> bool {
     anchor_key == "arena_battle_start"
+}
+
+/// Anchors whose button is bright gold while a free claim is available and dim brown once it is
+/// spent. Their greyed state still matches the label template, so the strict
+/// [`is_gold_button_active`] probe — not the stone-button-friendly no-probe policy — applies:
+/// dim means the stage has nothing to claim (COMPLETED_EMPTY), never a failed tap.
+/// Stone buttons (friends 全部領取/贈送, the 掃蕩 buttons) are *not* listed: they stay probe-free.
+/// Only anchors whose active and greyed colours were measured on real frames belong here (the
+/// gift box so far); the event sign-in popup has its own preflight branch.
+fn gold_claim_anchors() -> &'static [&'static str] {
+    &["gift_claim_all"]
 }
 
 /// Where a live step should tap, judged on the latest settled frame.
@@ -1405,11 +1450,20 @@ where
         let mut stage_notes = Vec::new();
         let mut stage_failure: Option<String> = None;
         let mut stage_gem_block: Option<String> = None;
+        // Set when a gold-family claim button is probed dim (nothing left to claim): the stage
+        // ends as COMPLETED_EMPTY instead of waiting for a no-effect tap and failing.
+        let mut no_claim_this_stage = false;
 
         for action in &stage.actions {
             if is_cancelled() {
                 stage_notes.push("中途收到急停信號".into());
                 break;
+            }
+
+            // Nothing was claimed, so there is no reward popup to dismiss: that tap would land on
+            // the open sheet for no reason. The closing step after it still runs.
+            if no_claim_this_stage && action.anchor_key == "reward_dismiss_tap" {
+                continue;
             }
 
             // Gem-cost guard (every gem spend in the game is behind a `需要 N` confirmation): if
@@ -1570,6 +1624,37 @@ where
                         // colour probe here: the grey stone buttons (friends `全部領取/贈送`, the
                         // `掃蕩` buttons) read as "disabled" to it and were skipped silently, while a
                         // genuinely greyed label does not reach the match threshold (0.46 < 0.55).
+                        // Exception — the gold-family claim buttons: their *greyed* state still
+                        // matches its label template, so "nothing left to claim" would otherwise be
+                        // discovered only after two no-effect taps and fail the stage (rc.50 run 2,
+                        // gift box). For these anchors a strict gold probe decides before tapping:
+                        // gold = claim (as before), dim brown = nothing left -> the whole stage is
+                        // COMPLETED_EMPTY, never a failure.
+                        if let Some(probe_rect) = button.filter(|_| {
+                            action.skip_if_button_disabled
+                                && gold_claim_anchors().contains(&action.anchor_key.as_str())
+                        }) {
+                            let active = is_gold_button_active(
+                                &current.data,
+                                current.width,
+                                current.height,
+                                probe_rect,
+                            );
+                            if !active {
+                                log_info(
+                                    "mementomori",
+                                    format!(
+                                        "「{}」按鈕呈置灰（無可領取獎勵），本階段視為已完成",
+                                        action.label_zh_tw
+                                    ),
+                                );
+                                stage_notes
+                                    .push(format!("{}[無可領取，已完成]", action.label_zh_tw));
+                                stage_skipped_disabled += 1;
+                                no_claim_this_stage = true;
+                                continue;
+                            }
+                        }
                         if button.is_some() {
                             let off = ((point.x - action.target.x).powi(2)
                                 + (point.y - action.target.y).powi(2))
@@ -1717,10 +1802,21 @@ where
                             diag.screen_label_zh_tw
                         ),
                     );
-                    for (key, label) in [
-                        ("modal_close", "復原・關閉彈窗"),
-                        ("nav_lobby", "復原・返回主頁"),
-                    ] {
+                    // The gift box's top-right icon is the help 「？」 (its 指南 page is classified
+                    // as the same ivory GiftBoxModal state): only the bottom stone 「關閉」 exits.
+                    let recovery_keys: &[(&str, &str)] =
+                        if diag.screen_state == MmScreenState::GiftBoxModal {
+                            &[
+                                ("dialog_close", "復原・關閉禮物箱"),
+                                ("nav_lobby", "復原・返回主頁"),
+                            ]
+                        } else {
+                            &[
+                                ("modal_close", "復原・關閉彈窗"),
+                                ("nav_lobby", "復原・返回主頁"),
+                            ]
+                        };
+                    for (key, label) in recovery_keys {
                         tap_guarded_anchor(
                             driver,
                             &profile,
@@ -1746,11 +1842,17 @@ where
         completed_stages += 1;
         let status = if stage_blocked_diamond > 0 {
             "COMPLETED_WITH_DIAMOND_GUARD"
+        } else if no_claim_this_stage {
+            // A gold claim button was probed dim: nothing to claim today. A normal, verified
+            // outcome — not a failure and not counted as an executed tap.
+            "COMPLETED_EMPTY"
         } else {
             "COMPLETED"
         };
         let detail = if stage_notes.is_empty() {
             format!("已執行 {stage_executed}/{} 步點擊", stage.actions.len())
+        } else if no_claim_this_stage {
+            format!("無可領取獎勵（{}）", stage_notes.join("；"))
         } else {
             format!(
                 "已執行 {stage_executed}/{} 步（{}）",
@@ -2301,6 +2403,45 @@ mod tests {
         }
     }
 
+    /// The gift box as a plain full-screen ivory sheet over a dimmed backdrop (no title ink, no
+    /// saturated left art, no gold button): classified `GiftBoxModal`.
+    fn synthetic_mm_gift_box_modal_frame() -> RgbaFrame {
+        let (w, h) = (1920u32, 1080u32);
+        let mut data = vec![0u8; (w as usize) * (h as usize) * 4];
+        for px in data.as_chunks_mut::<4>().0.iter_mut() {
+            *px = [108, 105, 103, 255];
+        }
+        let mut fill = |x0: u32, y0: u32, x1: u32, y1: u32, c: [u8; 4]| {
+            for y in y0..y1 {
+                let row = (y as usize) * (w as usize) * 4;
+                for x in x0..x1 {
+                    let idx = row + (x as usize) * 4;
+                    data[idx..idx + 4].copy_from_slice(&c);
+                }
+            }
+        };
+        fill(0, 1045, 1920, 1080, [32, 29, 28, 255]);
+        fill(60, 36, 1860, 1030, [250, 248, 245, 255]);
+        RgbaFrame {
+            width: w,
+            height: h,
+            data,
+            timestamp_ms: 1_700_000_000_000,
+        }
+    }
+
+    /// Darkens a rect to 45% brightness (a greyed button keeps its shape but loses its colour).
+    fn dim_region(frame: &mut RgbaFrame, x: u32, y: u32, w: u32, h: u32) {
+        for yy in y..y + h {
+            for xx in x..x + w {
+                let i = ((yy * frame.width + xx) * 4) as usize;
+                for c in 0..3 {
+                    frame.data[i + c] = (u32::from(frame.data[i + c]) * 45 / 100) as u8;
+                }
+            }
+        }
+    }
+
     fn tap_logical(driver: &MockReplayDriver, idx: usize) -> (f32, f32) {
         match driver.recorded_inputs()[idx] {
             core_hal::RecordedInput::Tap { logical, .. } => (logical.x, logical.y),
@@ -2490,6 +2631,24 @@ mod tests {
         assert!(frame_looks_loading(&black));
         assert!(!frame_looks_loading(&lobby));
         assert!(!frame_looks_loading(&other));
+        // A bright page that has *rendered* — the 指南 help sheet is white with rows of text
+        // (real frame: median 252, flat share 0.84, but luma std 53 against 8 for `Loading`) — is
+        // a page, not a transition. rc.50 waited 45s on it and failed the stage.
+        let mut guide = loading_page_frame();
+        for y in (200..900).step_by(100) {
+            for row in y..y + 12 {
+                for x in 240..1700u32 {
+                    let i = ((row * guide.width + x) * 4) as usize;
+                    guide.data[i..i + 4].copy_from_slice(&[40, 40, 40, 255]);
+                }
+            }
+        }
+        let (_, flat, std) = frame_flatness(&guide);
+        assert!(
+            flat >= MM_LOADING_MIN_FLAT_RATIO && std > MM_LOADING_MAX_STD,
+            "{flat} {std}"
+        );
+        assert!(!frame_looks_loading(&guide));
     }
 
     #[tokio::test]
@@ -2709,6 +2868,7 @@ mod tests {
             "claim_gift_all" => {
                 include_bytes!("../assets/mm_templates/claim_gift_all.png") as &[u8]
             }
+            "claim_all" => include_bytes!("../assets/mm_templates/claim_all.png") as &[u8],
             "need" => include_bytes!("../assets/mm_templates/need.png") as &[u8],
             "cancel" => include_bytes!("../assets/mm_templates/cancel.png") as &[u8],
             other => panic!("no test bytes for {other}"),
@@ -2883,6 +3043,94 @@ mod tests {
             .map(|i| tap_logical(&driver, i))
             .any(|(x, y)| (x - 1676.0).abs() <= 12.0 && (y - 896.0).abs() <= 12.0);
         assert!(pressed, "全部領取/贈送 was never tapped: {taps:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_spent_gift_box_completes_empty_instead_of_failing_the_stage() {
+        // rc.50 run 2: everything in the gift box was already claimed, 「全部領取」 sat there dim,
+        // the tap changed nothing and the stage failed twice — which aborted the whole run. A dim
+        // gold button now ends the stage as COMPLETED_EMPTY before any tap on it.
+        let (ledger, dir) = temp_ledger("gift-empty");
+        mark_calibrated(&ledger);
+        let mut gift_page = recolored_lobby_frame();
+        paste_template(&mut gift_page, "claim_all", 1528, 837); // label centre (1638, 867)
+        dim_region(&mut gift_page, 1528, 837, 220, 60);
+        let driver = MockReplayDriver::from_frames(
+            "mock://mm-gift-empty",
+            "MM Gift Empty",
+            vec![
+                synthetic_mm_lobby_frame(false),
+                synthetic_mm_lobby_frame(false),
+                gift_page.clone(),
+                gift_page,
+            ],
+            true,
+        )
+        .unwrap()
+        .with_advance_on_tap();
+        let res = run_mm_daily_harvest_checked(
+            &driver,
+            &live_params(vec!["gift_box_claim".into()]),
+            &ledger,
+            None,
+            |_, _| {},
+            true,
+        )
+        .await
+        .expect("a spent gift box is not an error");
+        assert_eq!(
+            res.stages[0].status, "COMPLETED_EMPTY",
+            "{:?}",
+            res.stages[0]
+        );
+        assert!(
+            res.stages[0].detail.contains("無可領取"),
+            "{:?}",
+            res.stages[0]
+        );
+        assert_eq!(res.completed_stages, 1);
+        let n = driver.recorded_inputs().len();
+        let claim_pressed = (0..n)
+            .map(|i| tap_logical(&driver, i))
+            .any(|(x, y)| (x - 1638.0).abs() <= 60.0 && (y - 867.0).abs() <= 40.0);
+        assert!(!claim_pressed, "the dim 全部領取 must not be tapped");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_open_gift_box_is_closed_with_the_bottom_close_never_the_help_icon() {
+        // The gift box's top-right icon is 「？」 (opens the 指南 page). Preflight used the shared
+        // top-right `modal_close` there; it must press the stone 「關閉」 at the bottom centre.
+        let (ledger, dir) = temp_ledger("gift-preflight");
+        mark_calibrated(&ledger);
+        let driver = MockReplayDriver::from_frames(
+            "mock://mm-gift-preflight",
+            "MM Gift Preflight",
+            vec![
+                synthetic_mm_gift_box_modal_frame(),
+                synthetic_mm_lobby_frame(false),
+                synthetic_mm_lobby_frame(false),
+                synthetic_mm_lobby_frame(false),
+            ],
+            false,
+        )
+        .unwrap();
+        let res = run_mm_daily_harvest_with_driver(
+            &driver,
+            &live_params(vec!["gift_box_claim".into()]),
+            &ledger,
+            None,
+            |_, _| {},
+        )
+        .await
+        .expect("preflight must clear the open gift box");
+        assert_eq!(res.initial_screen_state, "gift_box_modal");
+        let (x0, y0) = tap_logical(&driver, 0);
+        assert!(
+            (x0 - 959.0).abs() <= 25.0 && (y0 - 960.0).abs() <= 25.0,
+            "first tap must be the bottom 關閉, got ({x0},{y0})"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
