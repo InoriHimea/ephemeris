@@ -29,10 +29,15 @@ pub enum MmDailyTaskId {
     AutoBattleClaim,
     FreeFastBattle,
     GiftBoxClaim,
+    MonthlySignInClaim,
+    EventSignInClaim,
+    WorldRewardClaim,
     FriendPoints,
     GuildCheckinAndRaid,
     FountainOfPrayers,
     TowerOfInfinitySweep,
+    TimeCaveSkip,
+    StageSweep,
     BattleLeagueFree,
     DailyMissionsClaim,
 }
@@ -43,10 +48,15 @@ impl MmDailyTaskId {
         Self::AutoBattleClaim,
         Self::FreeFastBattle,
         Self::GiftBoxClaim,
+        Self::MonthlySignInClaim,
+        Self::EventSignInClaim,
+        Self::WorldRewardClaim,
         Self::FriendPoints,
         Self::GuildCheckinAndRaid,
         Self::FountainOfPrayers,
         Self::TowerOfInfinitySweep,
+        Self::TimeCaveSkip,
+        Self::StageSweep,
         Self::BattleLeagueFree,
         Self::DailyMissionsClaim,
     ];
@@ -56,10 +66,15 @@ impl MmDailyTaskId {
             Self::AutoBattleClaim => "auto_battle_claim",
             Self::FreeFastBattle => "free_fast_battle",
             Self::GiftBoxClaim => "gift_box_claim",
+            Self::MonthlySignInClaim => "monthly_signin_claim",
+            Self::EventSignInClaim => "event_signin_claim",
+            Self::WorldRewardClaim => "world_reward_claim",
             Self::FriendPoints => "friend_points",
             Self::GuildCheckinAndRaid => "guild_checkin_and_raid",
             Self::FountainOfPrayers => "fountain_of_prayers",
             Self::TowerOfInfinitySweep => "tower_of_infinity_sweep",
+            Self::TimeCaveSkip => "time_cave_skip",
+            Self::StageSweep => "stage_sweep",
             Self::BattleLeagueFree => "battle_league_free",
             Self::DailyMissionsClaim => "daily_missions_claim",
         }
@@ -70,10 +85,15 @@ impl MmDailyTaskId {
             Self::AutoBattleClaim => "冒險・自動戰鬥領獎",
             Self::FreeFastBattle => "冒險・免費高速戰鬥",
             Self::GiftBoxClaim => "禮物箱・一鍵領取",
+            Self::MonthlySignInClaim => "主頁・每月簽到獎勵",
+            Self::EventSignInClaim => "主頁・活動簽到獎勵",
+            Self::WorldRewardClaim => "主頁・世界獎勵領取",
             Self::FriendPoints => "好友點數・一鍵收發",
             Self::GuildCheckinAndRaid => "公會・簽到與討伐掃蕩",
             Self::FountainOfPrayers => "試煉・祈願之泉收派",
             Self::TowerOfInfinitySweep => "試煉・無窮之塔掃蕩",
+            Self::TimeCaveSkip => "試煉・時空洞窟跳過前兩層",
+            Self::StageSweep => "冒險・主線關卡掃蕩",
             Self::BattleLeagueFree => "試煉・競技場免費挑戰",
             Self::DailyMissionsClaim => "任務・每日獎勵一鍵領取",
         }
@@ -84,10 +104,15 @@ impl MmDailyTaskId {
             "auto_battle_claim" | "idle" => Some(Self::AutoBattleClaim),
             "free_fast_battle" | "fast_battle" => Some(Self::FreeFastBattle),
             "gift_box_claim" | "gift" | "mail" => Some(Self::GiftBoxClaim),
+            "monthly_signin_claim" | "monthly_signin" => Some(Self::MonthlySignInClaim),
+            "event_signin_claim" | "event_signin" => Some(Self::EventSignInClaim),
+            "world_reward_claim" | "world_reward" => Some(Self::WorldRewardClaim),
             "friend_points" | "friends" => Some(Self::FriendPoints),
             "guild_checkin_and_raid" | "guild" => Some(Self::GuildCheckinAndRaid),
             "fountain_of_prayers" | "fountain" => Some(Self::FountainOfPrayers),
             "tower_of_infinity_sweep" | "tower" => Some(Self::TowerOfInfinitySweep),
+            "time_cave_skip" | "cave" => Some(Self::TimeCaveSkip),
+            "stage_sweep" => Some(Self::StageSweep),
             "battle_league_free" | "arena" | "battle_league" => Some(Self::BattleLeagueFree),
             "daily_missions_claim" | "missions" => Some(Self::DailyMissionsClaim),
             _ => None,
@@ -195,6 +220,13 @@ fn anchor_tolerates_no_change(anchor_key: &str) -> bool {
             | "dialog_cancel"
             | "dialog_close"
             | "arena_battle_skip"
+            | "login_bonus_cancel"
+            | "adventure_idle_bag"
+            | "lobby_event_signin"
+            | "fountain_auto_expedition"
+            | "fountain_auto_dispatch"
+            | "cave_skip"
+            | "cave_skip_confirm"
     ) || anchor_key.starts_with("nav_")
 }
 
@@ -290,13 +322,31 @@ pub fn plan_daily_harvest(
                     &mut actions,
                     profile,
                     "nav_adventure",
-                    "切換至冒險頁面（此版本冒險頁沒有自動戰鬥收益按鈕，僅確認頁面）",
+                    "切換至冒險頁面",
                     delay + 350,
                     None,
                     false,
                 )?;
+                push_action(
+                    &mut actions,
+                    profile,
+                    "adventure_idle_bag",
+                    "打開掛機獎勵（地圖上的錢袋）",
+                    delay + 400,
+                    None,
+                    false,
+                )?;
+                push_action(
+                    &mut actions,
+                    profile,
+                    "idle_reward_claim",
+                    "領取掛機獎勵（報酬領取提示）",
+                    delay + 350,
+                    None,
+                    true,
+                )?;
                 safety_notes.push(
-                    "實機核對：冒險頁只有「挑戰首領」「組隊」「高速戰鬥」，沒有可領取的自動戰鬥寶箱，故不點任何按鈕".into(),
+                    "掛機獎勵每次收菜領一次：彈窗沒有取消鍵與二次確認、內容不含鑽石；「領取」按鈕呈金色才點，置灰/不在畫面上即視為無可領取".into(),
                 );
             }
             MmDailyTaskId::FreeFastBattle => {
@@ -402,6 +452,163 @@ pub fn plan_daily_harvest(
                 )?;
                 safety_notes
                     .push("只點「全部領取」，不點「刪除已讀」；按鈕置灰時自動安全跳過".into());
+            }
+            MmDailyTaskId::MonthlySignInClaim => {
+                red_dot_anchor_key = Some("lobby_monthly_signin".into());
+                push_action(
+                    &mut actions,
+                    profile,
+                    "nav_lobby",
+                    "返回主頁大廳",
+                    delay + 300,
+                    None,
+                    false,
+                )?;
+                push_action(
+                    &mut actions,
+                    profile,
+                    "lobby_monthly_signin",
+                    "打開每月累計簽到",
+                    delay + 500,
+                    None,
+                    false,
+                )?;
+                push_action(
+                    &mut actions,
+                    profile,
+                    "login_bonus_claim",
+                    "領取今日簽到獎勵",
+                    delay + 350,
+                    Some("login_bonus_claim"),
+                    true,
+                )?;
+                push_action(
+                    &mut actions,
+                    profile,
+                    "reward_dismiss_tap",
+                    "關閉簽到獎勵提示",
+                    delay,
+                    None,
+                    false,
+                )?;
+                push_action(
+                    &mut actions,
+                    profile,
+                    "login_bonus_cancel",
+                    "關閉簽到視窗（取消）",
+                    delay,
+                    None,
+                    false,
+                )?;
+                safety_notes.push(
+                    "只點金色「領取」；按鈕呈灰色或領取區出現鑽石圖標即跳過（補簽若彈出帶價格的確認框，由確認框護欄取消）".into(),
+                );
+            }
+            MmDailyTaskId::EventSignInClaim => {
+                red_dot_anchor_key = Some("lobby_event_signin".into());
+                push_action(
+                    &mut actions,
+                    profile,
+                    "nav_lobby",
+                    "返回主頁大廳",
+                    delay + 300,
+                    None,
+                    false,
+                )?;
+                push_action(
+                    &mut actions,
+                    profile,
+                    "lobby_event_signin",
+                    "打開活動簽到獎勵（頁面載入約 10 秒；活動結束時圖標消失，此步容忍無變化）",
+                    delay + 800,
+                    None,
+                    false,
+                )?;
+                for idx in 1..=2 {
+                    push_action(
+                        &mut actions,
+                        profile,
+                        "event_signin_claim",
+                        &format!("領取活動簽到獎勵（第 {idx}/2 次）"),
+                        delay + 350,
+                        Some("event_signin_claim"),
+                        true,
+                    )?;
+                    push_action(
+                        &mut actions,
+                        profile,
+                        "reward_dismiss_tap",
+                        "關閉獎勵提示",
+                        delay,
+                        None,
+                        false,
+                    )?;
+                }
+                push_action(
+                    &mut actions,
+                    profile,
+                    "modal_close",
+                    "關閉活動簽到視窗（右上 X）",
+                    delay,
+                    None,
+                    false,
+                )?;
+                safety_notes.push(
+                    "頁內「簽到滿 N 天可獲得 1000 鑽石」是獎勵圖標，不在領取區內；領取區檢出鑽石圖標或按鈕置灰即跳過；右上「？」在禁區，只點 X".into(),
+                );
+            }
+            MmDailyTaskId::WorldRewardClaim => {
+                red_dot_anchor_key = Some("lobby_world_reward".into());
+                push_action(
+                    &mut actions,
+                    profile,
+                    "nav_lobby",
+                    "返回主頁大廳",
+                    delay + 300,
+                    None,
+                    false,
+                )?;
+                push_action(
+                    &mut actions,
+                    profile,
+                    "lobby_world_reward",
+                    "打開世界獎勵",
+                    delay + 500,
+                    None,
+                    false,
+                )?;
+                for idx in 1..=3 {
+                    push_action(
+                        &mut actions,
+                        profile,
+                        "world_reward_claim",
+                        &format!("領取世界獎勵金色檔位（第 {idx}/3 次）"),
+                        delay + 350,
+                        None,
+                        true,
+                    )?;
+                    push_action(
+                        &mut actions,
+                        profile,
+                        "reward_dismiss_tap",
+                        "關閉獎勵提示",
+                        delay,
+                        None,
+                        false,
+                    )?;
+                }
+                push_action(
+                    &mut actions,
+                    profile,
+                    "dialog_close",
+                    "關閉世界獎勵（底部「關閉」）",
+                    delay,
+                    None,
+                    false,
+                )?;
+                safety_notes.push(
+                    "逐檔領取：只點掃描到的金色「領取」；「已領取」與未達標檔位是暗色，不會被點；最多 3 檔".into(),
+                );
             }
             MmDailyTaskId::FriendPoints => {
                 red_dot_anchor_key = Some("lobby_friends".into());
@@ -543,6 +750,24 @@ pub fn plan_daily_harvest(
                 push_action(
                     &mut actions,
                     profile,
+                    "fountain_auto_expedition",
+                    "點「自動遠征」（全部派遣完時此按鈕不在畫面上，容忍無變化）",
+                    delay + 400,
+                    None,
+                    false,
+                )?;
+                push_action(
+                    &mut actions,
+                    profile,
+                    "fountain_auto_dispatch",
+                    "確認派遣（彈窗右側「遠征」，左側是「取消」）",
+                    delay + 400,
+                    None,
+                    false,
+                )?;
+                push_action(
+                    &mut actions,
+                    profile,
                     "back_button",
                     "返回試煉總覽",
                     delay + 250,
@@ -550,7 +775,7 @@ pub fn plan_daily_harvest(
                     false,
                 )?;
                 safety_notes.push(
-                    "此版本祈願之泉沒有單獨的「派遣」按鈕，只領取；不消耗鑽石刷新任務".into(),
+                    "領取已完成遠征後用「自動遠征」派遣（6 小時倒計時）；派遣後出現的金色「高速遠征」是花鑽加速，絕不點；不刷新任務、不消耗鑽石".into(),
                 );
             }
             MmDailyTaskId::TowerOfInfinitySweep => {
@@ -632,6 +857,128 @@ pub fn plan_daily_harvest(
                 )?;
                 safety_notes
                     .push("掃蕩只在已通關樓層出現；按鈕不存在時自動跳過，絕不點「挑戰」".into());
+            }
+            MmDailyTaskId::TimeCaveSkip => {
+                red_dot_anchor_key = Some("trials_time_cave".into());
+                push_action(
+                    &mut actions,
+                    profile,
+                    "nav_trials",
+                    "切換至試煉總覽",
+                    delay + 350,
+                    None,
+                    false,
+                )?;
+                push_action(
+                    &mut actions,
+                    profile,
+                    "trials_time_cave",
+                    "進入時空洞窟",
+                    delay + 500,
+                    None,
+                    false,
+                )?;
+                push_action(
+                    &mut actions,
+                    profile,
+                    "cave_skip",
+                    "點右下沙漏「跳過」（今日已用完時沙漏消失，容忍無變化）",
+                    delay + 400,
+                    None,
+                    false,
+                )?;
+                push_action(
+                    &mut actions,
+                    profile,
+                    "cave_skip_confirm",
+                    "確認跳過第一、二層（彈窗右側「前進」，左側是「取消」）",
+                    delay + 500,
+                    None,
+                    false,
+                )?;
+                for idx in 1..=3 {
+                    push_action(
+                        &mut actions,
+                        profile,
+                        "reward_dismiss_tap",
+                        &format!("關閉獲得道具／離開神秘攤販（第 {idx}/3 次）"),
+                        delay,
+                        None,
+                        false,
+                    )?;
+                }
+                push_action(
+                    &mut actions,
+                    profile,
+                    "back_button",
+                    "離開洞窟返回試煉總覽",
+                    delay + 250,
+                    None,
+                    false,
+                )?;
+                safety_notes.push(
+                    "只跳過第一、二層（免費、無價格）；之後的「神秘攤販」商品全部標鑽石價，只點底部「離開」，絕不購買；第三層路線選擇與戰鬥不做".into(),
+                );
+            }
+            MmDailyTaskId::StageSweep => {
+                red_dot_anchor_key = Some("stage_node_next".into());
+                push_action(
+                    &mut actions,
+                    profile,
+                    "nav_adventure",
+                    "切換至冒險頁面",
+                    delay + 350,
+                    None,
+                    false,
+                )?;
+                push_action(
+                    &mut actions,
+                    profile,
+                    "stage_node_next",
+                    "點開主線關卡節點",
+                    delay + 400,
+                    None,
+                    false,
+                )?;
+                push_action(
+                    &mut actions,
+                    profile,
+                    "stage_sweep",
+                    "點「掃蕩」（次數用完時按鈕不存在，容忍無變化）",
+                    delay + 400,
+                    None,
+                    false,
+                )?;
+                push_action(
+                    &mut actions,
+                    profile,
+                    "stage_sweep_confirm",
+                    "確認自動掃蕩（次數滑塊預設最大，右側「掃蕩」）",
+                    delay + 500,
+                    None,
+                    false,
+                )?;
+                push_action(
+                    &mut actions,
+                    profile,
+                    "reward_dismiss_tap",
+                    "關閉戰利品結算彈窗",
+                    delay,
+                    None,
+                    false,
+                )?;
+                push_action(
+                    &mut actions,
+                    profile,
+                    "nav_lobby",
+                    "回主頁大廳（不繼續點畫面中部，避免誤觸下一個節點）",
+                    delay + 300,
+                    None,
+                    false,
+                )?;
+                safety_notes.push(
+                    "掃蕩消耗免費挑戰次數（非鑽石）；「＋」買次數在禁區；結算關閉後直接回大廳，不點畫面中部（曾誤觸節點開戰）".into(),
+                );
             }
             MmDailyTaskId::BattleLeagueFree => {
                 red_dot_anchor_key = Some("trials_battle_league".into());
@@ -880,11 +1227,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_plan_generates_all_9_stages_with_missions_last_and_diamond_guards() {
+    fn default_plan_generates_all_14_stages_with_missions_last_and_diamond_guards() {
         let cfg = MmDailyConfig::default();
         let profile = MmAnchorProfile::default_global_zh_tw();
         let stages = plan_daily_harvest(&cfg, &profile).expect("default plan valid");
-        assert_eq!(stages.len(), 9);
+        assert_eq!(stages.len(), 14);
         assert_eq!(
             stages.first().unwrap().task_id,
             MmDailyTaskId::AutoBattleClaim
@@ -965,6 +1312,180 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn idle_reward_is_claimed_through_the_gold_gated_popup_button() {
+        let keys = stage_keys(MmDailyTaskId::AutoBattleClaim);
+        assert_eq!(
+            keys,
+            vec!["nav_adventure", "adventure_idle_bag", "idle_reward_claim"]
+        );
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        let cfg = MmDailyConfig {
+            tasks: vec![MmDailyTaskId::AutoBattleClaim],
+            ..MmDailyConfig::default()
+        };
+        let stage = plan_daily_harvest(&cfg, &profile).unwrap().remove(0);
+        let claim = stage
+            .actions
+            .iter()
+            .find(|a| a.anchor_key == "idle_reward_claim")
+            .unwrap();
+        // Gated (a spent/absent popup must be skipped) and never tolerated as a no-op.
+        assert!(claim.skip_if_button_disabled && !claim.tolerate_no_change);
+        let bag = stage
+            .actions
+            .iter()
+            .find(|a| a.anchor_key == "adventure_idle_bag")
+            .unwrap();
+        assert!(bag.tolerate_no_change);
+    }
+
+    #[test]
+    fn lobby_activity_stages_open_claim_gated_and_close() {
+        for (task, open, claims, close) in [
+            (
+                MmDailyTaskId::MonthlySignInClaim,
+                "lobby_monthly_signin",
+                vec!["login_bonus_claim"],
+                "login_bonus_cancel",
+            ),
+            (
+                MmDailyTaskId::EventSignInClaim,
+                "lobby_event_signin",
+                vec!["event_signin_claim", "event_signin_claim"],
+                "modal_close",
+            ),
+            (
+                MmDailyTaskId::WorldRewardClaim,
+                "lobby_world_reward",
+                vec!["world_reward_claim"; 3],
+                "dialog_close",
+            ),
+        ] {
+            let keys = stage_keys(task);
+            assert_eq!(keys[0], "nav_lobby", "{task:?}");
+            assert_eq!(keys[1], open, "{task:?}");
+            assert_eq!(keys.last().unwrap().as_str(), close, "{task:?}");
+            let got: Vec<&str> = keys
+                .iter()
+                .filter(|k| k.ends_with("_claim"))
+                .map(String::as_str)
+                .collect();
+            assert_eq!(got, claims, "{task:?}");
+        }
+        // Claim buttons are gated and never tolerate a no-op tap; the sign-in claims also guard
+        // against a gem icon on the button.
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        let stages = plan_daily_harvest(&MmDailyConfig::default(), &profile).unwrap();
+        for a in stages.iter().flat_map(|s| s.actions.iter()) {
+            if matches!(
+                a.anchor_key.as_str(),
+                "event_signin_claim" | "login_bonus_claim" | "world_reward_claim"
+            ) {
+                assert!(a.skip_if_button_disabled && !a.tolerate_no_change, "{a:?}");
+            }
+            if a.anchor_key == "event_signin_claim" || a.anchor_key == "login_bonus_claim" {
+                assert_eq!(
+                    a.diamond_guard_roi_key.as_deref(),
+                    Some(a.anchor_key.as_str())
+                );
+            }
+        }
+        // The event icon disappears when the event ends: opening it tolerates "nothing happened".
+        let event_open = stages
+            .iter()
+            .flat_map(|s| s.actions.iter())
+            .find(|a| a.anchor_key == "lobby_event_signin")
+            .unwrap();
+        assert!(event_open.tolerate_no_change);
+    }
+
+    #[test]
+    fn fountain_dispatches_with_auto_expedition_after_claiming_and_before_leaving() {
+        let keys = stage_keys(MmDailyTaskId::FountainOfPrayers);
+        let claim = keys.iter().position(|k| k == "fountain_claim_all").unwrap();
+        let auto = keys
+            .iter()
+            .position(|k| k == "fountain_auto_expedition")
+            .unwrap();
+        let dispatch = keys
+            .iter()
+            .position(|k| k == "fountain_auto_dispatch")
+            .unwrap();
+        let back = keys.iter().position(|k| k == "back_button").unwrap();
+        assert!(
+            claim < auto && auto + 1 == dispatch && dispatch < back,
+            "{keys:?}"
+        );
+        // The dispatch confirm is the RIGHT button of the dialog (the left one is 取消); the
+        // 高速遠征 gem-speedup buttons live in the list, far from both anchors.
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        let d = profile.anchor_center("fountain_auto_dispatch").unwrap();
+        assert!(d.x > 1000.0 && d.x < 1200.0 && d.y > 940.0, "{d:?}");
+    }
+
+    #[test]
+    fn the_time_cave_skips_two_floors_and_only_ever_leaves_the_vendor() {
+        let keys = stage_keys(MmDailyTaskId::TimeCaveSkip);
+        assert_eq!(
+            keys,
+            vec![
+                "nav_trials",
+                "trials_time_cave",
+                "cave_skip",
+                "cave_skip_confirm",
+                "reward_dismiss_tap",
+                "reward_dismiss_tap",
+                "reward_dismiss_tap",
+                "back_button",
+            ]
+        );
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        // 「前進」 is the dialog's right button (左側「取消」)，and 3 safe taps land on (960,960):
+        // both reward popups dismiss on any tap and the 神秘攤販 「離開」 sits there too.
+        let confirm = profile.anchor_center("cave_skip_confirm").unwrap();
+        assert!(
+            confirm.x > 1000.0 && (900.0..=960.0).contains(&confirm.y),
+            "{confirm:?}"
+        );
+        let safe = profile.anchor_center("reward_dismiss_tap").unwrap();
+        assert!(
+            (safe.x - 960.0).abs() < 2.0 && (safe.y - 960.0).abs() < 2.0,
+            "{safe:?}"
+        );
+        // No step buys anything: no anchor of the plan is a vendor item (items sit at y 300-700).
+        let stages = plan_daily_harvest(&MmDailyConfig::default(), &profile).unwrap();
+        let cave = stages
+            .iter()
+            .find(|s| s.task_id == MmDailyTaskId::TimeCaveSkip)
+            .unwrap();
+        for a in &cave.actions {
+            assert!(
+                a.tolerate_no_change
+                    || a.anchor_key == "trials_time_cave"
+                    || a.anchor_key == "nav_trials",
+                "{a:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn newer_forbidden_zones_are_merged_into_an_older_profile_by_id() {
+        use ephemeris_plugin_sdk::LogicalRect;
+        let mut old = MmAnchorProfile::default_global_zh_tw();
+        old.forbidden_zones.retain(|z| z.id != "stage_buy_attempts");
+        // A hand-adjusted zone keeps its edits; only the missing one is added back.
+        old.forbidden_zones[0].rect = LogicalRect::new(1.0, 2.0, 3.0, 4.0);
+        let before = old.forbidden_zones.len();
+        old.merge_missing_defaults();
+        assert_eq!(old.forbidden_zones.len(), before + 1);
+        assert!(old
+            .forbidden_zones
+            .iter()
+            .any(|z| z.id == "stage_buy_attempts"));
+        assert_eq!(old.forbidden_zones[0].rect.x, 1.0);
     }
 
     #[test]

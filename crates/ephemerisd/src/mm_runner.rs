@@ -638,7 +638,59 @@ fn is_blind_tap(anchor_key: &str) -> bool {
 /// Only anchors whose active and greyed colours were measured on real frames belong here (the
 /// gift box so far); the event sign-in popup has its own preflight branch.
 fn gold_claim_anchors() -> &'static [&'static str] {
-    &["gift_claim_all"]
+    &[
+        "gift_claim_all",
+        "idle_reward_claim",
+        "login_bonus_claim",
+        "event_signin_claim",
+        "world_reward_claim",
+    ]
+}
+
+/// Buttons that move around (a list of tiers/rows where only some rows are claimable) and are
+/// found by scanning a search rect for a bright-gold button instead of by a fixed anchor or a
+/// label template: `(search rect, button width, button height)`.
+fn gold_scan_for(anchor_key: &str) -> Option<(LogicalRect, f32, f32)> {
+    match anchor_key {
+        // 世界獎勵: the gold 領取 sits in the right column of the tier list; claimed (「已領取」)
+        // and not-yet-reached tiers are dim, so a gold window is always a claimable tier.
+        "world_reward_claim" => Some((LogicalRect::new(1330.0, 240.0, 260.0, 700.0), 200.0, 64.0)),
+        _ => None,
+    }
+}
+
+/// Finds the bright-gold button inside `search`: slides a `w`x`h` window over it and returns the
+/// rect centred on the topmost cluster of windows that pass [`is_gold_button_active`] (the cluster
+/// average is the button's centre however the windows straddled its edges). `None` when no part of
+/// the rect holds a gold button.
+fn locate_gold_button(
+    frame: &RgbaFrame,
+    search: LogicalRect,
+    w: f32,
+    h: f32,
+) -> Option<LogicalRect> {
+    let mut hits: Vec<(f32, f32)> = Vec::new();
+    let mut y = search.y;
+    while y + h <= search.y + search.height {
+        let mut x = search.x;
+        while x + w <= search.x + search.width {
+            let rect = LogicalRect::new(x, y, w, h);
+            if is_gold_button_active(&frame.data, frame.width, frame.height, rect) {
+                hits.push((x + w / 2.0, y + h / 2.0));
+            }
+            x += 30.0;
+        }
+        y += 8.0;
+    }
+    let &(x0, y0) = hits.first()?;
+    let cluster: Vec<&(f32, f32)> = hits
+        .iter()
+        .filter(|(x, y)| (y - y0).abs() < h && (x - x0).abs() < w)
+        .collect();
+    let n = cluster.len() as f32;
+    let cx = cluster.iter().map(|(x, _)| x).sum::<f32>() / n;
+    let cy = cluster.iter().map(|(_, y)| y).sum::<f32>() / n;
+    Some(LogicalRect::new(cx - w / 2.0, cy - h / 2.0, w, h))
 }
 
 /// Where a live step should tap, judged on the latest settled frame.
@@ -657,6 +709,18 @@ fn resolve_button(
     profile: &MmAnchorProfile,
     frame: &RgbaFrame,
 ) -> LiveTarget {
+    if let Some((search, w, h)) = gold_scan_for(&action.anchor_key) {
+        return match locate_gold_button(frame, search, w, h) {
+            Some(button) => LiveTarget::Tap {
+                point: LogicalPoint::new(
+                    button.x + button.width / 2.0,
+                    button.y + button.height / 2.0,
+                ),
+                button: Some(button),
+            },
+            None => LiveTarget::Skip,
+        };
+    }
     let Some((key, pad_x, pad_y)) = button_template_for(&action.anchor_key) else {
         return LiveTarget::Tap {
             point: action.target,
@@ -1453,6 +1517,11 @@ where
         // Set when a gold-family claim button is probed dim (nothing left to claim): the stage
         // ends as COMPLETED_EMPTY instead of waiting for a no-effect tap and failing.
         let mut no_claim_this_stage = false;
+        // Something was really claimed in this stage (a gold-gated tap went out).
+        let mut claimed_any = false;
+        // The claim just before was skipped (dim), so the reward popup that would follow it does
+        // not exist: its dismiss tap would land on the open page for no reason.
+        let mut skip_next_dismiss = false;
 
         for action in &stage.actions {
             if is_cancelled() {
@@ -1460,10 +1529,13 @@ where
                 break;
             }
 
-            // Nothing was claimed, so there is no reward popup to dismiss: that tap would land on
-            // the open sheet for no reason. The closing step after it still runs.
-            if no_claim_this_stage && action.anchor_key == "reward_dismiss_tap" {
-                continue;
+            if action.anchor_key == "reward_dismiss_tap" {
+                if skip_next_dismiss {
+                    skip_next_dismiss = false;
+                    continue;
+                }
+            } else {
+                skip_next_dismiss = false;
             }
 
             // Gem-cost guard (every gem spend in the game is behind a `需要 N` confirmation): if
@@ -1498,8 +1570,9 @@ where
 
             // Labels that are located by template make the estimated rect (and its brightness
             // probe) irrelevant: the real button is probed where it was found.
-            let template_mapped =
-                tap_ref_norm.is_some() && button_template_for(&action.anchor_key).is_some();
+            let template_mapped = tap_ref_norm.is_some()
+                && (button_template_for(&action.anchor_key).is_some()
+                    || gold_scan_for(&action.anchor_key).is_some());
 
             // Guards read a frame right before the tap. When verifying, the previous step already
             // left a settled frame (at most one poll old); otherwise capture a fresh one.
@@ -1542,7 +1615,34 @@ where
                     }
                 }
 
-                if action.skip_if_button_disabled && !template_mapped {
+                if action.skip_if_button_disabled
+                    && !template_mapped
+                    && gold_claim_anchors().contains(&action.anchor_key.as_str())
+                {
+                    // Fixed-position gold claim button (idle reward, sign-in popups): the strict
+                    // gold probe decides before the tap; dim = nothing to claim today.
+                    if let Some(&btn_rect) = profile.anchors.get(&action.anchor_key) {
+                        if !is_gold_button_active(
+                            &live_norm.data,
+                            live_norm.width,
+                            live_norm.height,
+                            btn_rect,
+                        ) {
+                            log_info(
+                                "mementomori",
+                                format!(
+                                    "「{}」按鈕呈置灰（無可領取獎勵），跳過此步",
+                                    action.label_zh_tw
+                                ),
+                            );
+                            stage_notes.push(format!("{}[無可領取，已跳過]", action.label_zh_tw));
+                            stage_skipped_disabled += 1;
+                            no_claim_this_stage = true;
+                            skip_next_dismiss = true;
+                            continue;
+                        }
+                    }
+                } else if action.skip_if_button_disabled && !template_mapped {
                     if let Some(&btn_rect) = profile.anchors.get(&action.anchor_key) {
                         let probe = is_button_enabled(
                             &live_norm.data,
@@ -1582,7 +1682,9 @@ where
                 // The button may simply not have appeared yet (server-filled panel): look for it
                 // for a few seconds before deciding the step has nothing to press. `取消` of the
                 // fast-battle dialog is expected to be absent, so it is checked once.
-                let wait_ms = if action.anchor_key == "dialog_cancel" {
+                let wait_ms = if action.anchor_key == "dialog_cancel"
+                    || gold_scan_for(&action.anchor_key).is_some()
+                {
                     0
                 } else {
                     MM_BUTTON_WAIT_MS
@@ -1617,6 +1719,12 @@ where
                             ),
                         );
                         stage_notes.push(format!("{}[按鈕未出現，已跳過]", action.label_zh_tw));
+                        if gold_scan_for(&action.anchor_key).is_some() {
+                            // A scanned gold button that is not there means every row is spent:
+                            // nothing was claimed, so no reward popup follows.
+                            no_claim_this_stage = true;
+                            skip_next_dismiss = true;
+                        }
                         continue;
                     }
                     LiveTarget::Tap { point, button } => {
@@ -1630,9 +1738,11 @@ where
                         // gift box). For these anchors a strict gold probe decides before tapping:
                         // gold = claim (as before), dim brown = nothing left -> the whole stage is
                         // COMPLETED_EMPTY, never a failure.
+                        // (A scanned gold button was found *because* it is gold: no second look.)
                         if let Some(probe_rect) = button.filter(|_| {
                             action.skip_if_button_disabled
                                 && gold_claim_anchors().contains(&action.anchor_key.as_str())
+                                && gold_scan_for(&action.anchor_key).is_none()
                         }) {
                             let active = is_gold_button_active(
                                 &current.data,
@@ -1652,6 +1762,7 @@ where
                                     .push(format!("{}[無可領取，已完成]", action.label_zh_tw));
                                 stage_skipped_disabled += 1;
                                 no_claim_this_stage = true;
+                                skip_next_dismiss = true;
                                 continue;
                             }
                         }
@@ -1675,6 +1786,9 @@ where
             }
 
             tap_seq += 1;
+            if gold_claim_anchors().contains(&action.anchor_key.as_str()) {
+                claimed_any = true;
+            }
             let jittered = bounded_human_jitter(tap_point, tap_seq, cfg.jitter_radius_px);
             if let Some(zone) = profile.point_in_forbidden_zone(jittered) {
                 log_warn(
@@ -1842,7 +1956,7 @@ where
         completed_stages += 1;
         let status = if stage_blocked_diamond > 0 {
             "COMPLETED_WITH_DIAMOND_GUARD"
-        } else if no_claim_this_stage {
+        } else if no_claim_this_stage && !claimed_any {
             // A gold claim button was probed dim: nothing to claim today. A normal, verified
             // outcome — not a failure and not counted as an executed tap.
             "COMPLETED_EMPTY"
@@ -1851,7 +1965,7 @@ where
         };
         let detail = if stage_notes.is_empty() {
             format!("已執行 {stage_executed}/{} 步點擊", stage.actions.len())
-        } else if no_claim_this_stage {
+        } else if no_claim_this_stage && !claimed_any {
             format!("無可領取獎勵（{}）", stage_notes.join("；"))
         } else {
             format!(
@@ -2111,8 +2225,8 @@ mod tests {
             .await
             .expect("dry run must succeed");
         assert!(res.dry_run);
-        assert_eq!(res.total_stages, 9);
-        assert_eq!(res.completed_stages, 9);
+        assert_eq!(res.total_stages, 14);
+        assert_eq!(res.completed_stages, 14);
         assert_eq!(res.total_executed_taps, 0);
         assert!(res.total_planned_taps >= 30);
         assert!(driver.recorded_inputs().is_empty());
@@ -3096,6 +3210,107 @@ mod tests {
             .any(|(x, y)| (x - 1638.0).abs() <= 60.0 && (y - 867.0).abs() <= 40.0);
         assert!(!claim_pressed, "the dim 全部領取 must not be tapped");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn paint_rect(frame: &mut RgbaFrame, x: u32, y: u32, w: u32, h: u32, rgb: [u8; 4]) {
+        for yy in y..(y + h).min(frame.height) {
+            for xx in x..(x + w).min(frame.width) {
+                let i = ((yy * frame.width + xx) * 4) as usize;
+                frame.data[i..i + 4].copy_from_slice(&rgb);
+            }
+        }
+    }
+
+    #[test]
+    fn the_gold_scan_finds_the_claimable_tier_and_ignores_dim_ones() {
+        // 世界獎勵: tiers are rows, only some hold a gold 領取. The scan returns the topmost gold
+        // button's centre; a list of spent (dim) buttons yields nothing.
+        let (search, w, h) = gold_scan_for("world_reward_claim").expect("scan anchor");
+        let mut list = RgbaFrame::solid(1920, 1080, [200, 196, 188, 255], 0);
+        paint_rect(&mut list, 1363, 395, 200, 64, [110, 108, 104, 255]); // 已領取 (dim)
+        paint_rect(&mut list, 1363, 755, 200, 64, [100, 76, 56, 255]); // 未達標 (dim brown)
+        assert!(locate_gold_button(&list, search, w, h).is_none());
+
+        paint_rect(&mut list, 1363, 575, 200, 64, [212, 178, 92, 255]); // 可領取 (gold)
+        let found = locate_gold_button(&list, search, w, h).expect("gold tier must be found");
+        let (cx, cy) = (found.x + found.width / 2.0, found.y + found.height / 2.0);
+        assert!(
+            (cx - 1463.0).abs() <= 30.0 && (cy - 607.0).abs() <= 24.0,
+            "centre ({cx},{cy})"
+        );
+
+        // Two gold tiers: the topmost one first (the list reflows after each claim).
+        paint_rect(&mut list, 1363, 755, 200, 64, [212, 178, 92, 255]);
+        let first = locate_gold_button(&list, search, w, h).unwrap();
+        assert!(first.y + first.height / 2.0 < 700.0);
+    }
+
+    /// The adventure map with the 報酬領取提示 popup open: a recoloured page whose 「領取」 button
+    /// (`idle_reward_claim`) is painted in `claim_rgb`.
+    fn idle_popup_frame(claim_rgb: [u8; 4]) -> RgbaFrame {
+        let mut frame = recolored_lobby_frame();
+        paint_rect(&mut frame, 830, 900, 260, 74, claim_rgb);
+        frame
+    }
+
+    async fn run_idle_reward(claim_rgb: [u8; 4]) -> (MmDailyHarvestResult, Vec<(f32, f32)>) {
+        let (ledger, dir) = temp_ledger("idle-reward");
+        mark_calibrated(&ledger);
+        let driver = MockReplayDriver::from_frames(
+            "mock://mm-idle",
+            "MM Idle Reward",
+            vec![
+                synthetic_mm_lobby_frame(false),
+                recolored_lobby_frame(),
+                idle_popup_frame(claim_rgb),
+                synthetic_mm_lobby_frame(false),
+            ],
+            true,
+        )
+        .unwrap()
+        .with_advance_on_tap();
+        let res = run_mm_daily_harvest_checked(
+            &driver,
+            &live_params(vec!["auto_battle_claim".into()]),
+            &ledger,
+            None,
+            |_, _| {},
+            true,
+        )
+        .await
+        .expect("the idle reward stage must run");
+        let taps = (0..driver.recorded_inputs().len())
+            .map(|i| tap_logical(&driver, i))
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        (res, taps)
+    }
+
+    #[tokio::test]
+    async fn the_idle_reward_is_claimed_when_its_button_is_gold() {
+        let (res, taps) = run_idle_reward([212, 178, 92, 255]).await;
+        assert_eq!(res.stages[0].status, "COMPLETED", "{:?}", res.stages[0]);
+        assert!(
+            taps.iter()
+                .any(|(x, y)| (x - 960.0).abs() <= 20.0 && (y - 940.0).abs() <= 20.0),
+            "the gold 領取 was never tapped: {taps:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_spent_idle_reward_completes_empty_without_tapping_the_button() {
+        let (res, taps) = run_idle_reward([100, 76, 56, 255]).await;
+        assert_eq!(
+            res.stages[0].status, "COMPLETED_EMPTY",
+            "{:?}",
+            res.stages[0]
+        );
+        assert!(
+            !taps
+                .iter()
+                .any(|(x, y)| (x - 960.0).abs() <= 20.0 && (y - 940.0).abs() <= 20.0),
+            "a dim 領取 must not be tapped: {taps:?}"
+        );
     }
 
     #[tokio::test]

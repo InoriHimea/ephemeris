@@ -154,6 +154,102 @@ pub const ANCHOR_CATALOG: &[MmAnchorMeta] = &[
         scan_red_dot: false,
     },
     MmAnchorMeta {
+        key: "adventure_idle_bag",
+        label_zh_tw: "冒險・掛機獎勵錢袋",
+        group: "adventure",
+        scan_red_dot: false,
+    },
+    MmAnchorMeta {
+        key: "idle_reward_claim",
+        label_zh_tw: "冒險・報酬領取提示「領取」",
+        group: "adventure",
+        scan_red_dot: false,
+    },
+    MmAnchorMeta {
+        key: "lobby_monthly_signin",
+        label_zh_tw: "主頁・簽到獎勵（每月累計）",
+        group: "lobby",
+        scan_red_dot: true,
+    },
+    MmAnchorMeta {
+        key: "lobby_event_signin",
+        label_zh_tw: "主頁・活動簽到獎勵",
+        group: "lobby",
+        scan_red_dot: true,
+    },
+    MmAnchorMeta {
+        key: "lobby_world_reward",
+        label_zh_tw: "主頁・世界獎勵",
+        group: "lobby",
+        scan_red_dot: true,
+    },
+    MmAnchorMeta {
+        key: "world_reward_claim",
+        label_zh_tw: "世界獎勵・金色領取（掃描定位）",
+        group: "lobby",
+        scan_red_dot: false,
+    },
+    MmAnchorMeta {
+        key: "fountain_auto_expedition",
+        label_zh_tw: "祈願之泉・自動遠征",
+        group: "trials",
+        scan_red_dot: false,
+    },
+    MmAnchorMeta {
+        key: "fountain_auto_dispatch",
+        label_zh_tw: "祈願之泉・自動遠征彈窗「遠征」",
+        group: "trials",
+        scan_red_dot: false,
+    },
+    MmAnchorMeta {
+        key: "trials_time_cave",
+        label_zh_tw: "試煉・時空洞窟入口",
+        group: "trials",
+        scan_red_dot: false,
+    },
+    MmAnchorMeta {
+        key: "trials_phantom_temple",
+        label_zh_tw: "試煉・幻影神殿入口（預留）",
+        group: "trials",
+        scan_red_dot: false,
+    },
+    MmAnchorMeta {
+        key: "trials_peak_arena",
+        label_zh_tw: "試煉・巔峰競技場入口（預留）",
+        group: "trials",
+        scan_red_dot: false,
+    },
+    MmAnchorMeta {
+        key: "cave_skip",
+        label_zh_tw: "時空洞窟・跳過（沙漏）",
+        group: "trials",
+        scan_red_dot: true,
+    },
+    MmAnchorMeta {
+        key: "cave_skip_confirm",
+        label_zh_tw: "時空洞窟・跳過彈窗「前進」",
+        group: "trials",
+        scan_red_dot: false,
+    },
+    MmAnchorMeta {
+        key: "stage_node_next",
+        label_zh_tw: "冒險・主線關卡節點（掃蕩入口）",
+        group: "adventure",
+        scan_red_dot: true,
+    },
+    MmAnchorMeta {
+        key: "stage_sweep",
+        label_zh_tw: "冒險・關卡彈窗「掃蕩」",
+        group: "adventure",
+        scan_red_dot: false,
+    },
+    MmAnchorMeta {
+        key: "stage_sweep_confirm",
+        label_zh_tw: "冒險・自動掃蕩確認「掃蕩」",
+        group: "adventure",
+        scan_red_dot: false,
+    },
+    MmAnchorMeta {
         key: "adventure_idle_chest",
         label_zh_tw: "冒險・自動戰鬥寶箱",
         group: "adventure",
@@ -515,6 +611,75 @@ impl MmAnchorProfile {
             LogicalRect::new(1538.0, 934.0, 200.0, 56.0),
         );
 
+        // Added 2026-12-22 (rc.53) from live screenshots: lobby activity icons, idle reward popup,
+        // world reward, fountain auto-expedition, time-space cave and the reserved trials pages.
+        anchors.insert(
+            "adventure_idle_bag".into(),
+            LogicalRect::new(880.0, 690.0, 160.0, 110.0),
+        );
+        anchors.insert(
+            "idle_reward_claim".into(),
+            LogicalRect::new(830.0, 900.0, 260.0, 80.0),
+        );
+        anchors.insert(
+            "lobby_monthly_signin".into(),
+            LogicalRect::new(130.0, 330.0, 175.0, 140.0),
+        );
+        anchors.insert(
+            "lobby_event_signin".into(),
+            LogicalRect::new(134.0, 600.0, 150.0, 150.0),
+        );
+        anchors.insert(
+            "lobby_world_reward".into(),
+            LogicalRect::new(321.0, 190.0, 170.0, 110.0),
+        );
+        anchors.insert(
+            "world_reward_claim".into(),
+            LogicalRect::new(1363.0, 575.0, 200.0, 64.0),
+        );
+        anchors.insert(
+            "fountain_auto_expedition".into(),
+            LogicalRect::new(1530.0, 855.0, 200.0, 76.0),
+        );
+        anchors.insert(
+            "fountain_auto_dispatch".into(),
+            LogicalRect::new(1056.0, 932.0, 120.0, 56.0),
+        );
+        anchors.insert(
+            "trials_time_cave".into(),
+            LogicalRect::new(426.0, 712.0, 160.0, 80.0),
+        );
+        anchors.insert(
+            "trials_phantom_temple".into(),
+            LogicalRect::new(1186.0, 808.0, 160.0, 80.0),
+        );
+        anchors.insert(
+            "trials_peak_arena".into(),
+            LogicalRect::new(1114.0, 396.0, 160.0, 80.0),
+        );
+
+        anchors.insert(
+            "cave_skip".into(),
+            LogicalRect::new(1726.0, 900.0, 160.0, 130.0),
+        );
+        anchors.insert(
+            "cave_skip_confirm".into(),
+            LogicalRect::new(1056.0, 902.0, 120.0, 56.0),
+        );
+
+        anchors.insert(
+            "stage_node_next".into(),
+            LogicalRect::new(1138.0, 532.0, 160.0, 120.0),
+        );
+        anchors.insert(
+            "stage_sweep".into(),
+            LogicalRect::new(1056.0, 928.0, 120.0, 56.0),
+        );
+        anchors.insert(
+            "stage_sweep_confirm".into(),
+            LogicalRect::new(1056.0, 672.0, 120.0, 56.0),
+        );
+
         let forbidden_zones = vec![
             MmForbiddenZone {
                 id: "gacha_summon".into(),
@@ -540,6 +705,11 @@ impl MmAnchorProfile {
                 id: "paid_packs_bundle".into(),
                 label: "左上精選組合禮包（付費禁區，嚴禁誤觸）".into(),
                 rect: LogicalRect::new(140.0, 175.0, 135.0, 135.0),
+            },
+            MmForbiddenZone {
+                id: "stage_buy_attempts".into(),
+                label: "關卡彈窗「剩餘次數」旁的＋（購買挑戰次數，嚴禁誤觸）".into(),
+                rect: LogicalRect::new(1296.0, 822.0, 80.0, 80.0),
             },
         ];
 
@@ -590,8 +760,12 @@ impl MmAnchorProfile {
         for (k, v) in defaults.anchors {
             self.anchors.entry(k).or_insert(v);
         }
-        if self.forbidden_zones.is_empty() {
-            self.forbidden_zones = defaults.forbidden_zones;
+        // Safety rules only ever grow: zones introduced after a user's file was written are
+        // added by id (an existing zone — possibly hand-adjusted — is never overwritten).
+        for zone in defaults.forbidden_zones {
+            if !self.forbidden_zones.iter().any(|z| z.id == zone.id) {
+                self.forbidden_zones.push(zone);
+            }
         }
         if self.schema_version < ANCHOR_PROFILE_SCHEMA_VERSION {
             self.schema_version = ANCHOR_PROFILE_SCHEMA_VERSION;
