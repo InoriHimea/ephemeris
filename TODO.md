@@ -239,6 +239,7 @@
   - 用 `rc.42`/`rc.43` 验证在第一屏「每月累計簽到彈窗」直接启动收菜能自动识别并安全领奖/点取消进入大厅（不再卡死），执行 `mm inspect` 检查标定后的覆盖层 PNG 与红点/画面状态识别，跑通 9 阶段 Dry-Run 试运行与小范围实机收菜（确认零花钻护栏与 4 大付费/抽卡禁止区零越界）。
   - 可选增强：若需实机启用「無窮之塔」与「競技場」子页收菜，补充提供这两页的 `1920x1080` 截图以完成最后 6 个次级锚点精确标定。
 - [ ] **TEST-PCR-HARVEST** **公主連結 Re:Dive 台服（So-net / MuMu 12 `1920x1080`）实机验收（2026-12-22 随 rc.52 合入上游，待验收）**：
+  - **发布状态（2026-12-22）**：Linux Core / Windows main / Windows tag 三条 CI 全部 success，Release `v1.0.0-rc.52`（pre-release，含 windows-x64.zip 与 sha256）已发布；rc.52 已包含 rc.51 的 MM 修复（线性历史：rc.51 → c74d9c1）。
   - 上游提交 `c74d9c1` 交付：`game-pcr-tw` + `pcr-daily-routine`（8 阶段零花宝石日常：公會小屋全部收取、戰隊點讚領體力、探索經驗/瑪那掃蕩、聖跡/神殿調查掃蕩、地下城一鍵跳過、雙競技場時間報酬、每日任務、禮物箱）+ `pcr.*` 6 个 RPC + CLI `pcr inspect / harvest / anchors` 子命令 + 跨游戏坐标捕获工具（`tools/coord-picker.html`、`tools/capture-game-calib.ps1`、`device.capture --game`）。
   - 硬件门禁延伸：MuMu 12 同游戏多虚拟屏活体探测（`mTopFocusedDisplayId` + `mFocusedDisplayId` 全候选列表，跳过 nemu 失活的幽灵屏如旧 display 3 → 绑活跃屏如 display 5）。
   - 验收步骤（待本人）：① 安装/启动 PCR 台服，`ephemeris-cli pcr inspect`（或 GUI）截屏核对锚点叠加图（`~/.ephemeris/pcr_tw_anchors.json` 默认 `calibrated=false`，同 MM 流程先 Dry-Run）；② Dry-Run 8 阶段预演核对锚点框；③ 勾选「允許未標定實機試跑」跑一轮实机，确认零花宝石护栏与宝石禁區零越界；④ 多虚拟屏探测：开两个同游戏实例核对候选屏列表与绑定（对应 RC36-01 同源门禁）。
