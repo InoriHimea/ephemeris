@@ -1737,12 +1737,9 @@ where
             "安全攔截：截取到的 MementoMori 畫面為黑屏，無法確認遊戲狀態；請確認遊戲停在首頁且未被重新開啟後重試（未執行任何點擊）"
         );
     }
-    // Reference frame for the tap-effect check: the last frame seen before the next tap.
-    let mut tap_ref_norm = if verify_tap_effect && !cfg.dry_run {
-        Some(initial_norm.clone())
-    } else {
-        None
-    };
+    // Reference frame for the tap-effect check: the last frame seen before the next tap. The stage
+    // loop captures a settled one before every stage, so nothing is carried in from here.
+    let mut tap_ref_norm: Option<RgbaFrame> = None;
     let mut failed_stage_streak = 0u32;
     let mut evidence_failures = 0usize;
     let mut skip_evidence = 0usize;
@@ -2383,7 +2380,9 @@ where
             )
             .await?;
             let diag = inspect_mm_frame(&frame.data, frame.width, frame.height, &profile);
-            let frame = if !diag.bottom_nav_visible || diag.modal_backdrop_dark {
+            // The cleared frame is not kept: the stage loop captures a settled one before the
+            // retried stage's first tap.
+            if !diag.bottom_nav_visible || diag.modal_backdrop_dark {
                 clear_blocking_modals_before_hub(
                     driver,
                     &profile,
@@ -2398,11 +2397,8 @@ where
                     &mut diamond_guard_blocks,
                     &mut on_progress,
                 )
-                .await?
-                .0
-            } else {
-                frame
-            };
+                .await?;
+            }
             if !is_retry {
                 stage_outcomes.push(MmStageOutcomeDto {
                     task_id: stage.task_id.as_str().to_owned(),
