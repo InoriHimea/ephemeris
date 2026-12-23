@@ -248,6 +248,8 @@ class DaemonService extends ChangeNotifier {
         notifyListeners();
       } else if (method == 'event.preview_updated' && params is Map<String, dynamic>) {
         unawaited(_applyPreviewPayload(params));
+      } else if (method == 'event.harvest_frame' && params is Map<String, dynamic>) {
+        unawaited(_applyHarvestFrame(params));
       } else if (method == 'event.log_entry' && params is Map<String, dynamic>) {
         final entry = RuntimeLogEntryModel.fromJson(params);
         if (runtimeLogs.isEmpty || runtimeLogs.last.id < entry.id) {
@@ -2343,6 +2345,28 @@ class DaemonService extends ChangeNotifier {
     }
   }
 
+  /// Longest a harvest RPC may run. A full 14-stage MementoMori run takes
+  /// about 14 minutes on a MuMu 12 instance; F12 stops it at any time.
+  static const Duration harvestRpcTimeout = Duration(minutes: 45);
+
+  /// Latest frame pushed by a running (or just finished) harvest.
+  MmLiveFrameModel? mmLiveFrame;
+  Uint8List? mmLiveBytes;
+
+  Future<void> _applyHarvestFrame(Map<String, dynamic> params) async {
+    final frame = MmLiveFrameModel.fromJson(params);
+    try {
+      mmLiveBytes = await File(frame.imagePath).readAsBytes();
+    } catch (_) {
+      return;
+    }
+    mmLiveFrame = frame;
+    if (mmBusy && frame.step.isNotEmpty) {
+      statusMessage = '收菜中 ${frame.pct}% · ${frame.step}';
+    }
+    notifyListeners();
+  }
+
   Future<MmAnchorProfileModel?> refreshMmAnchors() async {
     if (!connected) return null;
     try {
@@ -2414,6 +2438,7 @@ class DaemonService extends ChangeNotifier {
         // was in flight; do not overwrite the screen they own.
         if (mmBusy) return null;
         lastMmInspect = MmInspectResultModel.fromJson(raw);
+        mmLiveFrame = null;
         notifyListeners();
         return lastMmInspect;
       } catch (_) {
@@ -2434,6 +2459,7 @@ class DaemonService extends ChangeNotifier {
         timeout: const Duration(seconds: 60),
       ) as Map<String, dynamic>;
       lastMmInspect = MmInspectResultModel.fromJson(raw);
+      mmLiveFrame = null;
       statusMessage =
           'MementoMori 診斷完成：${lastMmInspect!.screenLabelZhTw} · 偵測紅點 ${lastMmInspect!.activeRedDotKeys.length} 處 (${lastMmInspect!.elapsedMs}ms)';
       await refreshMmAnchors();
@@ -2460,6 +2486,7 @@ class DaemonService extends ChangeNotifier {
     if (!connected) return null;
     final dev = deviceUri ?? selectedDeviceUri ?? 'mumu12://0';
     mmBusy = true;
+    mmLiveFrame = null;
     lastError = null;
     statusMessage = dryRun
         ? '正在執行 MementoMori 收菜試運行（Dry-Run 零點擊）...'
@@ -2480,7 +2507,7 @@ class DaemonService extends ChangeNotifier {
           'max_arena_battles': maxArenaBattles,
           'step_delay_ms': stepDelayMs,
         },
-        timeout: const Duration(minutes: 10),
+        timeout: harvestRpcTimeout,
       ) as Map<String, dynamic>;
       lastMmHarvest = MmDailyHarvestResultModel.fromJson(raw);
       statusMessage =

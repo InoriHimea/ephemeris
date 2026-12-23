@@ -119,6 +119,62 @@ class RoiBoxModel {
   });
 }
 
+/// Parses daemon `overlays` (`RoiOverlayBox`: rect, label, `0xRRGGBBAA`).
+List<RoiBoxModel> roiBoxesFromOverlays(Object? raw) {
+  return (raw as List<dynamic>? ?? const [])
+      .whereType<Map<String, dynamic>>()
+      .map((o) {
+    final rect = (o['rect'] as Map<String, dynamic>?) ?? const {};
+    final rgba = (o['color_rgba'] as num?)?.toInt() ?? 0x22C55EFF;
+    return RoiBoxModel(
+      x: (rect['x'] as num?)?.toDouble() ?? 0,
+      y: (rect['y'] as num?)?.toDouble() ?? 0,
+      width: (rect['width'] as num?)?.toDouble() ?? 0,
+      height: (rect['height'] as num?)?.toDouble() ?? 0,
+      label: (o['label'] as String?) ?? '',
+      colorArgb: ((rgba & 0xFF) << 24) | (rgba >> 8),
+      confidence: (o['confidence'] as num?)?.toDouble() ?? 0,
+    );
+  }).toList();
+}
+
+/// One frame mirrored by a running harvest (`event.harvest_frame`).
+class MmLiveFrameModel {
+  final String deviceUri;
+  final String imagePath;
+  final String screenLabelZhTw;
+  final List<RoiBoxModel> boxes;
+  final double? lastTapX;
+  final double? lastTapY;
+  final String step;
+  final int pct;
+
+  const MmLiveFrameModel({
+    required this.deviceUri,
+    required this.imagePath,
+    required this.screenLabelZhTw,
+    required this.boxes,
+    required this.lastTapX,
+    required this.lastTapY,
+    required this.step,
+    required this.pct,
+  });
+
+  factory MmLiveFrameModel.fromJson(Map<String, dynamic> j) {
+    final tap = j['last_tap'] as Map<String, dynamic>?;
+    return MmLiveFrameModel(
+      deviceUri: (j['device_uri'] as String?) ?? '',
+      imagePath: (j['image_path'] as String?) ?? '',
+      screenLabelZhTw: (j['screen_label_zh_tw'] as String?) ?? '未識別',
+      boxes: roiBoxesFromOverlays(j['overlays']),
+      lastTapX: (tap?['x'] as num?)?.toDouble(),
+      lastTapY: (tap?['y'] as num?)?.toDouble(),
+      step: (j['step'] as String?) ?? '',
+      pct: (j['pct'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
 class InspectSummaryModel {
   final String source;
   final String transport;
@@ -1191,6 +1247,7 @@ class MmInspectResultModel {
   final List<MmAnchorProbeModel> anchorProbes;
   final String? rawImagePath;
   final String? overlayOutputPath;
+  final List<RoiBoxModel> boxes;
   final int elapsedMs;
 
   const MmInspectResultModel({
@@ -1207,6 +1264,7 @@ class MmInspectResultModel {
     required this.anchorProbes,
     required this.rawImagePath,
     required this.overlayOutputPath,
+    required this.boxes,
     required this.elapsedMs,
   });
 
@@ -1230,6 +1288,7 @@ class MmInspectResultModel {
           .toList(),
       rawImagePath: j['raw_image_path'] as String?,
       overlayOutputPath: j['overlay_output_path'] as String?,
+      boxes: roiBoxesFromOverlays(j['overlays']),
       elapsedMs: (j['elapsed_ms'] as num?)?.toInt() ?? 0,
     );
   }

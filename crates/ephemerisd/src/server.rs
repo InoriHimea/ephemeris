@@ -11,6 +11,7 @@ use crate::fgo_v2::{
     run_fgo_battle_loop_planner, run_fgo_fp_gacha_planner, run_fgo_lottery_planner,
     run_fgo_present_box_planner,
 };
+use crate::live_harvest::{spawn_mirror, HarvestRegistry};
 use crate::live_runner::{
     auto_discover_default_ephpack, build_ledger_gallery, capture_device_to_png,
     compute_and_export_duplicate_stats, ensure_account_profile, export_inventory_from_ledger,
@@ -20,7 +21,8 @@ use crate::live_runner::{
 use crate::lock_audit::run_live_lock_audit;
 use crate::mm_runner::{
     get_mm_anchor_profile_dto, inspect_mm_device_or_image, reset_mm_anchor_profile,
-    run_live_mm_daily_harvest, save_mm_anchor_profile_dto, set_single_mm_anchor,
+    run_live_mm_daily_harvest, run_live_mm_daily_harvest_mirrored, save_mm_anchor_profile_dto,
+    set_single_mm_anchor,
 };
 use crate::notify::{
     dispatch_notification, load_notify_config, notify_config_path, save_notify_config,
@@ -111,6 +113,7 @@ struct SharedState {
     installed_plugins: Mutex<HashMap<String, LoadedEpkg>>,
     enumerator: CompositeEnumerator,
     events_tx: broadcast::Sender<RpcNotification>,
+    harvests: Arc<HarvestRegistry>,
     logs: Arc<RuntimeLogHub>,
     shutdown_tx: watch::Sender<bool>,
     active_ipc_clients: AtomicUsize,
@@ -180,6 +183,7 @@ impl EphemerisDaemon {
             installed_plugins: Mutex::new(HashMap::new()),
             enumerator,
             events_tx,
+            harvests: Arc::default(),
             logs,
             shutdown_tx,
             active_ipc_clients: AtomicUsize::new(0),
@@ -331,6 +335,23 @@ async fn handle_client(
 
         match req {
             Ok(request) => {
+                // A harvest runs for many minutes. Serve it off the read loop so that panic stop,
+                // previews and heartbeats on this connection are not queued behind it.
+                if matches!(
+                    request.method.as_str(),
+                    "mm.daily_harvest" | "pcr.daily_harvest"
+                ) {
+                    let state = Arc::clone(&state);
+                    let out_tx = out_tx.clone();
+                    tokio::spawn(async move {
+                        let response = dispatch_rpc(&state, request).await;
+                        if let Ok(val) = serde_json::to_value(&response) {
+                            // The client may have disconnected; the run itself is finished.
+                            let _ = out_tx.send(val).await;
+                        }
+                    });
+                    continue;
+                }
                 let is_shutdown_method = request.method == "daemon.shutdown";
                 let is_stop_all_method = request.method == "process.stop_all";
                 let response = dispatch_rpc(&state, request).await;
@@ -395,6 +416,7 @@ async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse 
                     None,
                 );
             }
+            state.harvests.cancel_all();
             let stopped = state
                 .sessions
                 .lock()
@@ -542,6 +564,7 @@ async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse 
                 .as_deref()
                 .unwrap_or("process_stop_all")
                 .to_owned();
+            state.harvests.cancel_all();
             let stopped = state.sessions.lock().await.panic_stop_all(&reason);
             for sid in &stopped {
                 let _ = state.ledger.revoke_session_tokens(sid);
@@ -981,13 +1004,15 @@ async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse 
                 serde_json::from_value(req.params).unwrap_or(PanicStopAllParams {
                     reason: "manual_panic_stop".into(),
                 });
+            let harvests = state.harvests.cancel_all();
             let stopped = state.sessions.lock().await.panic_stop_all(&params.reason);
             log_warn(
                 "daemon",
                 format!(
-                    "触发全局急停 ({})，已中止 {} 个并发会话",
+                    "触发全局急停 ({})，已中止 {} 个并发会话、{} 个收菜任务",
                     params.reason,
-                    stopped.len()
+                    stopped.len(),
+                    harvests
                 ),
             );
             for sid in &stopped {
@@ -1723,6 +1748,18 @@ async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse 
             }
         }
         "mm.inspect" => match serde_json::from_value::<MmInspectParams>(req.params) {
+            Ok(p)
+                if p.device_uri
+                    .as_deref()
+                    .is_some_and(|uri| state.harvests.is_running(uri)) =>
+            {
+                RpcResponse::err(
+                    id,
+                    error_codes::DEVICE_BUSY,
+                    "a harvest is running on this device; its frames arrive as event.harvest_frame",
+                    None,
+                )
+            }
             Ok(p) => match inspect_mm_device_or_image(&p, state.ledger.data_root()).await {
                 Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null)),
                 Err(err) => {
@@ -1764,11 +1801,38 @@ async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse 
             Err(err) => RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None),
         },
         "mm.daily_harvest" => match serde_json::from_value::<MmDailyHarvestParams>(req.params) {
-            Ok(p) => match run_live_mm_daily_harvest(&p, &state.ledger, None, |_, _| {}).await {
-                Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null)),
-                Err(err) => {
-                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+            Ok(p) => match state.harvests.start(&p.device_uri) {
+                Some(guard) => {
+                    let (sink, mirror) = spawn_mirror(
+                        p.device_uri.clone(),
+                        state.ledger.data_root().to_path_buf(),
+                        state.events_tx.clone(),
+                    );
+                    let outcome = run_live_mm_daily_harvest_mirrored(
+                        &p,
+                        &state.ledger,
+                        Some(&guard.cancel_rx),
+                        &sink,
+                    )
+                    .await;
+                    // Let the last frame go out before the result does.
+                    drop(sink);
+                    let _ = mirror.await;
+                    match outcome {
+                        Ok(res) => {
+                            RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                        }
+                        Err(err) => {
+                            RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                        }
+                    }
                 }
+                None => RpcResponse::err(
+                    id,
+                    error_codes::DEVICE_BUSY,
+                    format!("device {} already has a harvest running", p.device_uri),
+                    None,
+                ),
             },
             Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
         },
@@ -1814,11 +1878,28 @@ async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse 
             Err(err) => RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None),
         },
         "pcr.daily_harvest" => match serde_json::from_value::<PcrDailyHarvestParams>(req.params) {
-            Ok(p) => match run_live_pcr_daily_harvest(&p, &state.ledger, None, |_, _| {}).await {
-                Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null)),
-                Err(err) => {
-                    RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
-                }
+            Ok(p) => match state.harvests.start(&p.device_uri) {
+                Some(guard) => match run_live_pcr_daily_harvest(
+                    &p,
+                    &state.ledger,
+                    Some(&guard.cancel_rx),
+                    |_, _| {},
+                )
+                .await
+                {
+                    Ok(res) => {
+                        RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                    }
+                    Err(err) => {
+                        RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                    }
+                },
+                None => RpcResponse::err(
+                    id,
+                    error_codes::DEVICE_BUSY,
+                    format!("device {} already has a harvest running", p.device_uri),
+                    None,
+                ),
             },
             Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
         },
@@ -2136,7 +2217,19 @@ async fn execute_cron_schedule(
                     .map(|n| n.clamp(450, 5_000))
                     .unwrap_or(950),
             };
-            match run_live_mm_daily_harvest(&mm_params, &state.ledger, None, |_, _| {}).await {
+            let Some(guard) = state.harvests.start(&mm_params.device_uri) else {
+                had_error = true;
+                stage_notes.push("mm_harvest=skipped(device_busy)".to_owned());
+                continue;
+            };
+            match run_live_mm_daily_harvest(
+                &mm_params,
+                &state.ledger,
+                Some(&guard.cancel_rx),
+                |_, _| {},
+            )
+            .await
+            {
                 Ok(res) => {
                     stage_notes.push(format!(
                         "mm_harvest=ok(stages={}/{},taps={}/{})",
@@ -2187,7 +2280,19 @@ async fn execute_cron_schedule(
                     .map(|n| n.clamp(450, 5_000))
                     .unwrap_or(950),
             };
-            match run_live_pcr_daily_harvest(&pcr_params, &state.ledger, None, |_, _| {}).await {
+            let Some(guard) = state.harvests.start(&pcr_params.device_uri) else {
+                had_error = true;
+                stage_notes.push("pcr_harvest=skipped(device_busy)".to_owned());
+                continue;
+            };
+            match run_live_pcr_daily_harvest(
+                &pcr_params,
+                &state.ledger,
+                Some(&guard.cancel_rx),
+                |_, _| {},
+            )
+            .await
+            {
                 Ok(res) => {
                     stage_notes.push(format!(
                         "pcr_harvest=ok(stages={}/{},taps={}/{})",

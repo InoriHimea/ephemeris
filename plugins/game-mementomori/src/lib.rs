@@ -957,6 +957,97 @@ pub struct MmFrameDiagnostic {
     pub overlays: Vec<RoiOverlayBox>,
 }
 
+/// Whether the catalog anchor `key` is something that exists on `screen`. The catalog holds the
+/// controls of every page at once; a preview that draws all of them over one frame is unreadable
+/// and reports red dots for buttons that are not there.
+pub fn anchor_visible_on_screen(key: &str, screen: MmScreenState) -> bool {
+    use MmScreenState as S;
+    let nav = key.starts_with("nav_");
+    match screen {
+        S::Lobby => {
+            nav || matches!(
+                key,
+                "lobby_missions"
+                    | "lobby_gift_box"
+                    | "lobby_friends"
+                    | "lobby_vip_free"
+                    | "lobby_monthly_signin"
+                    | "lobby_event_signin"
+                    | "lobby_world_reward"
+            )
+        }
+        S::Adventure => {
+            nav || matches!(
+                key,
+                "adventure_idle_bag"
+                    | "adventure_idle_chest"
+                    | "adventure_claim_idle"
+                    | "adventure_fast_battle_open"
+                    | "stage_node_next"
+                    | "stage_sweep"
+            )
+        }
+        S::TrialsHub => nav || key.starts_with("trials_"),
+        S::GuildHub => nav || matches!(key, "guild_checkin" | "guild_raid_entry"),
+        S::GuildRaid => {
+            nav || matches!(
+                key,
+                "guild_raid_sweep" | "guild_raid_price_roi" | "back_button"
+            )
+        }
+        S::FountainOfPrayers => {
+            nav || matches!(
+                key,
+                "fountain_claim_all"
+                    | "fountain_auto_expedition"
+                    | "fountain_auto_dispatch"
+                    | "back_button"
+            )
+        }
+        S::TowerOfInfinity => nav || key.starts_with("tower_") || key == "back_button",
+        S::BattleLeague => nav || key.starts_with("arena_") || key == "back_button",
+        S::FriendsModal => matches!(key, "friends_send_receive_all" | "modal_close"),
+        S::GiftBoxModal => matches!(key, "gift_claim_all" | "modal_close"),
+        S::MissionsModal => key.starts_with("missions_") || key == "modal_close",
+        S::LoginBonusModal => matches!(key, "login_bonus_claim" | "login_bonus_cancel"),
+        S::EventSignInModal => matches!(key, "event_signin_claim" | "modal_close"),
+        S::RewardOrNoticePopup => matches!(
+            key,
+            "reward_dismiss_tap" | "popup_outside_tap" | "modal_close" | "modal_confirm"
+        ),
+        S::NetworkRetryDialog => matches!(key, "system_error_close" | "modal_confirm"),
+        S::Unknown => nav || matches!(key, "back_button" | "modal_close" | "title_tap_start"),
+    }
+}
+
+impl MmFrameDiagnostic {
+    /// Narrows a full diagnostic to the current screen, for display only. The runner keeps using
+    /// the full report.
+    pub fn retain_current_screen(&mut self) {
+        let screen = self.screen_state;
+        let keep: Vec<bool> = self
+            .anchor_probes
+            .iter()
+            .map(|p| anchor_visible_on_screen(&p.key, screen))
+            .collect();
+        // `overlays` lists one box per anchor probe, in order, followed by the forbidden zones.
+        let zones = self.overlays.split_off(keep.len().min(self.overlays.len()));
+        let mut flags = keep.iter();
+        self.overlays
+            .retain(|_| flags.next().copied().unwrap_or(false));
+        let mut flags = keep.iter();
+        self.anchor_probes
+            .retain(|_| flags.next().copied().unwrap_or(false));
+        self.active_red_dot_keys
+            .retain(|k| anchor_visible_on_screen(k, screen));
+        // The forbidden zones guard the hub pages; over a popup they would only point at whatever
+        // the popup is covering.
+        if self.bottom_nav_visible && !self.modal_backdrop_dark {
+            self.overlays.extend(zones);
+        }
+    }
+}
+
 /// Directed navigation edge between top-level MementoMori screens.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MmNavStep {
@@ -1610,6 +1701,26 @@ mod tests {
             modal_path.iter().map(|s| s.anchor_key).collect::<Vec<_>>(),
             vec!["nav_lobby", "lobby_gift_box"]
         );
+    }
+
+    #[test]
+    fn retain_current_screen_drops_boxes_and_red_dots_that_belong_to_other_pages() {
+        let (w, h) = (1920u32, 1080u32);
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        let frame = vec![128u8; (w as usize) * (h as usize) * 4];
+        let mut diag = inspect_mm_frame(&frame, w, h, &profile);
+        diag.screen_state = MmScreenState::Lobby;
+        diag.bottom_nav_visible = true;
+        diag.modal_backdrop_dark = false;
+        diag.active_red_dot_keys = vec!["nav_guild".into(), "cave_skip".into()];
+        let zones = profile.forbidden_zones.len();
+
+        diag.retain_current_screen();
+
+        assert_eq!(diag.active_red_dot_keys, vec!["nav_guild".to_owned()]);
+        assert!(diag.anchor_probes.iter().any(|p| p.key == "lobby_gift_box"));
+        assert!(diag.anchor_probes.iter().all(|p| p.key != "cave_skip"));
+        assert_eq!(diag.overlays.len(), diag.anchor_probes.len() + zones);
     }
 
     #[test]

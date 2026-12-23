@@ -1,6 +1,6 @@
 # Ephemeris（星历）研发任务规划（TODO & Unified Test Checklist）
 
-- **对应基线**：`spec-v1.1.0` · **当前工程版本**：`v1.0.0-rc.57`（`2026-12-23`）· **活跃规格与红线**：[feature.md](feature.md) · **功能月度归档**：[feature-m.md](feature-m.md) · **任务月度归档**：[TODO-m.md](TODO-m.md)（最新分区：[2026-12](docs/archive/todo/2026-12.md)）
+- **对应基线**：`spec-v1.1.0` · **当前工程版本**：`v1.0.0-rc.58`（`2026-12-23`）· **活跃规格与红线**：[feature.md](feature.md) · **功能月度归档**：[feature-m.md](feature-m.md) · **任务月度归档**：[TODO-m.md](TODO-m.md)（最新分区：[2026-12](docs/archive/todo/2026-12.md)）
 - **当前阶段**：**全部 V1 + V2 功能与特性代码开发已收口**（23 个 Rust crate 全量 `fmt` / `clippy -D warnings` / `cargo test --workspace` 与 15 个 Flutter Dart 文件校验全绿，CI 自动产出 Windows x64 包并归档至 Google Drive），正式进入**统一实机测试与验收阶段**。
 
 ---
@@ -342,9 +342,34 @@
     - **rc.57 发版（2026-12-23）**：Linux Core 198 项 / Windows 196 项测试 0 失败、`clippy -D warnings` 通过；`Cargo.toml`/`Cargo.lock`/`TODO.md`/`TODO-m.md` 版本行同步到 `v1.0.0-rc.57`；CHANGELOG 已写（含「已知未做/代价」）。CI 过程中修掉 6 类真实问题：分支尾表达式漏 `?`、测试驱动 `impl` 未标 `#[async_trait]`、`Result` 别名遮蔽、`PhysicalSize` 未限定、阶段守卫在 `verify_tap_effect=false` 路径上误开点击校验、若干死赋值/死代码。
     - **待实机验证（本人）**：① 上线遇活动签到弹窗时，领完会点 X 关闭、不再挡住后续阶段；② 前置清理每轮留下 `mm_debug/mm_preflight_<ts>_r*.png` 证据；③ 阶段失败复原若回不到大厅会中止并留证（`mm_recover_stuck_<ts>.png`），不再盲点；④ 实机每阶段多约 2.5 秒稳定等待，14 阶段约多 35 秒。
     - 已知代价：每阶段开头一次稳定等待（大厅 Live2D 每次约 2.5 秒），14 阶段实机约多 35 秒以上。
+  - **rc.57 实机结果（2026-12-23 14:08–14:22 本人试跑，本人反馈 4 点）**：
+    - 事实：守护进程日志 `ephemerisd-20261223.log` 这一轮是**跑完的**（`mm_harvest [mode=live stages=14/14 taps=111/142 diamond_blocks=0]`，14:22:10 结束，无 WARN/ERROR）；活动签到日志为「按钮呈置灰，跳过」×2，即 rc.57 的活动签到块已生效（领完后弹窗关闭，不再遮挡）。
+    - 本人反馈①「捕获好像超时中断了」：待查——现象出现在**界面侧**（采集/诊断画面）而非收菜本身；候选原因见下条采集刷新问题。
+    - 本人反馈②「还存在红点项目」：待归因。rc.57 本轮无证据截图以外的线索，需结合本人截图与下次实机日志逐个归因。
+    - 本人反馈③「采集画面没有刷新，标点(ROI)也和 FGO 不同」：待查客户端采集画面刷新逻辑与 ROI 标点绘制差异。
+    - 本人反馈④「不能后台最小化执行么，好像每次操作都会强制 force 前台」：待查 HAL 是否每次点击都调用前台/激活窗口。
+    - 下一步：查日志与代码（界面采集刷新、ROI 标点、HAL 前台行为、超时值），修法定稿后写入本节，法条见 `CHANGELOG.md`。
   - 待本人补充（降级为活动开启后再采）：第三层的画面（节点布局、「戰鬥」入口、结算）与「活动版」洞窟截图；战败的代价（扣次数/掉层/无惩罚）；一天可进几次、重置倒数 09:42 是否即每日重置；「活动点」在画面上的辨识特征（颜色/图标/文字）。
   - 汇总需新增的**模板**（字形匹配）：`peak_skip`（時空洞窟「跳過」沙漏，待授权采）、`temple_challenge`、`temple_team`、`idle_claim`（報酬領取提示金色「領取」，实测 sat 0.38/warm 0.71/luma 169，用金色探针不必模板）、`world_claim`（金色，用探针）。需新增**锚点**：冒险页钱袋 (960,830)、報酬領取提示「領取」(960,945)、世界獎勵「關閉」(960,957)、大厅图标 5 个（簽到 (204,414)、活動簽到 (204,690)、世界 (396,222)、精選 (202,222，禁区)、特報 (204,552，不用)）、祈愿之泉「自動遠征」(1630,893)/弹窗「遠征」(1116,960)/「取消」(804,960)、時空洞窟「跳過」(1806,960)、幻影神殿「組隊」(510,610)、巔峰 页签与「獎勵一覽」。需新增**禁区**：「高速遠征」按钮、精選組合整页、关卡弹窗「＋」买次数 (1360,865)、世界獎勵无。
   - 下一步：写代码（预计 rc.53）：新任务 `idle_reward`（冒险页钱袋 → 報酬領取提示 → 金色領取，门控 `is_gold_button_active`）、`stage_sweep`（冒险页→关卡→掃蕩，每次最多 1 次，`+` 买次数入禁区）、`world_reward`（大厅图标 → 逐档金色領取 → 關閉）、`event_signin`（大厅图标 → 复用 EventSignInModal 领取流程）、每月簽到（大厅图标，复用 LoginBonus 流程）。
+- [ ] **MM-FLOW-08** **rc.57 实机反馈四项：捕获超时 / 红点残留 / 采集画面不刷新与 ROI 标点 / 前台强切（2026-12-23 14:08–14:22 本人试跑，进行中）**
+  - 事实：守护进程日志显示本轮收菜**跑完**（`mm_harvest [mode=live stages=14/14 taps=111/142 diamond_blocks=0]`，14:08:32 起 14:22:10 止，无 WARN/ERROR）；跳过 2 处（`s7_guild_raid_sweep`、`s8_fountain_claim_all`，均留证据 PNG）。
+  - ①「捕获超时中断」（超时常量与实耗时长吻合，待本人确认报错文案）：客户端 `runMementoMoriHarvest` 的 RPC 超时写死 `Duration(minutes: 10)`（apps/windows-client/lib/services/daemon_service.dart），本轮实耗时约 13 分 38 秒 → 客户端先抛 `TimeoutException`，守护进程仍在后台跑完，UI 表现为「中断」。
+  - ②「采集画面不刷新」（已核实）：`handle_client` 对同一 IPC 连接**串行**执行 `dispatch_rpc(...).await`（crates/ephemerisd/src/server.rs），`mm.daily_harvest` 占住读循环十余分钟，期间 GUI 的 `mm.inspect`（30s 超时）全部排队后超时；且 `mm.daily_harvest` 分支给 `run_live_mm_daily_harvest` 传的 `on_progress` 是空闭包，收菜期间不向客户端推送任何进度或帧。
+  - ③「ROI 标点与 FGO 不同」（已核实）：FGO 仪表盘用 `_RoiOverlayPainter(inspect.boxes)` 画可交互热区框（dashboard_page.dart）；MM 页只有守护进程烘焙好的 overlay PNG（mementomori_page.dart 仅 `Image.file`），没有 per-box 框与列表。
+  - 待查④「每次操作强制前台」：MuMu 路径 tap 走 `adb shell input -d <id> tap`、采集走 nemu_ipc，代码里未见 `SetForegroundWindow`；需本人确认是 MuMu 实例窗口被切前、黑色控制台窗口闪现还是 Ephemeris 客户端自身（候选：Dart `Process.start/run` 未设 CREATE_NO_WINDOW）。
+  - 待归因：本人所见残留红点的具体 key（MM 页「紅點」Chip 列表）。
+  - 下一步（rc.58 候选）：① 客户端 RPC 超时改为覆盖实际时长并允许配置；② 收菜期间由守护进程经 `events_tx` 推送进度与预览帧（走独立 writer 任务，不受读循环阻塞），实现「操作即刷新」；③ MM 页补 ROI 框渲染，与 FGO 对齐；④ 定位前台强切来源后修正。
+  - 本人答复（2026-12-23）：① GUI 确实出现超时 → ①的归因成立；② 被拉到前台的是 **MuMu 模拟器窗口**（不是黑色控制台、不是 GUI）；③ 大厅截图框出三个红点区域：左侧图标栏（精選組合）、右下功能栏（商城/公告/好友）、底部导航（角色/試煉/召喚/公會）。
+  - 开工范围（rc.58）：超时、MuMu 前台强切、收菜期间画面刷新、MM 页 ROI 框、三区域残留红点的归因与收尾报告。授权沿用既有红线（零花钻、不点召喚/购买/更新）。
+  - **实机实验结论（2026-12-23 16:07–16:40，守护进程空闲时；操作仅限大厅空白处点击 700,110、无效按键 keyevent 0、MuMu 窗口最小化/还原）**：
+    - 弹前台是 MuMu 自身行为：Android 焦点从别的 display **回到 MM 所在 display 2** 时它还原并前置 MM 应用窗口。焦点本就在 2 时，adb 截图 / 点击 / `MuMuManager info` / `mm inspect`(nemu_ipc) 均不弹；用最小化按钮收起后焦点仍在 2，后续点击也不弹；焦点切到 display 0 时 MuMu 主窗口不弹。
+    - 弹起几乎与 `adb input` 返回同时（差 0–40ms）。事后还原不可靠：`SetForegroundWindow` 受前台锁限制，且 MuMu 可能二次弹起——**不做**事后还原补丁。
+    - 结论：可以最小化后台执行，前提是收菜期间不去操作 MuMu 的其它窗口；备选是让 MM 开在 MuMu 主窗口（display 0），或在 MuMu 设置关闭「应用后台保活」（`app_keptlive`，待本人决定，未改动）。
+  - 更严重的缺陷（代码核实）：收菜期间 `session.panic_stop_all`（F12 全局急停）排在收菜请求后面，且 `mm.daily_harvest` 传 `cancel_rx=None` —— MM 收菜**完全无法中止**。rc.58 修。
+  - ③ ROI 根因：`inspect_mm_frame` 把 `ANCHOR_CATALOG` 全部 71 个锚点画到当前画面，与当前场景无关；大厅上因此出现大量无关框，并误报 `cave_skip` 红点。
+  - 红点归因（本轮大厅实测）：`mm inspect` 只报 `nav_trials, nav_guild, lobby_friends, cave_skip`；精選組合、商城属付费红线按设计不点；公告、角色、召喚未自动化；試煉、公會、好友待逐个查。
+
 - [ ] **MM-SCRIPT-01** **收菜步骤脚本化：把「做什么/点哪里」从程序核心里拆出去（2026-12-22，本人提出，设计中）**
   - 本人提问：这类流程是不是应该整理成脚本，而不是每次都更新整个程序；程序核心不应和动作的具体步骤绑定。
   - 现状事实：步骤写死在 `plugins/mm-daily-routine/src/lib.rs`（`plan_daily_harvest`，约 1000 行，按任务枚举硬编码锚点序列）+ `mm_runner.rs`（运行器里还夹着按钮→模板映射、盲点名单、容忍无变化名单、各弹窗分支）；锚点已外置（`mm_anchors.json`），但步骤、模板映射、状态判定阈值都在二进制里，所以每次改一个流程都要发版 + 等 CI（本机无 MSVC）。仓库已有声明式脚本体系（`core-engine::TaskScript`，`~/.ephemeris/scripts/*.json`，`ScriptStep` 枚举；`MmDailyHarvest` 只是一个把整套硬编码流程当黑盒调用的步骤），T6 规划里的 Wasm 插件对此属于过重方案。

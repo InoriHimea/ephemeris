@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../models/ephemeris_models.dart';
 import '../services/daemon_service.dart';
 import '../widgets/card_portrait_avatar.dart';
+import '../widgets/roi_overlay.dart';
 
 /// Multi-instance live device control, real-time capture/vision inspection with interactive ROI
 /// overlay, read-only Box inventory scanning, and wireless ADB pairing (`T1-14`).
@@ -418,7 +419,7 @@ class _DashboardPageState extends State<DashboardPage> {
                                       ),
                                     if (_showRoiOverlay && inspect != null)
                                       CustomPaint(
-                                        painter: _RoiOverlayPainter(inspect.boxes),
+                                        painter: RoiOverlayPainter(inspect.boxes),
                                       ),
                                   ],
                                 ),
@@ -783,42 +784,4 @@ class _DashboardPageState extends State<DashboardPage> {
     final ss = l.second.toString().padLeft(2, '0');
     return '$hh:$mm:$ss';
   }
-}
-
-class _RoiOverlayPainter extends CustomPainter {
-  final List<RoiBoxModel> boxes;
-  _RoiOverlayPainter(this.boxes);
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final sx = size.width / 1920.0;
-    final sy = size.height / 1080.0;
-
-    for (final box in boxes) {
-      if (box.width <= 0 || box.height <= 0) continue;
-      final rect = Rect.fromLTWH(box.x * sx, box.y * sy, box.width * sx, box.height * sy);
-      final paint = Paint()
-        ..color = Color(box.colorArgb)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 2.0;
-      canvas.drawRect(rect, paint);
-
-      final tp = TextPainter(
-        text: TextSpan(
-          text: box.label,
-          style: TextStyle(
-            color: Color(box.colorArgb),
-            fontSize: 10,
-            fontWeight: FontWeight.bold,
-            backgroundColor: Colors.black87,
-          ),
-        ),
-        textDirection: TextDirection.ltr,
-      )..layout(maxWidth: rect.width.clamp(60.0, 260.0));
-      tp.paint(canvas, Offset(rect.left + 2, rect.top + 2));
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _RoiOverlayPainter oldDelegate) => oldDelegate.boxes != boxes;
 }

@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import '../models/ephemeris_models.dart';
 import '../services/daemon_service.dart';
+import '../widgets/roi_overlay.dart';
 
 class _MmTaskMeta {
   final String id;
@@ -43,6 +44,7 @@ class _MementoMoriPageState extends State<MementoMoriPage> {
   bool _dryRun = true;
   bool _onlyRedDot = false;
   bool _allowUncalibratedOverride = false;
+  bool _showRoi = true;
   int _maxTowerSweeps = 3;
   int _maxArenaBattles = 5;
 
@@ -211,18 +213,6 @@ class _MementoMoriPageState extends State<MementoMoriPage> {
     ctrl.dispose();
   }
 
-  static String? _newestOverlay(String? a, String? b) {
-    if (a == null) return b;
-    if (b == null) return a;
-    try {
-      return File(b).lastModifiedSync().isAfter(File(a).lastModifiedSync())
-          ? b
-          : a;
-    } catch (_) {
-      return a;
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final d = widget.daemon;
@@ -232,12 +222,19 @@ class _MementoMoriPageState extends State<MementoMoriPage> {
     final anchors = d.mmAnchors;
     final inspect = d.lastMmInspect;
     final harvest = d.lastMmHarvest;
-    // Show whichever overlay is newer: the live diagnosis or the one a
-    // harvest captured before its first tap.
-    final previewPath = _newestOverlay(
-      inspect?.overlayOutputPath,
-      harvest?.beforeOverlayPath,
-    );
+    // A running harvest mirrors its own frames. Otherwise show the latest
+    // diagnosis, falling back to the frame a harvest captured before its first
+    // tap (that one has its boxes baked in).
+    final live = d.mmLiveFrame;
+    final rawPath = inspect?.rawImagePath;
+    final hasRaw = rawPath != null && File(rawPath).existsSync();
+    final previewPath = hasRaw ? rawPath : harvest?.beforeOverlayPath;
+    final boxes = live?.boxes ?? (hasRaw ? inspect!.boxes : const <RoiBoxModel>[]);
+    final Offset? lastTap = (live?.lastTapX != null && live?.lastTapY != null)
+        ? Offset(live!.lastTapX!, live.lastTapY!)
+        : null;
+    final hasPreview = (live != null && d.mmLiveBytes != null) ||
+        (previewPath != null && File(previewPath).existsSync());
 
     return Padding(
       padding: const EdgeInsets.all(16),
@@ -519,17 +516,28 @@ class _MementoMoriPageState extends State<MementoMoriPage> {
                             children: [
                               const Icon(Icons.crop_free, size: 18),
                               const SizedBox(width: 6),
-                              const Text(
-                                '1920x1080 錨點 / 紅點 / 禁區視覺校對圖',
-                                style: TextStyle(fontWeight: FontWeight.w600),
+                              const Expanded(
+                                child: Text(
+                                  '當前畫面熱區 / 紅點 / 禁區',
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontWeight: FontWeight.w600),
+                                ),
                               ),
-                              const Spacer(),
-                              if (inspect != null)
+                              if (live != null || inspect != null)
                                 Text(
-                                  '${inspect.screenLabelZhTw} · 紅點 ${inspect.activeRedDotKeys.length}',
+                                  live != null
+                                      ? '${live.screenLabelZhTw} · ${live.pct}% ${live.step}'
+                                      : '${inspect!.screenLabelZhTw} · 紅點 ${inspect.activeRedDotKeys.length}',
                                   style: const TextStyle(
                                       fontSize: 12, color: Colors.black54),
                                 ),
+                              const SizedBox(width: 8),
+                              FilterChip(
+                                label: const Text('ROI 框'),
+                                visualDensity: VisualDensity.compact,
+                                selected: _showRoi,
+                                onSelected: (v) => setState(() => _showRoi = v),
+                              ),
                             ],
                           ),
                           const SizedBox(height: 8),
@@ -540,23 +548,47 @@ class _MementoMoriPageState extends State<MementoMoriPage> {
                                 color: Colors.black87,
                                 borderRadius: BorderRadius.circular(8),
                               ),
-                              child: (previewPath != null &&
-                                      File(previewPath).existsSync())
+                              child: hasPreview
                                   ? ClipRRect(
                                       borderRadius: BorderRadius.circular(8),
                                       child: InteractiveViewer(
-                                        child: Image.file(
-                                          File(previewPath),
-                                          key: ValueKey(
-                                            '$previewPath-${File(previewPath).lastModifiedSync().millisecondsSinceEpoch}',
+                                        child: Center(
+                                          child: AspectRatio(
+                                            aspectRatio: 16 / 9,
+                                            child: Stack(
+                                              fit: StackFit.expand,
+                                              children: [
+                                                if (live != null &&
+                                                    d.mmLiveBytes != null)
+                                                  Image.memory(
+                                                    d.mmLiveBytes!,
+                                                    fit: BoxFit.fill,
+                                                    gaplessPlayback: true,
+                                                  )
+                                                else
+                                                  Image.file(
+                                                    File(previewPath!),
+                                                    key: ValueKey(
+                                                      '$previewPath-${File(previewPath).lastModifiedSync().millisecondsSinceEpoch}',
+                                                    ),
+                                                    fit: BoxFit.fill,
+                                                    gaplessPlayback: true,
+                                                  ),
+                                                if (_showRoi)
+                                                  CustomPaint(
+                                                    painter: RoiOverlayPainter(
+                                                        boxes,
+                                                        lastTap: lastTap),
+                                                  ),
+                                              ],
+                                            ),
                                           ),
-                                          fit: BoxFit.contain,
                                         ),
                                       ),
                                     )
                                   : const Center(
                                       child: Text(
-                                        '開啟「定時刷新」或點擊上方「實機截屏診斷」後，\n這裡會顯示帶紅點/錨點/抽卡禁區框的 MuMu 12 畫面。',
+                                        '開啟「定時刷新」或點擊上方「實機截屏診斷」後，\n這裡顯示 MuMu 12 畫面與當前場景的熱區框。\n收菜進行中會自動推送實時畫面與點擊位置。',
                                         textAlign: TextAlign.center,
                                         style: TextStyle(color: Colors.white70),
                                       ),

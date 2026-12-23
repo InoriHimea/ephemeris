@@ -13,6 +13,7 @@
 //!    Gacha / Diamond Top-Up regions.
 //! 5. Panic-stop (`cancel_rx`) checked before every stage and every tap, plus SQLite audit trail.
 
+use crate::live_harvest::{FrameSink, MirroringDriver};
 use crate::live_runner::ensure_account_profile;
 use crate::mm_templates::{
     gem_cost_state, locate_template, mm_template, search_window, GemCostState,
@@ -1560,7 +1561,8 @@ pub async fn inspect_mm_device_or_image(
     let phys_h = raw_frame.height;
     let cal = ViewportCalibrator::calibrate_frame(&raw_frame)?;
     let norm = ViewportCalibrator::normalize_frame_to_1080p(&raw_frame, &cal.transform)?;
-    let diag = inspect_mm_frame(&norm.data, norm.width, norm.height, &profile);
+    let mut diag = inspect_mm_frame(&norm.data, norm.width, norm.height, &profile);
+    diag.retain_current_screen();
 
     let debug_dir = data_root.join("mm_debug");
     let _ = std::fs::create_dir_all(&debug_dir);
@@ -1746,7 +1748,9 @@ where
     let ts = now_epoch_ms();
     let before_overlay_path = {
         let p = debug_dir.join(format!("mm_harvest_before_{ts}.png"));
-        if render_mm_overlay_png(&initial_norm, &initial_diag.overlays, &p).is_ok() {
+        let mut shown = initial_diag.clone();
+        shown.retain_current_screen();
+        if render_mm_overlay_png(&initial_norm, &shown.overlays, &p).is_ok() {
             Some(p.to_string_lossy().into_owned())
         } else {
             None
@@ -2659,6 +2663,28 @@ where
         ledger,
         cancel_rx,
         on_progress,
+        true,
+    )
+    .await
+}
+
+/// [`run_live_mm_daily_harvest`] with the frames, taps and stage names it sees mirrored to `sink`.
+pub async fn run_live_mm_daily_harvest_mirrored(
+    params: &MmDailyHarvestParams,
+    ledger: &LedgerStore,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+    sink: &FrameSink,
+) -> Result<MmDailyHarvestResult> {
+    let opened = open_live_driver_for(&params.device_uri, &AppDisplayHint::MEMENTO_MORI)
+        .await
+        .with_context(|| format!("無法開啟 MementoMori 裝置 {}", params.device_uri))?;
+    let driver = MirroringDriver::new(opened.driver.as_ref(), sink);
+    run_mm_daily_harvest_checked(
+        &driver,
+        params,
+        ledger,
+        cancel_rx,
+        |step, pct| sink.publish_step(&step, pct),
         true,
     )
     .await

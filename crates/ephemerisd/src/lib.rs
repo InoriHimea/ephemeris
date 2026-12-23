@@ -7,6 +7,7 @@ pub mod backup;
 pub mod cron;
 pub mod fgo_planner;
 pub mod fgo_v2;
+pub mod live_harvest;
 pub mod live_runner;
 pub mod lock_audit;
 pub mod mm_runner;
