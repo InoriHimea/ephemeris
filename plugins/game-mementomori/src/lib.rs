@@ -1136,14 +1136,6 @@ pub fn vip_daily_gift_visual_state(
     }
 }
 
-/// Whether a navigation permit lets this step enter its named entry zone. The ordinary zone guard
-/// still runs for every other zone, and for every other action. Used by both planning and live tap.
-pub fn tap_enters_zone(profile: &MmAnchorProfile, anchor_key: &str, point: LogicalPoint) -> bool {
-    profile
-        .point_in_forbidden_zone(point)
-        .is_some_and(|zone| !navigation_zone_permit(anchor_key, &zone.id))
-}
-
 /// Full read-only visual diagnostic report for one `1920x1080` MementoMori frame.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MmFrameDiagnostic {

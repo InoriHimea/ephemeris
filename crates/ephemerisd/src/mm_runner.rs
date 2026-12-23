@@ -35,9 +35,8 @@ use core_vision::{
 };
 use ephemeris_plugin_sdk::{LogicalPoint, LogicalRect, SessionId, LOGICAL_HEIGHT, LOGICAL_WIDTH};
 use game_mementomori::{
-    inspect_mm_frame, is_gold_button_active, is_login_bonus_claim_active, mm_scene_template,
-    navigation_zone_permit, tap_enters_zone, MmAnchorProfile, MmFrameDiagnostic, MmScreenState,
-    GAME_ID,
+    inspect_mm_frame, is_gold_button_active, is_login_bonus_claim_active, navigation_zone_permit,
+    MmAnchorProfile, MmFrameDiagnostic, MmScreenState, GAME_ID,
 };
 use mm_daily_routine::{plan_daily_harvest, MmDailyConfig, MmDailyTaskId, MmTapAction, PLUGIN_ID};
 use serde_json::json;
@@ -2445,7 +2444,7 @@ where
             let jittered = bounded_human_jitter(tap_point, tap_seq, cfg.jitter_radius_px);
             if let Some(zone) = profile
                 .point_in_forbidden_zone(jittered)
-                .filter(|zone| !navigation_zone_permit(anchor_key, &zone.id))
+                .filter(|zone| !navigation_zone_permit(&action.anchor_key, &zone.id))
             {
                 log_warn(
                     "mementomori",
