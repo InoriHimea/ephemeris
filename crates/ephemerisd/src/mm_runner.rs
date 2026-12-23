@@ -2680,7 +2680,6 @@ mod tests {
         /// model "the popup comes back on its own a moment later" without a tap in between.
         transient: Vec<bool>,
         captured_transient: std::sync::Mutex<Vec<bool>>,
-        loop_from: usize,
         cursor: std::sync::atomic::AtomicUsize,
         taps: std::sync::Mutex<Vec<(f32, f32)>>,
     }
@@ -2691,7 +2690,6 @@ mod tests {
             Self {
                 captured_transient: std::sync::Mutex::new(vec![false; states.len()]),
                 transient,
-                loop_from: 0,
                 states,
                 cursor: std::sync::atomic::AtomicUsize::new(0),
                 taps: std::sync::Mutex::new(Vec::new()),
@@ -2702,13 +2700,6 @@ mod tests {
         /// popup that reappears after a short clean-looking moment does.
         fn transient(mut self, index: usize) -> Self {
             self.transient[index] = true;
-            self
-        }
-
-        /// Makes taps wrap back to `index` once the last state is reached, so the post-popup part
-        /// of a run keeps reacting to taps (a stage that must see the screen change).
-        fn looping_from(mut self, index: usize) -> Self {
-            self.loop_from = index;
             self
         }
 
@@ -2747,12 +2738,8 @@ mod tests {
                 .lock()
                 .expect("poisoned taps")
                 .push((point.x, point.y));
-            let next = self.cursor.load(std::sync::atomic::Ordering::SeqCst) + 1;
-            let next = if next >= self.states.len() {
-                self.loop_from
-            } else {
-                next
-            };
+            let next = (self.cursor.load(std::sync::atomic::Ordering::SeqCst) + 1)
+                .min(self.states.len() - 1);
             self.cursor.store(next, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
