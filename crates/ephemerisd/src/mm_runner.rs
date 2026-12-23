@@ -1927,8 +1927,9 @@ where
         }
 
         // Live guarded execution
-        // Reference frame for the tap-effect check: the last frame seen before the next tap. It is
-        // captured fresh at the start of every stage, so nothing carries over between stages.
+        // Reference frame for the tap-effect check. Without `verify_tap_effect` (the plain
+        // driver-injection entry) nothing is verified, exactly as before: the variable stays empty
+        // and every `if tap_ref_norm.is_some()` branch below is skipped.
         let mut tap_ref_norm: Option<RgbaFrame>;
         // A startup popup can also appear between stages (rc.56: the event sign-in popup came back
         // over the adventure page and swallowed the next two stages). The frame the previous stage
@@ -1938,7 +1939,7 @@ where
                 wait_for_settled_frame(driver, cancel_rx, MM_SETTLE_POLL_MS, MM_SETTLE_MAX_MS)
                     .await?;
             let diag = inspect_mm_frame(&current.data, current.width, current.height, &profile);
-            if diag.modal_backdrop_dark || !diag.bottom_nav_visible {
+            let frame = if diag.modal_backdrop_dark || !diag.bottom_nav_visible {
                 log_warn(
                     "mementomori",
                     format!(
@@ -1946,7 +1947,7 @@ where
                         stage.title_zh_tw, diag.screen_label_zh_tw
                     ),
                 );
-                let (cleared, _) = clear_blocking_modals_before_hub(
+                clear_blocking_modals_before_hub(
                     driver,
                     &profile,
                     &cfg,
@@ -1960,11 +1961,12 @@ where
                     &mut diamond_guard_blocks,
                     &mut on_progress,
                 )
-                .await?;
-                tap_ref_norm = Some(cleared);
+                .await?
+                .0
             } else {
-                tap_ref_norm = Some(current);
-            }
+                current
+            };
+            tap_ref_norm = if verify_tap_effect { Some(frame) } else { None };
         }
 
         let mut stage_executed = 0usize;
@@ -2678,6 +2680,7 @@ mod tests {
         /// model "the popup comes back on its own a moment later" without a tap in between.
         transient: Vec<bool>,
         captured_transient: std::sync::Mutex<Vec<bool>>,
+        loop_from: usize,
         cursor: std::sync::atomic::AtomicUsize,
         taps: std::sync::Mutex<Vec<(f32, f32)>>,
     }
@@ -2688,6 +2691,7 @@ mod tests {
             Self {
                 captured_transient: std::sync::Mutex::new(vec![false; states.len()]),
                 transient,
+                loop_from: 0,
                 states,
                 cursor: std::sync::atomic::AtomicUsize::new(0),
                 taps: std::sync::Mutex::new(Vec::new()),
@@ -2698,6 +2702,13 @@ mod tests {
         /// popup that reappears after a short clean-looking moment does.
         fn transient(mut self, index: usize) -> Self {
             self.transient[index] = true;
+            self
+        }
+
+        /// Makes taps wrap back to `index` once the last state is reached, so the post-popup part
+        /// of a run keeps reacting to taps (a stage that must see the screen change).
+        fn looping_from(mut self, index: usize) -> Self {
+            self.loop_from = index;
             self
         }
 
@@ -2737,10 +2748,12 @@ mod tests {
                 .expect("poisoned taps")
                 .push((point.x, point.y));
             let next = self.cursor.load(std::sync::atomic::Ordering::SeqCst) + 1;
-            self.cursor.store(
-                next.min(self.states.len() - 1),
-                std::sync::atomic::Ordering::SeqCst,
-            );
+            let next = if next >= self.states.len() {
+                self.loop_from
+            } else {
+                next
+            };
+            self.cursor.store(next, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
 
@@ -3043,6 +3056,15 @@ mod tests {
             synthetic_mm_login_bonus_frame(true, false),
             synthetic_mm_reward_popup_frame(),
             synthetic_mm_lobby_frame(false),
+            recolored_lobby_frame(),
+            synthetic_mm_lobby_frame(false),
+            recolored_lobby_frame(),
+            synthetic_mm_lobby_frame(false),
+            recolored_lobby_frame(),
+            synthetic_mm_lobby_frame(false),
+            recolored_lobby_frame(),
+            synthetic_mm_lobby_frame(false),
+            recolored_lobby_frame(),
         ]);
         let params = MmDailyHarvestParams {
             account_profile_id: AccountProfileId::new("acc-main"),
@@ -3085,6 +3107,15 @@ mod tests {
         let driver = ScriptedMmDriver::new(vec![
             synthetic_mm_login_bonus_frame(true, true),
             synthetic_mm_lobby_frame(false),
+            recolored_lobby_frame(),
+            synthetic_mm_lobby_frame(false),
+            recolored_lobby_frame(),
+            synthetic_mm_lobby_frame(false),
+            recolored_lobby_frame(),
+            synthetic_mm_lobby_frame(false),
+            recolored_lobby_frame(),
+            synthetic_mm_lobby_frame(false),
+            recolored_lobby_frame(),
         ]);
         let params = MmDailyHarvestParams {
             account_profile_id: AccountProfileId::new("acc-main"),
@@ -3252,7 +3283,15 @@ mod tests {
             lobby.clone(),
             grey.clone(),
             lobby.clone(),
+            recolored_lobby_frame(),
             lobby.clone(),
+            recolored_lobby_frame(),
+            lobby.clone(),
+            recolored_lobby_frame(),
+            lobby.clone(),
+            recolored_lobby_frame(),
+            lobby.clone(),
+            recolored_lobby_frame(),
         ])
         .transient(1);
 
@@ -3301,8 +3340,20 @@ mod tests {
             SigninAction::ClosePriced,
             "a diamond inside the claim rect is a price, not a reward"
         );
-        // Priced popup --X--> lobby, where it stays; the tap count never matters.
-        let driver = ScriptedMmDriver::new(vec![priced, lobby.clone(), lobby]);
+        // Priced popup --X--> lobby, then alternating frames so later stages see the screen change.
+        let driver = ScriptedMmDriver::new(vec![
+            priced,
+            lobby.clone(),
+            recolored_lobby_frame(),
+            lobby.clone(),
+            recolored_lobby_frame(),
+            lobby.clone(),
+            recolored_lobby_frame(),
+            lobby.clone(),
+            recolored_lobby_frame(),
+            lobby.clone(),
+            recolored_lobby_frame(),
+        ]);
         let res = run_mm_daily_harvest_with_driver(
             &driver,
             &live_params(vec!["gift_box_claim".into()]),
@@ -4179,6 +4230,13 @@ mod tests {
         let driver = ScriptedMmDriver::new(vec![
             synthetic_mm_gift_box_modal_frame(),
             synthetic_mm_lobby_frame(false),
+            recolored_lobby_frame(),
+            synthetic_mm_lobby_frame(false),
+            recolored_lobby_frame(),
+            synthetic_mm_lobby_frame(false),
+            recolored_lobby_frame(),
+            synthetic_mm_lobby_frame(false),
+            recolored_lobby_frame(),
         ]);
         let res = run_mm_daily_harvest_with_driver(
             &driver,
