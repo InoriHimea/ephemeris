@@ -3082,8 +3082,8 @@ mod tests {
             .await
             .expect("dry run must succeed");
         assert!(res.dry_run);
-        assert_eq!(res.total_stages, 14);
-        assert_eq!(res.completed_stages, 14);
+        assert_eq!(res.total_stages, 15);
+        assert_eq!(res.completed_stages, 15);
         assert_eq!(res.total_executed_taps, 0);
         assert!(res.total_planned_taps >= 30);
         assert!(driver.recorded_inputs().is_empty());
