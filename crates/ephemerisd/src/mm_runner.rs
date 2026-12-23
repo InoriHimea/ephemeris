@@ -306,7 +306,7 @@ where
                         tap_seq,
                         total_executed_taps,
                     )
-                    .await
+                    .await?
                 } else if !attempted_login_claim
                     && is_login_bonus_claim_active(
                         &cur_norm.data,
@@ -349,7 +349,7 @@ where
                                     tap_seq,
                                     total_executed_taps,
                                 )
-                                .await
+                                .await?
                             } else {
                                 Some(after)
                             }
@@ -371,7 +371,7 @@ where
                         tap_seq,
                         total_executed_taps,
                     )
-                    .await
+                    .await?
                 }
             }
             MmScreenState::EventSignInModal => {
@@ -442,7 +442,7 @@ where
                     tap_seq,
                     total_executed_taps,
                 )
-                .await
+                .await?
             }
             MmScreenState::GiftBoxModal => {
                 // The gift box's top-right icon is the 「？」 help button (it opens the 指南 page),
@@ -462,7 +462,7 @@ where
                     tap_seq,
                     total_executed_taps,
                 )
-                .await
+                .await?
             }
             MmScreenState::MissionsModal => {
                 let (key, label) = match attempt % 3 {
@@ -481,7 +481,7 @@ where
                     tap_seq,
                     total_executed_taps,
                 )
-                .await
+                .await?
             }
             _ => {
                 let (key, label) = match attempt % 3 {
@@ -506,7 +506,7 @@ where
                     tap_seq,
                     total_executed_taps,
                 )
-                .await
+                .await?
             }
         };
 
@@ -1828,11 +1828,9 @@ where
         }
         initial_norm
     };
-    // The pre-flight modal clearing (live mode) already changed the screen: compare the first
-    // harvest tap against the frame it starts from, not against the frame before clearing.
-    if tap_ref_norm.is_some() {
-        tap_ref_norm = Some(working_norm.clone());
-    }
+    // The pre-flight modal clearing (live mode) already changed the screen; the stage loop below
+    // re-captures a settled frame before every stage's first tap, so the reference frame is not
+    // carried over from here.
 
     // A stage cut short by a lost connection is put back at the front once, after the game is
     // logged in again.
@@ -2477,7 +2475,10 @@ where
             // and verify it. rc.56 tapped a fixed list and moved on regardless, so the next stage
             // ran on top of a popup and the run aborted after two blind stages.
             if let Some(current) = tap_ref_norm.take() {
-                let (frame, diag) = return_to_lobby_verified(
+                // The recovered frame itself is not carried over: the stage loop re-captures a
+                // settled one at the start of every stage. Only its diagnosis decides whether the
+                // run may continue.
+                let (_frame, diag) = return_to_lobby_verified(
                     driver,
                     &profile,
                     &cfg,
@@ -2499,7 +2500,6 @@ where
                             .display()
                     );
                 }
-                tap_ref_norm = Some(frame);
             }
             continue;
         }
@@ -2712,7 +2712,7 @@ mod tests {
     }
 
     impl core_hal::DeviceDriver for ScriptedMmDriver {
-        async fn capture_rgba_frame(&self) -> Result<RgbaFrame, core_hal::HalError> {
+        async fn capture_rgba_frame(&self) -> std::result::Result<RgbaFrame, core_hal::HalError> {
             let i = self
                 .cursor
                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -2735,7 +2735,7 @@ mod tests {
             &self,
             point: LogicalPoint,
             _hold: Duration,
-        ) -> Result<(), core_hal::HalError> {
+        ) -> std::result::Result<(), core_hal::HalError> {
             self.taps
                 .lock()
                 .expect("poisoned taps")
@@ -2753,7 +2753,7 @@ mod tests {
             _start: LogicalPoint,
             _end: LogicalPoint,
             _options: core_hal::SwipeOptions,
-        ) -> Result<(), core_hal::HalError> {
+        ) -> std::result::Result<(), core_hal::HalError> {
             Ok(())
         }
 
@@ -2761,7 +2761,7 @@ mod tests {
             &self,
             _waypoints: &[LogicalPoint],
             _options: core_hal::PolylineDragOptions,
-        ) -> Result<(), core_hal::HalError> {
+        ) -> std::result::Result<(), core_hal::HalError> {
             Ok(())
         }
 
@@ -2772,7 +2772,7 @@ mod tests {
                 device_uri: "mock://mm-scripted".into(),
                 driver: core_hal::DriverKind::MockReplay,
                 display_name: "MM Scripted".into(),
-                physical_size: PhysicalSize {
+                physical_size: ephemeris_plugin_sdk::PhysicalSize {
                     width: frame.width,
                     height: frame.height,
                 },
