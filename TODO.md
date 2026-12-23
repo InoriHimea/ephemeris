@@ -401,6 +401,7 @@
   - CI 往返⑤：95d97d3 后两 crate 各剩 1 个失败 `vip_entry_template_ignores_the_level_number_and_its_badge`。根因：`vip_entry.png` 模板原从含 `VIP 2`+红点的帧裁出，右侧带半个 `2`，既不满足「等级无关」，测试搜索窗 (760/790,640,~120x75) 又裁掉了模板右缘。修复：用网格放大图定位 `VIP` 字母真实区间（逻辑 x794..862, y650..698）重裁为 72x48 纯 `VIP` 字形；测试改写为「模板能匹配含 `VIP 2`+红点的按钮」以证明等级/红点不参与匹配。推 d4e56a0。
   - **CI 全绿（d4e56a0，PR #7）**：Linux Core 编译+clippy(-D warnings)+全部测试 pass（3m25s），含 VIP 场景识别、徽章可领判定、购买区不泄漏进大厅、逐步门禁、15 阶段 dry-run。Windows 出包 run 待完成。尚未实机验证、未发版。
   - 修正：`git add -A` 误把 `apps/windows-client/pubspec.lock`（应由 flutter pub get 生成、不入库）提交；已 `git rm --cached` 并在 `.gitignore` 加 `apps/*/pubspec.lock`，推 5dc945a，重新触发 CI。
+  - **PR #7 两条 CI 全绿（HEAD 69b76fa，MERGEABLE）**：Linux Core 编译+clippy(-D warnings)+全部测试 pass（3m15s）；Windows x64 出包 pass（8m9s）。含 VIP 场景识别、徽章可领判定、购买区不泄漏进大厅、逐步门禁、15 阶段 dry-run、真实素材正反例。`feature.md` 已记 `MM-SCRIPT-01` 的导航许可/场景内禁区不变量。**尚未实机验证、未发版**——攒齐其余「其他部分」再统一实机验证发版，或按本人指令单独发这一处。
   - 导航安全设计（本人已看到方案）：不删除/缩小禁区，仅 `lobby_packs_entry` 这一步可豁免 `paid_packs_bundle` 入口区域，其它步骤逐个检查；VIP 页现金/750 钻购买新增独立禁区，付费确认框继续取消。配置/未来 `mm_flows.json` 不能自行声明此豁免。
   - 判定顺序：精選組合页标题 + 鑽石商店标签红点 → VIP 按钮素材（Loading 时有界等待）→ VIP 特權标题 + VIP2每日福利标题 + 宝箱角标红点 → 獲得道具弹层 → 底部關閉 → 鑽石商店页返回。未匹配/已领取均不点宝箱；错误页中止并安全回大厅。
   - 验证要求：真实素材模板正/负例矩阵、默认计划禁区不变量、受限许可反例、已领取零宝箱点击、误场景不点击；本地只能 rustfmt/离线测试（无 MSVC），编译/完整测试走分支 PR/CI。
