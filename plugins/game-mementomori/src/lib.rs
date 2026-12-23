@@ -886,16 +886,6 @@ impl MmAnchorProfile {
                 rect: LogicalRect::new(140.0, 175.0, 135.0, 135.0),
             },
             MmForbiddenZone {
-                id: "vip_buy_diamonds".into(),
-                label: "VIP特權・購買鑽石（嚴禁誤觸）".into(),
-                rect: LogicalRect::new(1430.0, 210.0, 290.0, 100.0),
-            },
-            MmForbiddenZone {
-                id: "vip_paid_gift_pack".into(),
-                label: "VIP特權・750鑽優惠商品購買（嚴禁誤觸）".into(),
-                rect: LogicalRect::new(1400.0, 700.0, 370.0, 180.0),
-            },
-            MmForbiddenZone {
                 id: "stage_buy_attempts".into(),
                 label: "關卡彈窗「剩餘次數」旁的＋（購買挑戰次數，嚴禁誤觸）".into(),
                 rect: LogicalRect::new(1296.0, 822.0, 80.0, 80.0),
@@ -1030,6 +1020,32 @@ pub struct MmAnchorProbeReport {
 /// other action (including a drifted sweep) is still rejected by the ordinary guard.
 pub fn navigation_zone_permit(anchor_key: &str, zone_id: &str) -> bool {
     anchor_key == "lobby_packs_entry" && zone_id == "paid_packs_bundle"
+}
+
+/// Purchase controls that exist only on the VIP-privileges page. These are deliberately NOT in the
+/// global `forbidden_zones`: their screen position overlaps the lobby's right-bottom utility bar
+/// (禮物箱 / 好友 / 商城), so a global zone would wrongly block the normal gift-box / friends stages.
+/// They are applied only while the VIP gated flow is on the VIP page.
+pub fn vip_privileges_forbidden_zones() -> [MmForbiddenZone; 2] {
+    [
+        MmForbiddenZone {
+            id: "vip_buy_diamonds".into(),
+            label: "VIP特權・購買鑽石（嚴禁誤觸）".into(),
+            rect: LogicalRect::new(1430.0, 210.0, 290.0, 100.0),
+        },
+        MmForbiddenZone {
+            id: "vip_paid_gift_pack".into(),
+            label: "VIP特權・750鑽優惠商品購買（嚴禁誤觸）".into(),
+            rect: LogicalRect::new(1400.0, 700.0, 370.0, 180.0),
+        },
+    ]
+}
+
+/// True when `point` falls inside a VIP-page purchase control. Used by the VIP gated flow.
+pub fn point_in_vip_purchase_zone(point: LogicalPoint) -> Option<MmForbiddenZone> {
+    vip_privileges_forbidden_zones()
+        .into_iter()
+        .find(|z| z.contains(point))
 }
 
 pub fn mm_scene_template(

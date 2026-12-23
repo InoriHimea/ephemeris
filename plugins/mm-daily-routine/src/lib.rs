@@ -16,6 +16,8 @@ use ephemeris_plugin_sdk::{
     LogicalPoint, LowTierPlan, PlannedStep, PluginError, PluginKind, PluginManifest,
     PluginPermissions, PluginRuntimeConfig, StepOutcome, LOGICAL_HEIGHT, LOGICAL_WIDTH,
 };
+#[cfg(test)]
+use game_mementomori::point_in_vip_purchase_zone;
 use game_mementomori::{navigation_zone_permit, MmAnchorProfile, GAME_ID};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -1423,24 +1425,44 @@ mod tests {
                 );
             }
         }
-        // The chest must never sit inside a purchase zone.
+        // The chest must never sit inside a VIP-page purchase zone.
         let chest = profile.anchor_center("vip_daily_gift_chest").unwrap();
-        assert!(profile.point_in_forbidden_zone(chest).is_none());
-        // The 750-price purchase button IS inside a forbidden zone (it must be blocked).
+        assert!(point_in_vip_purchase_zone(chest).is_none());
+        // The 750-price purchase button IS inside a VIP-page purchase zone (blocked at runtime).
         let buy = LogicalPoint::new(1585.0, 790.0);
-        assert!(profile.point_in_forbidden_zone(buy).is_some());
+        assert!(point_in_vip_purchase_zone(buy).is_some());
     }
 
     #[test]
-    fn vip_stage_rejects_a_profile_that_moves_the_chest_into_a_purchase_zone() {
+    fn vip_purchase_zones_do_not_leak_into_the_global_lobby_zones() {
+        // The VIP purchase controls sit where the lobby's right-bottom utility bar is. They must
+        // NOT be in the global forbidden set, or the normal gift-box / friends stages are blocked.
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        assert!(
+            profile
+                .forbidden_zones
+                .iter()
+                .all(|z| !z.id.starts_with("vip_")),
+            "VIP purchase zones must stay scene-scoped, not global"
+        );
+        // The lobby gift-box centre is reachable (not blocked) by the global guard.
+        let gift = profile.anchor_center("lobby_gift_box").unwrap();
+        assert!(profile.point_in_forbidden_zone(gift).is_none());
+        // But that same point IS inside a VIP purchase zone when on the VIP page.
+        assert!(point_in_vip_purchase_zone(gift).is_some());
+    }
+
+    #[test]
+    fn vip_stage_rejects_a_profile_that_moves_the_chest_into_a_global_zone() {
+        // A chest dragged onto a *global* purchase zone (e.g. the summon bar) is refused at plan time.
         let mut profile = MmAnchorProfile::default_global_zh_tw();
-        let buy_zone = profile
+        let summon = profile
             .forbidden_zones
             .iter()
-            .find(|z| z.id == "vip_paid_gift_pack")
+            .find(|z| z.id == "gacha_summon")
             .unwrap()
             .rect;
-        profile.set_anchor("vip_daily_gift_chest", buy_zone);
+        profile.set_anchor("vip_daily_gift_chest", summon);
         let cfg = MmDailyConfig {
             tasks: vec![MmDailyTaskId::VipDailyGiftClaim],
             ..Default::default()

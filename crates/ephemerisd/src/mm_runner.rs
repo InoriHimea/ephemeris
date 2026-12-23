@@ -36,7 +36,7 @@ use core_vision::{
 use ephemeris_plugin_sdk::{LogicalPoint, LogicalRect, SessionId, LOGICAL_HEIGHT, LOGICAL_WIDTH};
 use game_mementomori::{
     inspect_mm_frame, is_gold_button_active, is_login_bonus_claim_active, navigation_zone_permit,
-    MmAnchorProfile, MmFrameDiagnostic, MmScreenState, GAME_ID,
+    point_in_vip_purchase_zone, MmAnchorProfile, MmFrameDiagnostic, MmScreenState, GAME_ID,
 };
 use mm_daily_routine::{plan_daily_harvest, MmDailyConfig, MmDailyTaskId, MmTapAction, PLUGIN_ID};
 use serde_json::json;
@@ -179,8 +179,16 @@ fn vip_step_gate(
                 ))
             } else if !badge("vip_daily_gift_badge") {
                 VipGate::AlreadyClaimed("寶箱無可領紅點，視為已領取，不點擊".into())
+            } else if let Some(center) = profile.anchor_center("vip_daily_gift_chest") {
+                // Last-line guard: even with a badge, never tap if the chest centre (or a jitter
+                // away) lands on a VIP-page purchase control. The chest must sit clear of them.
+                if point_in_vip_purchase_zone(center).is_some() {
+                    VipGate::Abort("VIP：寶箱落點誤判為購買區，已中止".into())
+                } else {
+                    VipGate::Proceed
+                }
             } else {
-                VipGate::Proceed
+                VipGate::Abort("VIP：缺少寶箱錨點，已中止".into())
             }
         }
         // Dismiss the reward popup / close the VIP page / back to lobby: allowed on whatever
