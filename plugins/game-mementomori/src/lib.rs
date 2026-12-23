@@ -957,9 +957,13 @@ pub struct MmFrameDiagnostic {
     pub overlays: Vec<RoiOverlayBox>,
 }
 
-/// Whether the catalog anchor `key` is something that exists on `screen`. The catalog holds the
-/// controls of every page at once; a preview that draws all of them over one frame is unreadable
-/// and reports red dots for buttons that are not there.
+/// Whether the catalog anchor `key` is worth drawing on `screen`. The catalog holds the controls
+/// of every page at once; a preview that draws all of them over one frame is unreadable and
+/// reports red dots for buttons that are not there.
+///
+/// Display only, and only the recognised screen: the runner keeps the full report. In particular
+/// `lobby_vip_free` is excluded because no harvest step uses it and its rect overlaps
+/// `lobby_monthly_signin`; that is a display gap to revisit when VIP free packs are automated.
 pub fn anchor_visible_on_screen(key: &str, screen: MmScreenState) -> bool {
     use MmScreenState as S;
     let nav = key.starts_with("nav_");
@@ -970,7 +974,6 @@ pub fn anchor_visible_on_screen(key: &str, screen: MmScreenState) -> bool {
                 "lobby_missions"
                     | "lobby_gift_box"
                     | "lobby_friends"
-                    | "lobby_vip_free"
                     | "lobby_monthly_signin"
                     | "lobby_event_signin"
                     | "lobby_world_reward"
@@ -1020,10 +1023,23 @@ pub fn anchor_visible_on_screen(key: &str, screen: MmScreenState) -> bool {
     }
 }
 
+/// Whether the forbidden zone `id` guards something that is on `screen`. Display only: the runner
+/// refuses taps inside every zone on every screen.
+fn zone_visible_on_screen(id: &str, screen: MmScreenState) -> bool {
+    match id {
+        "paid_shop_button" | "diamond_topup" | "paid_packs_bundle" => {
+            screen == MmScreenState::Lobby
+        }
+        "diamond_topup_subpage" => screen != MmScreenState::Lobby,
+        "stage_buy_attempts" => screen == MmScreenState::Adventure,
+        _ => true,
+    }
+}
+
 impl MmFrameDiagnostic {
     /// Narrows a full diagnostic to the current screen, for display only. The runner keeps using
     /// the full report.
-    pub fn retain_current_screen(&mut self) {
+    pub fn retain_current_screen(&mut self, profile: &MmAnchorProfile) {
         let screen = self.screen_state;
         let keep: Vec<bool> = self
             .anchor_probes
@@ -1043,7 +1059,13 @@ impl MmFrameDiagnostic {
         // The forbidden zones guard the hub pages; over a popup they would only point at whatever
         // the popup is covering.
         if self.bottom_nav_visible && !self.modal_backdrop_dark {
-            self.overlays.extend(zones);
+            self.overlays.extend(
+                zones
+                    .into_iter()
+                    .zip(&profile.forbidden_zones)
+                    .filter(|(_, zone)| zone_visible_on_screen(&zone.id, screen))
+                    .map(|(overlay, _)| overlay),
+            );
         }
     }
 }
@@ -1713,14 +1735,17 @@ mod tests {
         diag.bottom_nav_visible = true;
         diag.modal_backdrop_dark = false;
         diag.active_red_dot_keys = vec!["nav_guild".into(), "cave_skip".into()];
-        let zones = profile.forbidden_zones.len();
-
-        diag.retain_current_screen();
+        diag.retain_current_screen(&profile);
 
         assert_eq!(diag.active_red_dot_keys, vec!["nav_guild".to_owned()]);
         assert!(diag.anchor_probes.iter().any(|p| p.key == "lobby_gift_box"));
         assert!(diag.anchor_probes.iter().all(|p| p.key != "cave_skip"));
-        assert_eq!(diag.overlays.len(), diag.anchor_probes.len() + zones);
+        // The VIP gift anchor is not part of the harvest flow and its rect overlaps the monthly
+        // sign-in icon, so it is not drawn on the lobby.
+        assert!(diag.anchor_probes.iter().all(|p| p.key != "lobby_vip_free"));
+        // Lobby: summon, shop, gem plus and paid bundle; not the sub-page plus or the stage popup.
+        assert_eq!(diag.overlays.len(), diag.anchor_probes.len() + 4);
+        assert!(diag.overlays.iter().all(|o| !o.label.contains("關卡彈窗")));
     }
 
     #[test]
