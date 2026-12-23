@@ -1981,22 +1981,29 @@ mod tests {
     }
 
     #[test]
-    fn vip_entry_template_ignores_the_level_number_and_its_badge() {
+    fn vip_entry_template_matches_a_button_that_has_a_level_number_and_badge() {
+        // The embedded template is cropped to the `VIP` glyphs only (no level digit, no red dot).
+        // The shop fixture's button reads `VIP 2` and carries a red badge; a match here proves the
+        // level number and badge do not participate in the match, so any VIP level still resolves.
         let (rgba, w, h) =
             decode_fixture(include_bytes!("../tests/fixtures/vip_daily_gift/shop.png"));
-        for (x, width) in [(760.0, 120.0), (790.0, 110.0)] {
-            assert!(
-                mm_scene_template(
-                    &rgba,
-                    w,
-                    h,
-                    "vip_entry",
-                    LogicalRect::new(x, 640.0, width, 75.0)
-                )
-                .is_some(),
-                "the VIP label should be found even after cropping away its level and badge"
-            );
-        }
+        let m = mm_scene_template(
+            &rgba,
+            w,
+            h,
+            "vip_entry",
+            LogicalRect::new(740.0, 620.0, 200.0, 120.0),
+        );
+        assert!(
+            m.is_some(),
+            "VIP glyph template must match the VIP-entry button regardless of its level/badge"
+        );
+        // The match centre lands on the VIP label (left part of the button), not on the digit.
+        let c = m.unwrap().center;
+        assert!(
+            (790.0..=900.0).contains(&c.x) && (640.0..=710.0).contains(&c.y),
+            "unexpected match centre {c:?}"
+        );
     }
 
     #[test]
