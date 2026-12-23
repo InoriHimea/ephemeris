@@ -1448,7 +1448,6 @@ mod tests {
         assert!(plan_daily_harvest(&cfg, &profile).is_err());
     }
 
-    #[test]
     fn stage_keys(task: MmDailyTaskId) -> Vec<String> {
         let profile = MmAnchorProfile::default_global_zh_tw();
         let stages = plan_daily_harvest(&MmDailyConfig::default(), &profile).unwrap();
