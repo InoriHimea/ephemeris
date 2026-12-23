@@ -2403,7 +2403,6 @@ where
             } else {
                 frame
             };
-            tap_ref_norm = Some(frame);
             if !is_retry {
                 stage_outcomes.push(MmStageOutcomeDto {
                     task_id: stage.task_id.as_str().to_owned(),
@@ -2711,8 +2710,9 @@ mod tests {
         }
     }
 
+    #[async_trait::async_trait]
     impl core_hal::DeviceDriver for ScriptedMmDriver {
-        async fn capture_rgba_frame(&self) -> std::result::Result<RgbaFrame, core_hal::HalError> {
+        async fn capture_rgba_frame(&self) -> Result<RgbaFrame, core_hal::HalError> {
             let i = self
                 .cursor
                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -2735,7 +2735,7 @@ mod tests {
             &self,
             point: LogicalPoint,
             _hold: Duration,
-        ) -> std::result::Result<(), core_hal::HalError> {
+        ) -> Result<(), core_hal::HalError> {
             self.taps
                 .lock()
                 .expect("poisoned taps")
@@ -2753,7 +2753,7 @@ mod tests {
             _start: LogicalPoint,
             _end: LogicalPoint,
             _options: core_hal::SwipeOptions,
-        ) -> std::result::Result<(), core_hal::HalError> {
+        ) -> Result<(), core_hal::HalError> {
             Ok(())
         }
 
@@ -2761,7 +2761,7 @@ mod tests {
             &self,
             _waypoints: &[LogicalPoint],
             _options: core_hal::PolylineDragOptions,
-        ) -> std::result::Result<(), core_hal::HalError> {
+        ) -> Result<(), core_hal::HalError> {
             Ok(())
         }
 

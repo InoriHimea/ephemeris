@@ -776,6 +776,7 @@ name = "ephemerisd"
 version = "1.0.0-rc.56"
 dependencies = [
  "anyhow",
+ "async-trait",
  "chrono",
  "chrono-tz",
  "clap",
