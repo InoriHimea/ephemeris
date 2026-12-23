@@ -394,6 +394,13 @@
   - 实现要点：新增 `VipDailyGiftClaim` 阶段（mm-daily-routine 第 15 阶段，排在 WorldRewardClaim 后 FriendPoints 前）；game-mementomori 新增 `PacksShop`/`VipPrivileges` 场景、`vip_daily_gift_visual_state` 四地标识别、`navigation_zone_permit` 单一豁免；mm_runner 新增 `vip_step_gate` 逐步场景门禁 + `vip_close_out` 收尾模式（已领取时只跑 vip_daily_close/back_button 回大厅，不点宝箱）。
   - 实测修正：`vip_daily_gift_badge` 原 x1640 未盖住红点，实测红点在逻辑 x1604..1632 y440..472，改为 (1595,428,64,64)；fixture 已用纯色背景+仅贴地标区域重建脱敏。
   - CI 往返①：Clippy 报 `#[test] fn stage_keys(...)` 带参数编译错——是我插入新测试时误加属性，已删并推 18629dd。
+  - CI 往返②：E0425 运行期禁区误用 `anchor_key`（应为 `action.anchor_key`）+ 未用 import `mm_scene_template`/`tap_enters_zone`；已修正并删除冗余 `tap_enters_zone`（与 `navigation_zone_permit` 重复），推 b6b3865。注：b6b3865 用 `git add -A` 把本 TODO 一并提交（任务清单本应入库，可接受）。
+  - CI 往返③（关键根因）：一批既有 mm_runner 测试失败（dry_run/live_run/gift_box/friends 等）。根因不是这些阶段被改坏，而是我新加的 `vip_paid_gift_pack`(1400,700,370,180) 全局禁区**压住了大厅右下功能栏**——`lobby_gift_box`(1427,807)中心(1482,862)、`lobby_friends`(1743,862) 都落在其中，规划期即被拦截（`錨點 lobby_gift_box 落入禁止區 vip_paid_gift_pack`）。教训：VIP 购买按钮的屏幕位置与大厅功能栏重叠，**绝不能进全局 forbidden_zones**。
+  - 修复：把 `vip_buy_diamonds`/`vip_paid_gift_pack` 从全局禁区移除，改为场景内禁区 `vip_privileges_forbidden_zones()`，仅 VIP 流程宝箱步用 `point_in_vip_purchase_zone` 运行时校验（即使红点误判、落点在购买区也中止）。规划期全局禁区检查对 VIP 购买区不再生效——防护移到运行时 VIP 场景。新增测试 `vip_purchase_zones_do_not_leak_into_the_global_lobby_zones` 守住这条不变量。推 23bba54。
+  - CI 往返④：23bba54 后 gift_box/friends 等既有测试全部恢复通过；game-mementomori 真实素材测试（VIP 场景识别/徽章/购买区不泄漏）通过。仅剩 `dry_run_emits_full_harvest_plan_and_zero_taps` 断言阶段数 14→15 需更新，已改并推 95d97d3。
+  - CI 往返⑤：95d97d3 后两 crate 各剩 1 个失败 `vip_entry_template_ignores_the_level_number_and_its_badge`。根因：`vip_entry.png` 模板原从含 `VIP 2`+红点的帧裁出，右侧带半个 `2`，既不满足「等级无关」，测试搜索窗 (760/790,640,~120x75) 又裁掉了模板右缘。修复：用网格放大图定位 `VIP` 字母真实区间（逻辑 x794..862, y650..698）重裁为 72x48 纯 `VIP` 字形；测试改写为「模板能匹配含 `VIP 2`+红点的按钮」以证明等级/红点不参与匹配。推 d4e56a0。
+  - **CI 全绿（d4e56a0，PR #7）**：Linux Core 编译+clippy(-D warnings)+全部测试 pass（3m25s），含 VIP 场景识别、徽章可领判定、购买区不泄漏进大厅、逐步门禁、15 阶段 dry-run。Windows 出包 run 待完成。尚未实机验证、未发版。
+  - 修正：`git add -A` 误把 `apps/windows-client/pubspec.lock`（应由 flutter pub get 生成、不入库）提交；已 `git rm --cached` 并在 `.gitignore` 加 `apps/*/pubspec.lock`，推 5dc945a，重新触发 CI。
   - 导航安全设计（本人已看到方案）：不删除/缩小禁区，仅 `lobby_packs_entry` 这一步可豁免 `paid_packs_bundle` 入口区域，其它步骤逐个检查；VIP 页现金/750 钻购买新增独立禁区，付费确认框继续取消。配置/未来 `mm_flows.json` 不能自行声明此豁免。
   - 判定顺序：精選組合页标题 + 鑽石商店标签红点 → VIP 按钮素材（Loading 时有界等待）→ VIP 特權标题 + VIP2每日福利标题 + 宝箱角标红点 → 獲得道具弹层 → 底部關閉 → 鑽石商店页返回。未匹配/已领取均不点宝箱；错误页中止并安全回大厅。
   - 验证要求：真实素材模板正/负例矩阵、默认计划禁区不变量、受限许可反例、已领取零宝箱点击、误场景不点击；本地只能 rustfmt/离线测试（无 MSVC），编译/完整测试走分支 PR/CI。

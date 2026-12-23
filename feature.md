@@ -58,6 +58,7 @@
 - **拆分边界**：编译进二进制的是「能力」——视觉分类（`inspect_mm_frame`）、字形模板库（`mm_templates`）、护栏（禁区/零花钻/失败收尾/急停）、按钮点击原语（等待、验证、容忍无变化）。外置为数据的是「编舞」——每个任务的锚点键序列、每步的策略参数（等待时长、是否可跳过、失败是否容忍）。
 - **格式**：版本化 `~/.ephemeris/mm_flows.json`（或随包内置默认 + 用户可覆盖），`tasks.<task_id>.steps[]`；每步 `{anchor_key, label, wait_ms?, skippable?, tolerate_no_change?, guard?}`——**只引用锚点键名，不写裸坐标**。规划器（`plan_daily_harvest`）改为从该文件展开 `MmHarvestStagePlan`，保留现有全部规划期校验（锚点存在、边界内、禁区拒绝）——fail-closed 不变量留在核心，数据改不掉。
 - **不做**：Wasm/T6 插件对本需求过重（T6 面向的是第三方生态，不是自家日常调步）；不做任意坐标点击（那是禁区绕过）；模板映射（`button_template_for`）随锚点元数据走，不进流程文件。
+- **导航许可不进流程文件**（2026-12-23，随 `VipDailyGiftClaim` 落地确立）：某些步骤需要「进入付费入口页但只做免费操作」（如大厅精選組合→鑽石商店→VIP 免费福利）。这类「单步骤对单禁区的导航许可」由核心代码用 `navigation_zone_permit(anchor_key, zone_id)` 固定授予，`mm_flows.json` 不可自行声明豁免——否则配置就能绕过禁区。场景内购买禁区（如 VIP 页 750 钻购买）用 `vip_privileges_forbidden_zones()` 独立表，**不进全局 `forbidden_zones`**（其屏幕位置与大厅功能栏重叠，进全局会误伤礼物箱/好友阶段），由对应场景的运行时门禁套用。判定优先的固定动作实例：活动签到优先级块（rc.57）、VIP 每日福利 `vip_step_gate`（逐步校验预期场景 + 可领红点 + 落点非购买区，已领取进入 close-out 收尾回大厅）。
 - **实现顺序**：rc.51（空领取/礼物箱关闭/加载页）发版并实机验证后，先补 adventure 页领取（`MM-FLOW-02` ③）让 `plan_daily_harvest` 的第三种扩展场景落地，再动 schema——避免设计两遍。
 
 ### MM 培养建议与推荐队伍（2026-12-22 提出，未排期）
