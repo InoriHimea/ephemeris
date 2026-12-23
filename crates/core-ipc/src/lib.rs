@@ -34,11 +34,13 @@ pub use protocol::{
     ScriptRunParams, ScriptRunResult, ScriptSaveParams, ScriptStepOutcomeDto, ScriptSummaryDto,
     ScriptValidateParams, ScriptValidateResult, ScriptValidationIssueDto, SessionIdParams,
     SessionStartParams, SessionState, SessionSummary, ToolkitActionParams, ToolkitActionResult,
-    ToolkitAppStatusDto, ToolkitDeviceParams, ToolkitEnvStatusResult, ToolkitHostProxyCandidateDto,
+    ToolkitAppStatusDto, ToolkitDeviceParams, ToolkitEnvStatusResult,
+    ToolkitHostProcessProxyParams, ToolkitHostProcessProxyResult, ToolkitHostProxyCandidateDto,
     ToolkitInstallPackageParams, ToolkitInstallPresetParams, ToolkitInstallResult,
     ToolkitPresetDto, ToolkitProgressEvent, ToolkitProxyParams, ToolkitProxyTestResult,
-    ToolkitStageStepDto, VisionInspectParams, VisionInspectResult, JSONRPC_VERSION,
-    MAX_IPC_FRAME_BYTES, PROTOCOL_VERSION,
+    ToolkitRootTproxyParams, ToolkitRootTproxyResult, ToolkitStageStepDto,
+    ToolkitVpnAppProxyParams, ToolkitVpnAppProxyResult, VisionInspectParams, VisionInspectResult,
+    JSONRPC_VERSION, MAX_IPC_FRAME_BYTES, PROTOCOL_VERSION,
 };
 pub use shm_ring::{
     compute_ring_bytes, format_shm_name, SharedMemoryHeader, ShmRingInfo, ShmRingReader,

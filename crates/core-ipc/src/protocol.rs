@@ -1731,6 +1731,12 @@ pub struct ToolkitEnvStatusResult {
     pub detected_host_proxies: Vec<ToolkitHostProxyCandidateDto>,
     #[serde(default)]
     pub active_adb_reverse_rules: Vec<String>,
+    #[serde(default)]
+    pub root_available: bool,
+    #[serde(default)]
+    pub root_tproxy_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_tproxy_detail: Option<String>,
     pub gms_ready: bool,
     pub play_store_installed: bool,
     pub mementomori_installed: bool,
@@ -1877,6 +1883,119 @@ pub struct ToolkitProgressEvent {
     pub status: String,
     pub steps: Vec<ToolkitStageStepDto>,
     pub updated_at_ms: i64,
+}
+
+/// Solution 1: Host process-level proxy profile generator & launcher (`Proxifier` / `Netch`),
+/// routing only emulator processes through the host local proxy without enabling Windows TUN.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolkitHostProcessProxyParams {
+    /// Target Windows process-proxy tool: `"proxifier"` or `"netch"`.
+    pub tool: String,
+    /// Optional `host:port` or bare port (e.g. `127.0.0.1:7897` or `7897`); auto-detected if omitted.
+    #[serde(default)]
+    pub proxy_host_port: Option<String>,
+    /// Upstream proxy protocol: `"auto"` (default), `"socks5"`, or `"http"`.
+    #[serde(default)]
+    pub proxy_protocol: Option<String>,
+    /// Optional extra process executable names to include alongside the default MuMu/emulator list.
+    #[serde(default)]
+    pub extra_processes: Vec<String>,
+    /// When `true` (default), attempts to open/launch the installed tool or reveal the profile folder.
+    #[serde(default = "default_true")]
+    pub launch_app: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolkitHostProcessProxyResult {
+    pub ok: bool,
+    pub tool: String,
+    pub profile_path: String,
+    pub proxy_host: String,
+    pub proxy_port: u16,
+    pub proxy_protocol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_executable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copied_to_app_dir: Option<String>,
+    pub launched: bool,
+    pub official_download_url: String,
+    pub processes: Vec<String>,
+    pub profile_preview: String,
+    pub message: String,
+}
+
+/// Solution 2: Non-root in-emulator lightweight VPN proxy app (`SocksDroid` / `SuperProxy`)
+/// paired with `adb reverse` so the host stays on regular System Proxy (no host TUN).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolkitVpnAppProxyParams {
+    pub device_uri: String,
+    /// Optional `host:port` or bare port; auto-detected from active host proxy if omitted.
+    #[serde(default)]
+    pub proxy_host_port: Option<String>,
+    /// Optional HTTP/SOCKS5 proxy URL used when downloading the lightweight proxy APK.
+    #[serde(default)]
+    pub download_proxy_url: Option<String>,
+    /// Automatically download & install `SocksDroid` if no lightweight proxy app is installed yet.
+    #[serde(default = "default_true")]
+    pub auto_install: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolkitVpnAppProxyResult {
+    pub ok: bool,
+    pub device_uri: String,
+    pub adb_serial: String,
+    pub app_package: String,
+    pub app_name: String,
+    pub installed_now: bool,
+    pub reverse_port: u16,
+    pub server_address: String,
+    pub message: String,
+}
+
+/// Solution 3: Root in-emulator transparent proxy (`adb reverse` + `sing-box` redirect/DNS hijack
+/// + atomic `iptables` chain `EPHEMERIS_TPROXY`), zero VPN prompt and zero Windows TUN.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolkitRootTproxyParams {
+    pub device_uri: String,
+    /// One of: `"enable"`, `"disable"`, or `"status"`.
+    pub action: String,
+    /// Optional `host:port` or bare port; auto-detected from active host proxy if omitted.
+    #[serde(default)]
+    pub proxy_host_port: Option<String>,
+    /// Upstream host proxy protocol: `"auto"` (default), `"http"`, or `"socks"`.
+    #[serde(default)]
+    pub proxy_protocol: Option<String>,
+    /// Traffic scope: `"mm_and_gms"` (default, only MementoMori + Google/Store UIDs) or `"all"`.
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// Redirect UDP/53 through `sing-box` remote TCP DNS over host proxy to bypass DNS pollution.
+    #[serde(default = "default_true")]
+    pub hijack_dns: bool,
+    /// Optional proxy URL used when downloading `sing-box` Android binary on first run.
+    #[serde(default)]
+    pub download_proxy_url: Option<String>,
+    /// Optional local path to a pre-downloaded `sing-box` binary or `.tar.gz` archive.
+    #[serde(default)]
+    pub local_singbox_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolkitRootTproxyResult {
+    pub ok: bool,
+    pub active: bool,
+    pub root_available: bool,
+    pub device_uri: String,
+    pub adb_serial: String,
+    pub cpu_abi: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_port: Option<u16>,
+    pub proxy_protocol: String,
+    pub scope: String,
+    pub hijack_dns: bool,
+    #[serde(default)]
+    pub matched_uids: Vec<String>,
+    pub message: String,
 }
 
 // ============================================================================

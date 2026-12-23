@@ -4,6 +4,18 @@
 
 ---
 
+## [v1.0.0-rc.60] - 2026-12-23
+
+### Added
+
+- **工具箱免宿主機 TUN · 三種替代一鍵代理方案**（解決 Windows 全局 TUN 虛擬網卡導致的流量斷斷續續問題，同時讓 MuMu 12 內《MementoMori》等 Unity/gRPC 遊戲穩定走代理）：
+  - **方案一（宿主機進程級代理）**：新增 `toolkit.setup_host_process_proxy`，自動偵測宿主機本地代理端口並一鍵生成 **Proxifier `.ppx`** 與 **Netch 進程模式 `.txt`** 規則，僅劫持 MuMu/雷電/藍疊進程走代理、宿主機其餘流量保持直連；若本機已安裝對應軟體會自動寫入規則並拉起。
+  - **方案二（ADB 反向隧道 + 免 Root 輕量透明代理 App）**：新增 `toolkit.setup_vpn_app_proxy` 與 **SocksDroid**（`net.typeblog.socks`，~790KB 開源 APK）一鍵安裝預設，自動建立 `adb reverse` 並安裝/拉起 SocksDroid（宿主機免開 Allow LAN、免開全局 TUN）。
+  - **方案三（MuMu Root 一鍵透明代理，零 VPN 彈窗）**：新增 `toolkit.root_tproxy`（支援 `enable` / `disable` / `status`），透過 `adb reverse` + 自動下載快取的 `sing-box` Android 核心 + 獨立原子 `iptables` 鏈（`EPHEMERIS_TPROXY`）實現透明轉發，支援按 UID 僅接管 MementoMori/Google 或全模擬器流量、可選 UDP/53 DNS 防污染劫持，並支援一鍵徹底還原。
+- **工具箱環境狀態增強**：`toolkit.env_status` 新增模擬器 Root 權限、Root 透明代理運行狀態與 SocksDroid/SuperProxy 安裝狀態偵測。
+
+---
+
 ## [v1.0.0-rc.59] - 2026-12-23
 
 ### Changed

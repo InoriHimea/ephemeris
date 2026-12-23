@@ -24,6 +24,7 @@ core-ledger.workspace = true
 core-plugin-host.workspace = true
 core-vision.workspace = true
 ephemeris-plugin-sdk.workspace = true
+flate2.workspace = true
 fgo-card-enhancer.workspace = true
 fgo-card-seller.workspace = true
 fgo-present-box.workspace = true
