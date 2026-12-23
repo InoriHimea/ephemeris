@@ -353,6 +353,18 @@ pub const ANCHOR_CATALOG: &[MmAnchorMeta] = &[
         scan_red_dot: false,
     },
     MmAnchorMeta {
+        key: "guild_raid_sweep_confirm",
+        label_zh_tw: "公會討伐・掃蕩確認框「掃蕩」",
+        group: "guild",
+        scan_red_dot: false,
+    },
+    MmAnchorMeta {
+        key: "guild_raid_next_boss",
+        label_zh_tw: "公會討伐・切換下一個頭目（右箭頭）",
+        group: "guild",
+        scan_red_dot: true,
+    },
+    MmAnchorMeta {
         key: "guild_raid_price_roi",
         label_zh_tw: "公會討伐・鑽石防誤觸檢測區",
         group: "guard",
@@ -673,6 +685,14 @@ impl MmAnchorProfile {
         anchors.insert(
             "guild_raid_sweep".into(),
             LogicalRect::new(1285.0, 858.0, 230.0, 76.0),
+        );
+        anchors.insert(
+            "guild_raid_sweep_confirm".into(),
+            LogicalRect::new(1000.0, 710.0, 230.0, 68.0),
+        );
+        anchors.insert(
+            "guild_raid_next_boss".into(),
+            LogicalRect::new(1836.0, 470.0, 70.0, 140.0),
         );
         anchors.insert(
             "guild_raid_price_roi".into(),
@@ -1063,6 +1083,14 @@ pub fn mm_scene_template(
             include_bytes!("../assets/mm_scene/vip_daily_title.png"),
             0.70,
         ),
+        "guild_hub_title" => (
+            include_bytes!("../assets/mm_scene/guild_hub_title.png"),
+            0.70,
+        ),
+        "guild_raid_title" => (
+            include_bytes!("../assets/mm_scene/guild_raid_title.png"),
+            0.70,
+        ),
         _ => return None,
     };
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
@@ -1083,6 +1111,49 @@ pub fn mm_scene_template(
     };
     let template = GlyphTemplate::from_rgba(&pixels, info.width, info.height)?;
     find_glyph(rgba, width, height, &template, search, min_score)
+}
+
+/// The two pages of the guild raid flow, identified by their title labels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuildPage {
+    /// 公會資訊 (the raid card lives here).
+    Hub,
+    /// 公會討伐戰 (boss page with 掃蕩 / 挑戰).
+    Raid,
+}
+
+/// Which guild page a frame shows. `None` for loading pages, dialogs and anything else.
+pub fn guild_page(rgba: &[u8], width: u32, height: u32) -> Option<GuildPage> {
+    let title = |key: &str, window: LogicalRect| {
+        mm_scene_template(rgba, width, height, key, window).is_some()
+    };
+    if title(
+        "guild_raid_title",
+        LogicalRect::new(115.0, 0.0, 265.0, 75.0),
+    ) {
+        Some(GuildPage::Raid)
+    } else if title("guild_hub_title", LogicalRect::new(250.0, 0.0, 230.0, 75.0)) {
+        Some(GuildPage::Hub)
+    } else {
+        None
+    }
+}
+
+/// Whether the raid 掃蕩 button centred on `center` is lit. A spent (or never-challenged) button
+/// keeps the same label, so the label template matches it just as well (0.948 vs 0.951 measured);
+/// only its brightness differs (mean luma 88 greyed vs 155 lit).
+pub fn raid_sweep_button_lit(rgba: &[u8], width: u32, height: u32, center: LogicalPoint) -> bool {
+    let rect = LogicalRect::new(center.x - 110.0, center.y - 33.0, 220.0, 66.0);
+    sample_region_color_stats(rgba, width, height, rect).mean_luma >= 120.0
+}
+
+/// Zone permits that hold only while the frame proves which page is showing. The raid 掃蕩 button
+/// sits at the screen position of the lobby's shop icon (`paid_shop_button`); on the verified raid
+/// page that position is the sweep button, anywhere else it stays forbidden.
+pub fn scene_zone_permit(anchor_key: &str, zone_id: &str, page: Option<GuildPage>) -> bool {
+    anchor_key == "guild_raid_sweep"
+        && zone_id == "paid_shop_button"
+        && page == Some(GuildPage::Raid)
 }
 
 /// Page identity needed by the free VIP daily-gift action. The shop tab's badge only leads to
@@ -1215,7 +1286,11 @@ pub fn anchor_visible_on_screen(key: &str, screen: MmScreenState) -> bool {
         S::GuildRaid => {
             nav || matches!(
                 key,
-                "guild_raid_sweep" | "guild_raid_price_roi" | "back_button"
+                "guild_raid_sweep"
+                    | "guild_raid_sweep_confirm"
+                    | "guild_raid_next_boss"
+                    | "guild_raid_price_roi"
+                    | "back_button"
             )
         }
         S::FountainOfPrayers => {
@@ -1923,6 +1998,82 @@ impl EphemerisPlugin for GameMementoMoriPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn paste_fixture(frame: &mut [u8], png: &[u8], x: u32, y: u32) {
+        let (crop, w, h) = decode_fixture(png);
+        for row in 0..h {
+            let src = (row * w * 4) as usize;
+            let dst = (((y + row) * 1920 + x) * 4) as usize;
+            frame[dst..dst + (w * 4) as usize].copy_from_slice(&crop[src..src + (w * 4) as usize]);
+        }
+    }
+
+    fn guild_frame(pieces: &[(&[u8], u32, u32)]) -> Vec<u8> {
+        let mut frame = [120u8, 110, 100, 255].repeat(1920 * 1080);
+        for (png, x, y) in pieces {
+            paste_fixture(&mut frame, png, *x, *y);
+        }
+        frame
+    }
+
+    #[test]
+    fn guild_pages_are_identified_by_their_titles() {
+        let hub = guild_frame(&[(
+            include_bytes!("../assets/mm_scene/guild_hub_title.png"),
+            265,
+            10,
+        )]);
+        let raid = guild_frame(&[(
+            include_bytes!("../assets/mm_scene/guild_raid_title.png"),
+            132,
+            12,
+        )]);
+        let blank = guild_frame(&[]);
+        assert_eq!(guild_page(&hub, 1920, 1080), Some(GuildPage::Hub));
+        assert_eq!(guild_page(&raid, 1920, 1080), Some(GuildPage::Raid));
+        assert_eq!(guild_page(&blank, 1920, 1080), None);
+    }
+
+    #[test]
+    fn a_greyed_raid_sweep_button_is_not_lit() {
+        let lit = guild_frame(&[(
+            include_bytes!("../tests/fixtures/guild_raid/sweep_lit.png"),
+            1258,
+            856,
+        )]);
+        let spent = guild_frame(&[(
+            include_bytes!("../tests/fixtures/guild_raid/sweep_spent.png"),
+            1258,
+            856,
+        )]);
+        let center = LogicalPoint::new(1389.0, 895.0);
+        assert!(raid_sweep_button_lit(&lit, 1920, 1080, center));
+        assert!(!raid_sweep_button_lit(&spent, 1920, 1080, center));
+    }
+
+    #[test]
+    fn the_shop_zone_is_permitted_only_to_the_sweep_on_the_verified_raid_page() {
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        let sweep = LogicalPoint::new(1388.0, 897.0);
+        let zone = profile
+            .point_in_forbidden_zone(sweep)
+            .expect("the raid sweep label sits inside the lobby shop zone");
+        assert_eq!(zone.id, "paid_shop_button");
+        let raid = Some(GuildPage::Raid);
+        assert!(scene_zone_permit("guild_raid_sweep", &zone.id, raid));
+        assert!(!scene_zone_permit(
+            "guild_raid_sweep",
+            &zone.id,
+            Some(GuildPage::Hub)
+        ));
+        assert!(!scene_zone_permit("guild_raid_sweep", &zone.id, None));
+        assert!(!scene_zone_permit("lobby_gift_box", &zone.id, raid));
+        assert!(!scene_zone_permit(
+            "guild_raid_sweep",
+            "diamond_topup",
+            raid
+        ));
+    }
 
     fn decode_fixture(bytes: &[u8]) -> (Vec<u8>, u32, u32) {
         let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));

@@ -247,6 +247,11 @@ fn anchor_tolerates_no_change(anchor_key: &str) -> bool {
     ) || anchor_key.starts_with("nav_")
 }
 
+/// Guild raid bosses visited per run (the event boss plus the regular one).
+const MM_GUILD_RAID_BOSSES: usize = 2;
+/// Free sweep attempts per raid boss per day.
+const MM_GUILD_RAID_ATTEMPTS: usize = 2;
+
 /// Gold 「領取」 rows claimed per mission tab (a tab never lists more than a few claimable rows).
 const MM_MISSION_ROW_CLAIMS: usize = 5;
 
@@ -738,24 +743,52 @@ pub fn plan_daily_harvest(
                     None,
                     false,
                 )?;
-                push_action(
-                    &mut actions,
-                    profile,
-                    "guild_raid_sweep",
-                    "執行公會討伐免費掃蕩",
-                    delay + 450,
-                    Some("guild_raid_price_roi"),
-                    true,
-                )?;
-                push_action(
-                    &mut actions,
-                    profile,
-                    "reward_dismiss_tap",
-                    "關閉討伐獎勵彈窗",
-                    delay,
-                    None,
-                    false,
-                )?;
+                // An event runs two bosses (▷ switches, red dot when the other one is pending), each
+                // with two attempts a day. `掃蕩` opens a confirmation (「上回總傷害」, 取消/掃蕩); one
+                // confirm spends one attempt. A spent or never-challenged boss greys `掃蕩`, which
+                // the runner detects and skips. `挑戰` starts a real battle and is never tapped.
+                for boss in 0..MM_GUILD_RAID_BOSSES {
+                    if boss > 0 {
+                        push_action(
+                            &mut actions,
+                            profile,
+                            "guild_raid_next_boss",
+                            "切換到下一個討伐頭目",
+                            delay + 450,
+                            None,
+                            false,
+                        )?;
+                    }
+                    for attempt in 1..=MM_GUILD_RAID_ATTEMPTS {
+                        push_action(
+                            &mut actions,
+                            profile,
+                            "guild_raid_sweep",
+                            &format!("公會討伐掃蕩（第 {attempt} 次）"),
+                            delay + 450,
+                            Some("guild_raid_price_roi"),
+                            true,
+                        )?;
+                        push_action(
+                            &mut actions,
+                            profile,
+                            "guild_raid_sweep_confirm",
+                            "確認掃蕩",
+                            delay + 900,
+                            None,
+                            false,
+                        )?;
+                        push_action(
+                            &mut actions,
+                            profile,
+                            "reward_dismiss_tap",
+                            "關閉討伐獎勵彈窗",
+                            delay,
+                            None,
+                            false,
+                        )?;
+                    }
+                }
                 push_action(
                     &mut actions,
                     profile,
@@ -765,8 +798,10 @@ pub fn plan_daily_harvest(
                     None,
                     false,
                 )?;
-                safety_notes
-                    .push("公會討伐只點「掃蕩」，絕不點旁邊的「挑戰」；掃蕩掛載鑽石守衛".into());
+                safety_notes.push(
+                    "公會討伐只做免費掃蕩（每個頭目至多 2 次），絕不點「挑戰」；掃蕩置灰即跳過"
+                        .into(),
+                );
             }
             MmDailyTaskId::FountainOfPrayers => {
                 red_dot_anchor_key = Some("trials_fountain".into());
@@ -1756,6 +1791,22 @@ mod tests {
         let start = keys.iter().position(|k| k == "arena_battle_start").unwrap();
         let skip = keys.iter().position(|k| k == "arena_battle_skip").unwrap();
         assert!(challenge < start && start < skip, "{keys:?}");
+    }
+
+    #[test]
+    fn guild_raid_sweeps_two_bosses_twice_each_and_never_challenges() {
+        let keys = stage_keys(MmDailyTaskId::GuildCheckinAndRaid);
+        let count = |k: &str| keys.iter().filter(|x| *x == k).count();
+        assert_eq!(count("guild_raid_sweep"), 4, "{keys:?}");
+        assert_eq!(count("guild_raid_sweep_confirm"), 4, "{keys:?}");
+        assert_eq!(count("guild_raid_next_boss"), 1, "{keys:?}");
+        assert!(keys.iter().all(|k| !k.contains("challenge")), "{keys:?}");
+        // Every sweep is confirmed right after it.
+        for (i, key) in keys.iter().enumerate() {
+            if key == "guild_raid_sweep" {
+                assert_eq!(keys[i + 1], "guild_raid_sweep_confirm", "{keys:?}");
+            }
+        }
     }
 
     #[test]

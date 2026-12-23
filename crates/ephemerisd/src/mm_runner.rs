@@ -35,8 +35,9 @@ use core_vision::{
 };
 use ephemeris_plugin_sdk::{LogicalPoint, LogicalRect, SessionId, LOGICAL_HEIGHT, LOGICAL_WIDTH};
 use game_mementomori::{
-    inspect_mm_frame, is_gold_button_active, is_login_bonus_claim_active, navigation_zone_permit,
-    point_in_vip_purchase_zone, MmAnchorProfile, MmFrameDiagnostic, MmScreenState, GAME_ID,
+    guild_page, inspect_mm_frame, is_gold_button_active, is_login_bonus_claim_active,
+    navigation_zone_permit, point_in_vip_purchase_zone, raid_sweep_button_lit, scene_zone_permit,
+    GuildPage, MmAnchorProfile, MmFrameDiagnostic, MmScreenState, GAME_ID,
 };
 use mm_daily_routine::{plan_daily_harvest, MmDailyConfig, MmDailyTaskId, MmTapAction, PLUGIN_ID};
 use serde_json::json;
@@ -105,6 +106,31 @@ async fn tap_guarded_anchor(
     let (settled, _, _) =
         wait_for_settled_frame(driver, None, MM_SETTLE_POLL_MS, MM_SETTLE_MAX_MS).await?;
     Ok(Some(settled))
+}
+
+/// Waits (up to [`MM_PAGE_WAIT_MS`]) until `first`, or a newer capture, shows `expected`. Returns
+/// whether it did, plus the latest frame so the caller keeps it as its reference.
+async fn wait_for_guild_page(
+    driver: &dyn DeviceDriver,
+    expected: GuildPage,
+    first: RgbaFrame,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+) -> Result<(bool, RgbaFrame)> {
+    let t0 = Instant::now();
+    let mut frame = first;
+    loop {
+        if guild_page(&frame.data, frame.width, frame.height) == Some(expected) {
+            return Ok((true, frame));
+        }
+        if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+            anyhow::bail!("等待公會頁面時收到急停信號");
+        }
+        if t0.elapsed().as_millis() as u64 >= MM_PAGE_WAIT_MS {
+            return Ok((false, frame));
+        }
+        tokio::time::sleep(Duration::from_millis(MM_BUTTON_POLL_MS)).await;
+        frame = capture_norm_frame(driver).await?;
+    }
 }
 
 /// Per-step verdict of the VIP daily-gift gated flow.
@@ -752,6 +778,9 @@ const MM_BATTLE_SKIP_WAIT_MS: u64 = 90_000;
 /// Unit tests wait a token amount so they do not sleep for seconds.
 const MM_BUTTON_WAIT_MS: u64 = if cfg!(test) { 120 } else { 6_000 };
 const MM_BUTTON_POLL_MS: u64 = if cfg!(test) { 20 } else { 1_000 };
+/// How long a guild step waits for its page: a tap sent while the game still shows its blank
+/// `Loading` page is swallowed (both live runs that lost the raid entry settled on it).
+const MM_PAGE_WAIT_MS: u64 = if cfg!(test) { 120 } else { 12_000 };
 /// Evidence screenshots of "button not found" skips saved per run.
 const MM_MAX_SKIP_EVIDENCE: usize = 8;
 /// Whole-frame changed-pixel ratio between two consecutive polls below which the page is "stable".
@@ -1068,7 +1097,7 @@ fn button_template_for(anchor_key: &str) -> Option<(&'static str, f32, f32)> {
         "friends_send_receive_all" => ("claim_gift_all", 150.0, 80.0),
         // Rows move up as they are claimed, so look further down the list than the first row.
         "missions_claim_all" => ("claim_row", 150.0, 260.0),
-        "guild_raid_sweep" | "tower_sweep" => ("sweep", 170.0, 80.0),
+        "guild_raid_sweep" | "guild_raid_sweep_confirm" | "tower_sweep" => ("sweep", 170.0, 80.0),
         // The main-line stage popup shows the same stone `掃蕩`: gating it by label means a popup
         // that never opened skips the step instead of tapping a map node (which starts a battle).
         "stage_sweep" => ("sweep", 170.0, 80.0),
@@ -1132,6 +1161,7 @@ fn needs_previous_effect(anchor_key: &str) -> bool {
             | "cave_skip_confirm"
             | "fountain_auto_dispatch"
             | "tower_sweep_confirm"
+            | "guild_raid_sweep_confirm"
     )
 }
 
@@ -1217,6 +1247,13 @@ fn resolve_button(
             LogicalRect::new(action.target.x - 60.0, action.target.y - 30.0, 120.0, 60.0)
         });
     match locate_template(frame, key, search_window(rect, pad_x, pad_y)) {
+        // The label also matches a greyed (spent / never challenged) raid sweep button.
+        Some(m)
+            if action.anchor_key == "guild_raid_sweep"
+                && !raid_sweep_button_lit(&frame.data, frame.width, frame.height, m.center) =>
+        {
+            LiveTarget::Skip
+        }
         Some(m) => {
             let (tw, th) = mm_template(key)
                 .map(|t| t.template.size())
@@ -2059,6 +2096,9 @@ where
         // skipped, but the two safe closing steps (close VIP page, back to lobby) still run so the
         // game returns to the lobby instead of being stranded on the VIP privileges page.
         let mut vip_close_out = false;
+        // Guild raid: set once the current boss has no lit `掃蕩` left (or there is no second
+        // boss), so its remaining sweep/confirm/dismiss steps are skipped.
+        let mut guild_boss_exhausted = false;
         // Reference frame for the tap-effect check. Without `verify_tap_effect` (the plain
         // driver-injection entry) nothing is verified, exactly as before: the variable stays empty
         // and every `if tap_ref_norm.is_some()` branch below is skipped.
@@ -2134,6 +2174,15 @@ where
                 }
             }
 
+            if guild_boss_exhausted
+                && matches!(
+                    action.anchor_key.as_str(),
+                    "guild_raid_sweep" | "guild_raid_sweep_confirm" | "reward_dismiss_tap"
+                )
+            {
+                continue;
+            }
+
             if needs_previous_effect(&action.anchor_key) && !prev_step_took_effect {
                 log_info(
                     "mementomori",
@@ -2191,6 +2240,45 @@ where
                         VipGate::Abort(reason) => {
                             stage_failure = Some(reason);
                             break;
+                        }
+                    }
+                }
+            }
+
+            // Guild gated flow: never tap the raid entry, a sweep or the boss switch on a page that
+            // is still loading or is not the one the step belongs to.
+            if stage.task_id == MmDailyTaskId::GuildCheckinAndRaid {
+                let key = action.anchor_key.as_str();
+                let expected = match key {
+                    "guild_raid_entry" => Some(GuildPage::Hub),
+                    "guild_raid_sweep" | "guild_raid_next_boss" => Some(GuildPage::Raid),
+                    _ => None,
+                };
+                if let (Some(expected), Some(current)) = (expected, tap_ref_norm.clone()) {
+                    let (reached, frame) =
+                        wait_for_guild_page(driver, expected, current, cancel_rx).await?;
+                    tap_ref_norm = Some(frame);
+                    if !reached {
+                        stage_failure = Some(format!(
+                            "「{}」：未看到預期的公會頁面，中止以免誤點",
+                            action.label_zh_tw
+                        ));
+                        break;
+                    }
+                }
+                if key == "guild_raid_next_boss" {
+                    guild_boss_exhausted = false;
+                    if let Some(current) = tap_ref_norm.as_ref() {
+                        let diag = inspect_mm_frame(
+                            &current.data,
+                            current.width,
+                            current.height,
+                            &profile,
+                        );
+                        if !diag.active_red_dot_keys.iter().any(|k| k == key) {
+                            stage_notes.push("右箭頭無紅點，沒有其他待掃蕩的頭目".into());
+                            guild_boss_exhausted = true;
+                            continue;
                         }
                     }
                 }
@@ -2376,7 +2464,15 @@ where
                                 action.label_zh_tw
                             ),
                         );
-                        stage_notes.push(format!("{}[按鈕未出現，已跳過]", action.label_zh_tw));
+                        if action.anchor_key == "guild_raid_sweep" {
+                            guild_boss_exhausted = true;
+                            stage_notes.push(format!(
+                                "{}[掃蕩置灰或未出現：次數用盡，或尚未挑戰過（需手動挑戰一次）]",
+                                action.label_zh_tw
+                            ));
+                        } else {
+                            stage_notes.push(format!("{}[按鈕未出現，已跳過]", action.label_zh_tw));
+                        }
                         if gold_scan_for(&action.anchor_key).is_some() {
                             // A scanned gold button that is not there means every row is spent:
                             // nothing was claimed, so no reward popup follows.
@@ -2453,6 +2549,12 @@ where
             if let Some(zone) = profile
                 .point_in_forbidden_zone(jittered)
                 .filter(|zone| !navigation_zone_permit(&action.anchor_key, &zone.id))
+                .filter(|zone| {
+                    let page = tap_ref_norm
+                        .as_ref()
+                        .and_then(|f| guild_page(&f.data, f.width, f.height));
+                    !scene_zone_permit(&action.anchor_key, &zone.id, page)
+                })
             {
                 log_warn(
                     "mementomori",
@@ -3920,6 +4022,7 @@ mod tests {
             "friends_send_receive_all",
             "missions_claim_all",
             "guild_raid_sweep",
+            "guild_raid_sweep_confirm",
             "tower_sweep",
             "stage_sweep",
             "adventure_fast_battle_execute",
@@ -4350,6 +4453,7 @@ mod tests {
             "cave_skip_confirm",
             "fountain_auto_dispatch",
             "tower_sweep_confirm",
+            "guild_raid_sweep_confirm",
         ] {
             assert!(needs_previous_effect(key), "{key}");
         }
@@ -4362,6 +4466,140 @@ mod tests {
         ] {
             assert!(!needs_previous_effect(key), "{key}");
         }
+    }
+
+    fn paste_png(frame: &mut RgbaFrame, png: &[u8], x: u32, y: u32) {
+        let t = core_hal::decode_png_bytes_to_rgba(png, 0).unwrap();
+        for ty in 0..t.height {
+            for tx in 0..t.width {
+                let s = ((ty * t.width + tx) * 4) as usize;
+                let d = (((y + ty) * frame.width + x + tx) * 4) as usize;
+                frame.data[d..d + 4].copy_from_slice(&t.data[s..s + 4]);
+            }
+        }
+    }
+
+    fn guild_hub_frame() -> RgbaFrame {
+        let mut frame = synthetic_mm_lobby_frame(false);
+        paste_png(
+            &mut frame,
+            include_bytes!("../../../plugins/game-mementomori/assets/mm_scene/guild_hub_title.png"),
+            265,
+            10,
+        );
+        frame
+    }
+
+    /// The first boss's page is the one with a pending second boss. The two bosses get different
+    /// backgrounds (as do the pages around them) so that every tap has a visible effect.
+    fn guild_raid_frame(sweep_lit: bool, second_boss_pending: bool) -> RgbaFrame {
+        let mut frame = if second_boss_pending {
+            recolored_lobby_frame()
+        } else {
+            synthetic_mm_lobby_frame(false)
+        };
+        paste_png(
+            &mut frame,
+            include_bytes!(
+                "../../../plugins/game-mementomori/assets/mm_scene/guild_raid_title.png"
+            ),
+            132,
+            12,
+        );
+        let button: &[u8] = if sweep_lit {
+            include_bytes!(
+                "../../../plugins/game-mementomori/tests/fixtures/guild_raid/sweep_lit.png"
+            )
+        } else {
+            include_bytes!(
+                "../../../plugins/game-mementomori/tests/fixtures/guild_raid/sweep_spent.png"
+            )
+        };
+        paste_png(&mut frame, button, 1258, 856);
+        if second_boss_pending {
+            paste_png(
+                &mut frame,
+                include_bytes!(
+                    "../../../plugins/game-mementomori/tests/fixtures/guild_raid/next_boss_arrow.png"
+                ),
+                1836,
+                470,
+            );
+        }
+        frame
+    }
+
+    fn guild_confirm_frame() -> RgbaFrame {
+        let mut frame = synthetic_mm_lobby_frame(false);
+        paste_png(
+            &mut frame,
+            include_bytes!(
+                "../../../plugins/game-mementomori/tests/fixtures/guild_raid/confirm_sweep.png"
+            ),
+            986,
+            703,
+        );
+        frame
+    }
+
+    async fn run_guild_stage(frames: Vec<RgbaFrame>) -> (MmDailyHarvestResult, Vec<(f32, f32)>) {
+        let (ledger, dir) = temp_ledger("guild-raid");
+        mark_calibrated(&ledger);
+        let driver = MockReplayDriver::from_frames("mock://mm-guild", "MM Guild", frames, true)
+            .unwrap()
+            .with_advance_on_tap();
+        let res = run_mm_daily_harvest_checked(
+            &driver,
+            &live_params(vec!["guild_checkin_and_raid".into()]),
+            &ledger,
+            None,
+            |_, _| {},
+            true,
+        )
+        .await
+        .expect("the guild stage must not error");
+        let taps = (0..driver.recorded_inputs().len())
+            .map(|i| tap_logical(&driver, i))
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        (res, taps)
+    }
+
+    fn near(tap: &(f32, f32), x: f32, y: f32) -> bool {
+        (tap.0 - x).abs() <= 25.0 && (tap.1 - y).abs() <= 25.0
+    }
+
+    #[tokio::test]
+    async fn guild_raid_sweeps_are_confirmed_and_a_spent_boss_is_left_alone() {
+        let (res, taps) = run_guild_stage(vec![
+            guild_hub_frame(),              // 0: nav_guild
+            guild_hub_frame(),              // 1: raid entry
+            guild_raid_frame(true, true),   // 2: sweep 1
+            guild_confirm_frame(),          // 3: confirm 1
+            guild_raid_frame(true, true),   // 4: dismiss
+            guild_raid_frame(true, true),   // 5: sweep 2
+            guild_confirm_frame(),          // 6: confirm 2
+            guild_raid_frame(false, true),  // 7: dismiss
+            guild_raid_frame(false, true),  // 8: next boss
+            guild_raid_frame(false, false), // 9: greyed, nothing to sweep
+            guild_hub_frame(),              // 10: after back
+        ])
+        .await;
+        let sweeps = taps.iter().filter(|t| near(t, 1389.0, 895.0)).count();
+        let confirms = taps.iter().filter(|t| near(t, 1118.0, 742.0)).count();
+        let switches = taps.iter().filter(|t| near(t, 1871.0, 540.0)).count();
+        assert_eq!((sweeps, confirms, switches), (2, 2, 1), "{taps:?} {res:?}");
+        // `挑戰` (right of the sweep button) is never touched.
+        assert!(!taps.iter().any(|t| near(t, 1670.0, 895.0)), "{taps:?}");
+        assert_eq!(res.completed_stages, 1, "{res:?}");
+    }
+
+    #[tokio::test]
+    async fn guild_raid_entry_is_not_tapped_when_the_hub_never_loads() {
+        let (res, taps) = run_guild_stage(vec![synthetic_mm_lobby_frame(false)]).await;
+        // Only the navigation to the guild page went out.
+        assert!(!taps.iter().any(|t| near(t, 1160.0, 675.0)), "{taps:?}");
+        assert_eq!(res.completed_stages, 0, "{res:?}");
     }
 
     #[tokio::test]
