@@ -16,7 +16,7 @@ use ephemeris_plugin_sdk::{
     LogicalPoint, LowTierPlan, PlannedStep, PluginError, PluginKind, PluginManifest,
     PluginPermissions, PluginRuntimeConfig, StepOutcome, LOGICAL_HEIGHT, LOGICAL_WIDTH,
 };
-use game_mementomori::{MmAnchorProfile, GAME_ID};
+use game_mementomori::{navigation_zone_permit, MmAnchorProfile, GAME_ID};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -32,6 +32,7 @@ pub enum MmDailyTaskId {
     MonthlySignInClaim,
     EventSignInClaim,
     WorldRewardClaim,
+    VipDailyGiftClaim,
     FriendPoints,
     GuildCheckinAndRaid,
     FountainOfPrayers,
@@ -51,6 +52,7 @@ impl MmDailyTaskId {
         Self::MonthlySignInClaim,
         Self::EventSignInClaim,
         Self::WorldRewardClaim,
+        Self::VipDailyGiftClaim,
         Self::FriendPoints,
         Self::GuildCheckinAndRaid,
         Self::FountainOfPrayers,
@@ -69,6 +71,7 @@ impl MmDailyTaskId {
             Self::MonthlySignInClaim => "monthly_signin_claim",
             Self::EventSignInClaim => "event_signin_claim",
             Self::WorldRewardClaim => "world_reward_claim",
+            Self::VipDailyGiftClaim => "vip_daily_gift_claim",
             Self::FriendPoints => "friend_points",
             Self::GuildCheckinAndRaid => "guild_checkin_and_raid",
             Self::FountainOfPrayers => "fountain_of_prayers",
@@ -88,6 +91,7 @@ impl MmDailyTaskId {
             Self::MonthlySignInClaim => "主頁・每月簽到獎勵",
             Self::EventSignInClaim => "主頁・活動簽到獎勵",
             Self::WorldRewardClaim => "主頁・世界獎勵領取",
+            Self::VipDailyGiftClaim => "VIP特權・每日免費福利",
             Self::FriendPoints => "好友點數・一鍵收發",
             Self::GuildCheckinAndRaid => "公會・簽到與討伐掃蕩",
             Self::FountainOfPrayers => "試煉・祈願之泉收派",
@@ -107,6 +111,7 @@ impl MmDailyTaskId {
             "monthly_signin_claim" | "monthly_signin" => Some(Self::MonthlySignInClaim),
             "event_signin_claim" | "event_signin" => Some(Self::EventSignInClaim),
             "world_reward_claim" | "world_reward" => Some(Self::WorldRewardClaim),
+            "vip_daily_gift_claim" | "vip_daily_gift" | "vip_gift" => Some(Self::VipDailyGiftClaim),
             "friend_points" | "friends" => Some(Self::FriendPoints),
             "guild_checkin_and_raid" | "guild" => Some(Self::GuildCheckinAndRaid),
             "fountain_of_prayers" | "fountain" => Some(Self::FountainOfPrayers),
@@ -274,7 +279,10 @@ fn push_action(
         ));
     }
 
-    if let Some(zone) = profile.point_in_forbidden_zone(target) {
+    if let Some(zone) = profile
+        .point_in_forbidden_zone(target)
+        .filter(|zone| !navigation_zone_permit(anchor_key, &zone.id))
+    {
         return Err(format!(
             "安全攔截：錨點 `{anchor_key}` ({:.1}, {:.1}) 落入禁止區 `{}`（{}），已阻斷規劃",
             target.x, target.y, zone.id, zone.label
@@ -621,6 +629,40 @@ pub fn plan_daily_harvest(
                 )?;
                 safety_notes.push(
                     "逐檔領取：只點掃描到的金色「領取」；「已領取」與未達標檔位是暗色，不會被點；最多 3 檔".into(),
+                );
+            }
+            MmDailyTaskId::VipDailyGiftClaim => {
+                red_dot_anchor_key = Some("lobby_packs_entry".into());
+                for (key, label, settle) in [
+                    ("nav_lobby", "返回主頁大廳", delay + 300),
+                    (
+                        "lobby_packs_entry",
+                        "打開精選組合（僅免費導航）",
+                        delay + 450,
+                    ),
+                    (
+                        "packs_diamond_tab",
+                        "切換鑽石商店（僅免費導航）",
+                        delay + 500,
+                    ),
+                    (
+                        "vip_daily_entry",
+                        "打開VIP每日福利（等待懶加載）",
+                        delay + 500,
+                    ),
+                    (
+                        "vip_daily_gift_chest",
+                        "領取VIP每日免費寶箱（需紅點）",
+                        delay + 400,
+                    ),
+                    ("reward_dismiss_tap", "關閉獲得道具彈窗", delay),
+                    ("vip_daily_close", "關閉VIP特權（底部關閉）", delay + 300),
+                    ("back_button", "返回大廳", delay + 300),
+                ] {
+                    push_action(&mut actions, profile, key, label, settle, None, false)?;
+                }
+                safety_notes.push(
+                    "免費導航不是購買白名單：僅精選組合入口一步豁免入口區，購買鑽石/750鑽商品/現金按鈕仍是禁區；福利標題與寶箱紅點缺一即不點".into(),
                 );
             }
             MmDailyTaskId::FriendPoints => {
@@ -1296,11 +1338,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_plan_generates_all_14_stages_with_missions_last_and_diamond_guards() {
+    fn default_plan_generates_all_15_stages_with_missions_last_and_diamond_guards() {
         let cfg = MmDailyConfig::default();
         let profile = MmAnchorProfile::default_global_zh_tw();
         let stages = plan_daily_harvest(&cfg, &profile).expect("default plan valid");
-        assert_eq!(stages.len(), 14);
+        assert_eq!(stages.len(), 15);
         assert_eq!(
             stages.first().unwrap().task_id,
             MmDailyTaskId::AutoBattleClaim
@@ -1345,6 +1387,68 @@ mod tests {
         assert!(err.contains("禁止區"));
     }
 
+    #[test]
+    fn vip_stage_permits_only_the_entry_zone_and_never_a_purchase_control() {
+        let keys = stage_keys(MmDailyTaskId::VipDailyGiftClaim);
+        assert_eq!(
+            keys,
+            vec![
+                "nav_lobby",
+                "lobby_packs_entry",
+                "packs_diamond_tab",
+                "vip_daily_entry",
+                "vip_daily_gift_chest",
+                "reward_dismiss_tap",
+                "vip_daily_close",
+                "back_button",
+            ]
+        );
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        // Only this one (step, zone) pair is a navigation permit.
+        assert!(navigation_zone_permit(
+            "lobby_packs_entry",
+            "paid_packs_bundle"
+        ));
+        // No purchase control may ever be permitted, on any step.
+        for step in &keys {
+            for zone in [
+                "gacha_summon",
+                "paid_shop_button",
+                "vip_buy_diamonds",
+                "vip_paid_gift_pack",
+            ] {
+                assert!(
+                    !navigation_zone_permit(step, zone),
+                    "step `{step}` must never be permitted into zone `{zone}`"
+                );
+            }
+        }
+        // The chest must never sit inside a purchase zone.
+        let chest = profile.anchor_center("vip_daily_gift_chest").unwrap();
+        assert!(profile.point_in_forbidden_zone(chest).is_none());
+        // The 750-price purchase button IS inside a forbidden zone (it must be blocked).
+        let buy = LogicalPoint::new(1585.0, 790.0);
+        assert!(profile.point_in_forbidden_zone(buy).is_some());
+    }
+
+    #[test]
+    fn vip_stage_rejects_a_profile_that_moves_the_chest_into_a_purchase_zone() {
+        let mut profile = MmAnchorProfile::default_global_zh_tw();
+        let buy_zone = profile
+            .forbidden_zones
+            .iter()
+            .find(|z| z.id == "vip_paid_gift_pack")
+            .unwrap()
+            .rect;
+        profile.set_anchor("vip_daily_gift_chest", buy_zone);
+        let cfg = MmDailyConfig {
+            tasks: vec![MmDailyTaskId::VipDailyGiftClaim],
+            ..Default::default()
+        };
+        assert!(plan_daily_harvest(&cfg, &profile).is_err());
+    }
+
+    #[test]
     fn stage_keys(task: MmDailyTaskId) -> Vec<String> {
         let profile = MmAnchorProfile::default_global_zh_tw();
         let stages = plan_daily_harvest(&MmDailyConfig::default(), &profile).unwrap();

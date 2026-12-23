@@ -35,8 +35,9 @@ use core_vision::{
 };
 use ephemeris_plugin_sdk::{LogicalPoint, LogicalRect, SessionId, LOGICAL_HEIGHT, LOGICAL_WIDTH};
 use game_mementomori::{
-    inspect_mm_frame, is_gold_button_active, is_login_bonus_claim_active, MmAnchorProfile,
-    MmFrameDiagnostic, MmScreenState, GAME_ID,
+    inspect_mm_frame, is_gold_button_active, is_login_bonus_claim_active, mm_scene_template,
+    navigation_zone_permit, tap_enters_zone, MmAnchorProfile, MmFrameDiagnostic, MmScreenState,
+    GAME_ID,
 };
 use mm_daily_routine::{plan_daily_harvest, MmDailyConfig, MmDailyTaskId, MmTapAction, PLUGIN_ID};
 use serde_json::json;
@@ -86,7 +87,10 @@ async fn tap_guarded_anchor(
     };
     *tap_seq += 1;
     let jittered = bounded_human_jitter(target, *tap_seq, jitter_radius_px);
-    if let Some(zone) = profile.point_in_forbidden_zone(jittered) {
+    if let Some(zone) = profile
+        .point_in_forbidden_zone(jittered)
+        .filter(|zone| !navigation_zone_permit(anchor_key, &zone.id))
+    {
         log_warn(
             "mementomori",
             format!(
@@ -102,6 +106,89 @@ async fn tap_guarded_anchor(
     let (settled, _, _) =
         wait_for_settled_frame(driver, None, MM_SETTLE_POLL_MS, MM_SETTLE_MAX_MS).await?;
     Ok(Some(settled))
+}
+
+/// Per-step verdict of the VIP daily-gift gated flow.
+enum VipGate {
+    /// Preconditions hold on the current frame; this step may tap.
+    Proceed,
+    /// The gift is already claimed / not claimable: stop the flow with no further tap.
+    AlreadyClaimed(String),
+    /// An unexpected page: abort the stage rather than tap a remembered coordinate.
+    Abort(String),
+}
+
+/// Decides whether one step of `VipDailyGiftClaim` may tap, based on the settled frame the
+/// previous step left behind. Navigation steps only need the expected page identity; the chest
+/// step additionally requires the claimable badge. Missing frame → abort (never blind-tap).
+fn vip_step_gate(
+    anchor_key: &str,
+    frame: Option<&RgbaFrame>,
+    profile: &MmAnchorProfile,
+) -> VipGate {
+    let Some(frame) = frame else {
+        // No verified frame (verify disabled path) — fall through and let the normal guards run.
+        return VipGate::Proceed;
+    };
+    let diag = inspect_mm_frame(&frame.data, frame.width, frame.height, profile);
+    let badge = |key: &str| diag.active_red_dot_keys.iter().any(|k| k == key);
+    match anchor_key {
+        // Returning to the lobby: always safe (idempotent nav).
+        "nav_lobby" => VipGate::Proceed,
+        // Entry into the paid-pack page: require its red dot, else treat as already claimed.
+        "lobby_packs_entry" => {
+            if badge("lobby_packs_entry") {
+                VipGate::Proceed
+            } else {
+                VipGate::AlreadyClaimed(
+                    "精選組合入口無紅點，每日福利視為已領取／暫不可領，跳過".into(),
+                )
+            }
+        }
+        // The shop page must be reached and show the diamond tab's badge before tapping it.
+        "packs_diamond_tab" => {
+            if diag.screen_state != MmScreenState::PacksShop {
+                VipGate::Abort(format!(
+                    "VIP：預期精選組合頁，實際「{}」，中止以免誤點",
+                    diag.screen_label_zh_tw
+                ))
+            } else if !badge("packs_diamond_tab") {
+                VipGate::AlreadyClaimed("鑽石商店頁簽無紅點，視為已領取，跳過".into())
+            } else {
+                VipGate::Proceed
+            }
+        }
+        // VIP entry (lazy-loaded): still on the shop page, entry badge present.
+        "vip_daily_entry" => {
+            if diag.screen_state != MmScreenState::PacksShop {
+                VipGate::Abort(format!(
+                    "VIP：等待VIP入口時頁面為「{}」，中止",
+                    diag.screen_label_zh_tw
+                ))
+            } else if !badge("vip_daily_entry") {
+                VipGate::AlreadyClaimed("VIP入口無紅點，視為已領取，跳過".into())
+            } else {
+                VipGate::Proceed
+            }
+        }
+        // The chest itself: must be on the VIP privileges page AND show the claimable badge.
+        "vip_daily_gift_chest" => {
+            if diag.screen_state != MmScreenState::VipPrivileges {
+                VipGate::Abort(format!(
+                    "VIP：預期VIP特權頁，實際「{}」，不點寶箱",
+                    diag.screen_label_zh_tw
+                ))
+            } else if !badge("vip_daily_gift_badge") {
+                VipGate::AlreadyClaimed("寶箱無可領紅點，視為已領取，不點擊".into())
+            } else {
+                VipGate::Proceed
+            }
+        }
+        // Dismiss the reward popup / close the VIP page / back to lobby: allowed on whatever
+        // page the claim produced (popup or the still-open VIP page); no extra precondition.
+        "reward_dismiss_tap" | "vip_daily_close" | "back_button" => VipGate::Proceed,
+        _ => VipGate::Proceed,
+    }
 }
 
 /// What a popup handler does next, decided from the frame that is on screen.
@@ -1930,7 +2017,41 @@ where
             continue;
         }
 
+        // VIP is a gated mini-flow: a missing entry badge is a normal skip; after entry each
+        // prerequisite is checked on the settled frame before the next tap.
+        if stage.task_id == MmDailyTaskId::VipDailyGiftClaim {
+            let entry = inspect_mm_frame(
+                &working_norm.data,
+                working_norm.width,
+                working_norm.height,
+                &profile,
+            );
+            if !entry
+                .active_red_dot_keys
+                .iter()
+                .any(|key| key == "lobby_packs_entry")
+            {
+                completed_stages += 1;
+                stage_outcomes.push(MmStageOutcomeDto {
+                    task_id: stage.task_id.as_str().to_owned(),
+                    title_zh_tw: stage.title_zh_tw.clone(),
+                    status: "COMPLETED_EMPTY".into(),
+                    planned_taps: stage.actions.len(),
+                    executed_taps: 0,
+                    skipped_disabled_taps: 0,
+                    blocked_diamond_guard_taps: 0,
+                    red_dot_seen: Some(false),
+                    detail: "精選組合入口無紅點，每日福利視為已領取／暫不可領，零點擊跳過".into(),
+                });
+                continue;
+            }
+        }
+
         // Live guarded execution
+        // VIP flow: set once a step reports "already claimed". Subsequent navigation/chest taps are
+        // skipped, but the two safe closing steps (close VIP page, back to lobby) still run so the
+        // game returns to the lobby instead of being stranded on the VIP privileges page.
+        let mut vip_close_out = false;
         // Reference frame for the tap-effect check. Without `verify_tap_effect` (the plain
         // driver-injection entry) nothing is verified, exactly as before: the variable stays empty
         // and every `if tap_ref_norm.is_some()` branch below is skipped.
@@ -2029,6 +2150,43 @@ where
                 }
             } else {
                 skip_next_dismiss = false;
+            }
+
+            // VIP gated mini-flow: each step verifies the page the previous step should have
+            // reached, on the settled frame, BEFORE its own tap. Any unexpected page stops the
+            // stage immediately — no blind tap at a remembered coordinate. The stage-level early
+            // exit (entry has no red dot) lives above; here the badge gate applies per-step.
+            if stage.task_id == MmDailyTaskId::VipDailyGiftClaim {
+                if vip_close_out {
+                    // Already-claimed close-out: only the two safe closing steps still run.
+                    if !matches!(
+                        action.anchor_key.as_str(),
+                        "vip_daily_close" | "back_button"
+                    ) {
+                        continue;
+                    }
+                } else {
+                    match vip_step_gate(&action.anchor_key, tap_ref_norm.as_ref(), &profile) {
+                        VipGate::Proceed => {}
+                        VipGate::AlreadyClaimed(reason) => {
+                            stage_notes.push(reason.clone());
+                            no_claim_this_stage = true;
+                            skip_next_dismiss = true;
+                            vip_close_out = true;
+                            // Re-enter this same iteration in close-out mode.
+                            if !matches!(
+                                action.anchor_key.as_str(),
+                                "vip_daily_close" | "back_button"
+                            ) {
+                                continue;
+                            }
+                        }
+                        VipGate::Abort(reason) => {
+                            stage_failure = Some(reason);
+                            break;
+                        }
+                    }
+                }
             }
 
             // Gem-cost guard (every gem spend in the game is behind a `需要 N` confirmation): if
@@ -2285,7 +2443,10 @@ where
                 claimed_any = true;
             }
             let jittered = bounded_human_jitter(tap_point, tap_seq, cfg.jitter_radius_px);
-            if let Some(zone) = profile.point_in_forbidden_zone(jittered) {
+            if let Some(zone) = profile
+                .point_in_forbidden_zone(jittered)
+                .filter(|zone| !navigation_zone_permit(anchor_key, &zone.id))
+            {
                 log_warn(
                     "mementomori",
                     format!(
