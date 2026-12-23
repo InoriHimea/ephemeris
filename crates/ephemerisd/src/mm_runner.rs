@@ -1562,7 +1562,7 @@ pub async fn inspect_mm_device_or_image(
     let cal = ViewportCalibrator::calibrate_frame(&raw_frame)?;
     let norm = ViewportCalibrator::normalize_frame_to_1080p(&raw_frame, &cal.transform)?;
     let mut diag = inspect_mm_frame(&norm.data, norm.width, norm.height, &profile);
-    diag.retain_current_screen();
+    diag.retain_current_screen(&profile);
 
     let debug_dir = data_root.join("mm_debug");
     let _ = std::fs::create_dir_all(&debug_dir);
@@ -1749,7 +1749,7 @@ where
     let before_overlay_path = {
         let p = debug_dir.join(format!("mm_harvest_before_{ts}.png"));
         let mut shown = initial_diag.clone();
-        shown.retain_current_screen();
+        shown.retain_current_screen(&profile);
         if render_mm_overlay_png(&initial_norm, &shown.overlays, &p).is_ok() {
             Some(p.to_string_lossy().into_owned())
         } else {

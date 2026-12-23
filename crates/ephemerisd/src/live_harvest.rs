@@ -160,7 +160,7 @@ fn render_payload(
     let calibration = ViewportCalibrator::calibrate_frame(raw).ok()?;
     let norm = ViewportCalibrator::normalize_frame_to_1080p(raw, &calibration.transform).ok()?;
     let mut diag = inspect_mm_frame(&norm.data, norm.width, norm.height, profile);
-    diag.retain_current_screen();
+    diag.retain_current_screen(profile);
     std::fs::create_dir_all(path.parent()?).ok()?;
     encode_rgba_to_png(&norm, path).ok()?;
     Some(json!({

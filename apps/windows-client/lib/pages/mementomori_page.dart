@@ -233,6 +233,8 @@ class _MementoMoriPageState extends State<MementoMoriPage> {
     final Offset? lastTap = (live?.lastTapX != null && live?.lastTapY != null)
         ? Offset(live!.lastTapX!, live.lastTapY!)
         : null;
+    final redDotKeys =
+        live?.activeRedDotKeys ?? inspect?.activeRedDotKeys ?? const <String>[];
     final hasPreview = (live != null && d.mmLiveBytes != null) ||
         (previewPath != null && File(previewPath).existsSync());
 
@@ -578,7 +580,8 @@ class _MementoMoriPageState extends State<MementoMoriPage> {
                                                   CustomPaint(
                                                     painter: RoiOverlayPainter(
                                                         boxes,
-                                                        lastTap: lastTap),
+                                                        lastTap: lastTap,
+                                                        compact: true),
                                                   ),
                                               ],
                                             ),
@@ -595,13 +598,20 @@ class _MementoMoriPageState extends State<MementoMoriPage> {
                                     ),
                             ),
                           ),
-                          if (inspect != null &&
-                              inspect.activeRedDotKeys.isNotEmpty) ...[
+                          if (_showRoi) ...[
+                            const SizedBox(height: 6),
+                            const Text(
+                              '紅框 = 有紅點 · 淡紅塊 = 禁區（永不點擊） · 黃圈 = 上次點擊',
+                              style: TextStyle(
+                                  fontSize: 11, color: Colors.black54),
+                            ),
+                          ],
+                          if (redDotKeys.isNotEmpty) ...[
                             const SizedBox(height: 8),
                             Wrap(
                               spacing: 6,
                               runSpacing: 4,
-                              children: inspect.activeRedDotKeys
+                              children: redDotKeys
                                   .map((k) => Chip(
                                         visualDensity: VisualDensity.compact,
                                         backgroundColor: Colors.red.shade50,

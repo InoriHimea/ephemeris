@@ -144,6 +144,7 @@ class MmLiveFrameModel {
   final String imagePath;
   final String screenLabelZhTw;
   final List<RoiBoxModel> boxes;
+  final List<String> activeRedDotKeys;
   final double? lastTapX;
   final double? lastTapY;
   final String step;
@@ -154,6 +155,7 @@ class MmLiveFrameModel {
     required this.imagePath,
     required this.screenLabelZhTw,
     required this.boxes,
+    required this.activeRedDotKeys,
     required this.lastTapX,
     required this.lastTapY,
     required this.step,
@@ -167,6 +169,9 @@ class MmLiveFrameModel {
       imagePath: (j['image_path'] as String?) ?? '',
       screenLabelZhTw: (j['screen_label_zh_tw'] as String?) ?? '未識別',
       boxes: roiBoxesFromOverlays(j['overlays']),
+      activeRedDotKeys: (j['active_red_dot_keys'] as List<dynamic>? ?? const [])
+          .map((e) => e.toString())
+          .toList(),
       lastTapX: (tap?['x'] as num?)?.toDouble(),
       lastTapY: (tap?['y'] as num?)?.toDouble(),
       step: (j['step'] as String?) ?? '',
