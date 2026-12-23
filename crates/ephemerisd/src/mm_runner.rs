@@ -49,8 +49,22 @@ const MAX_PREFLIGHT_DISMISS_ATTEMPTS: usize = 10;
 /// be claimable at once (the real page showed 「可領取」 on two days); the button greys out when
 /// nothing is left, so this only bounds a button that never greys out.
 const MAX_EVENT_SIGNIN_CLAIMS: usize = 3;
+/// Settled checks in a row that must show a navigable screen before the pre-flight declares the
+/// startup popups cleared. One clean frame is not enough: a claim is followed by a short
+/// transition (reward popup, the next startup popup) during which a single frame can look clean.
+/// The rc.56 live run trusted such a frame, left the event sign-in popup open, and lost the next
+/// two stages to it.
+const MM_PREFLIGHT_CLEAN_STREAK: u32 = 2;
+/// Wait between those checks, long enough for a reward popup or the next startup popup to appear.
+const MM_PREFLIGHT_RECHECK_MS: u64 = if cfg!(test) { 20 } else { 1_500 };
+/// Most rounds the verified recovery spends bringing the game back from a failed stage.
+const MM_RECOVERY_MAX_ROUNDS: usize = 4;
 
 /// Safely taps a single named anchor with bounded jitter and runtime forbidden-zone enforcement.
+///
+/// Returns the settled frame that follows the tap, so the caller judges what the tap really did
+/// instead of trusting a fixed sleep — or `None` when nothing was tapped (missing anchor, a
+/// forbidden zone), in which case the caller must capture a frame before judging the screen.
 #[allow(clippy::too_many_arguments)]
 async fn tap_guarded_anchor(
     driver: &dyn DeviceDriver,
@@ -61,13 +75,13 @@ async fn tap_guarded_anchor(
     settle_ms: u64,
     tap_seq: &mut usize,
     total_executed_taps: &mut usize,
-) -> Result<bool> {
+) -> Result<Option<RgbaFrame>> {
     let Some(target) = profile.anchor_center(anchor_key) else {
         log_warn(
             "mementomori",
             format!("前置清理缺少錨點 `{anchor_key}`，跳過「{label}」"),
         );
-        return Ok(false);
+        return Ok(None);
     };
     *tap_seq += 1;
     let jittered = bounded_human_jitter(target, *tap_seq, jitter_radius_px);
@@ -79,12 +93,104 @@ async fn tap_guarded_anchor(
                 jittered.x, jittered.y, zone.id
             ),
         );
-        return Ok(false);
+        return Ok(None);
     }
     driver.tap(jittered, Duration::from_millis(75)).await?;
     *total_executed_taps += 1;
     tokio::time::sleep(Duration::from_millis(settle_ms)).await;
-    Ok(true)
+    let (settled, _, _) =
+        wait_for_settled_frame(driver, None, MM_SETTLE_POLL_MS, MM_SETTLE_MAX_MS).await?;
+    Ok(Some(settled))
+}
+
+/// What a popup handler does next, decided from the frame that is on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SigninAction {
+    /// The gold 「領取」 is active and holds no price: claim it, then look again.
+    Claim,
+    /// The button carries a price (a diamond icon inside the claim rect): close without claiming.
+    /// Kept apart from [`Self::Close`] so the zero-diamond guard still counts and logs the block.
+    ClosePriced,
+    /// Nothing left to claim: close the popup, then look again.
+    Close,
+}
+
+/// Decides the next move on an event sign-in popup (e.g. 「佳節簽到獎勵」) by priority — claim while
+/// the button is gold and free, otherwise close — instead of a fixed script. The 1000-diamond icon
+/// on that page is a reward and lies outside the claim rect, so a diamond inside the rect means a
+/// paid button (補簽 style) and the popup is closed without touching it.
+///
+/// Selecting a day card tagged 「可領取」 before claiming is not implemented yet: no material of the
+/// selected state has been captured, and the page's own default selection is what gets claimed.
+///
+/// Measured on the two real frames of the rc.56 run: gold claim sat 0.582 / warm 0.669 / luma 151.7
+/// → `Claim`; greyed claim 0.441 / 0.507 / 82.7 → `Close` (the greyed button clears the warm
+/// threshold, only its luma is below the 85 floor, so the margin there is narrow).
+fn event_signin_next_action(norm: &RgbaFrame, profile: &MmAnchorProfile) -> SigninAction {
+    let Some(claim_rect) = profile.anchors.get("event_signin_claim").copied() else {
+        return SigninAction::Close;
+    };
+    let priced = detect_diamond_icon_in_rect(&norm.data, norm.width, norm.height, claim_rect);
+    if priced.diamond_detected {
+        return SigninAction::ClosePriced;
+    }
+    if is_login_bonus_claim_active(&norm.data, norm.width, norm.height, claim_rect) {
+        SigninAction::Claim
+    } else {
+        SigninAction::Close
+    }
+}
+
+/// Applies [`event_signin_next_action`] once: taps the button the priority rule picks and returns
+/// the settled frame that follows. `None` when the anchor is missing or the tap was refused.
+#[allow(clippy::too_many_arguments)]
+async fn step_event_signin_popup(
+    driver: &dyn DeviceDriver,
+    profile: &MmAnchorProfile,
+    cfg: &MmDailyConfig,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+    norm: &RgbaFrame,
+    tap_seq: &mut usize,
+    total_executed_taps: &mut usize,
+) -> Result<(Option<RgbaFrame>, bool)> {
+    if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+        return Ok((None, false));
+    }
+    let action = event_signin_next_action(norm, profile);
+    let (key, label, settle) = match action {
+        SigninAction::Claim => (
+            "event_signin_claim",
+            "活動簽到・領取",
+            cfg.step_delay_ms + 350,
+        ),
+        SigninAction::ClosePriced | SigninAction::Close => {
+            ("modal_close", "活動簽到・關閉", cfg.step_delay_ms)
+        }
+    };
+    log_info(
+        "mementomori",
+        format!(
+            "活動簽到：{}",
+            match action {
+                SigninAction::Claim => "「領取」有效且無價格，點擊「領取」",
+                SigninAction::ClosePriced =>
+                    "零花鑽護欄攔截：「領取」區檢出鑽石圖標，不點擊，改點右上角 X 關閉",
+                SigninAction::Close => "已無可領取，點擊右上角 X 關閉",
+            }
+        ),
+    );
+    let tapped = tap_guarded_anchor(
+        driver,
+        profile,
+        key,
+        label,
+        cfg.jitter_radius_px,
+        settle,
+        tap_seq,
+        total_executed_taps,
+    )
+    .await?;
+    Ok((tapped, action == SigninAction::ClosePriced))
 }
 
 /// Clears blocking startup modals (Monthly Login Bonus, announcements, reward popups) before
@@ -121,20 +227,36 @@ where
     let is_cancelled = || cancel_rx.is_some_and(|rx| *rx.borrow());
     let mut attempted_login_claim = false;
     let mut event_claim_attempts = 0usize;
+    // Consecutive settled checks that showed a navigable screen (see `MM_PREFLIGHT_CLEAN_STREAK`).
+    let mut clean_streak = 0u32;
 
     for attempt in 0..MAX_PREFLIGHT_DISMISS_ATTEMPTS {
         if cur_diag.bottom_nav_visible && !cur_diag.modal_backdrop_dark {
-            if attempt > 0 {
-                log_info(
-                    "mementomori",
-                    format!(
-                        "前置彈窗清理完成（共 {attempt} 輪），已進入可導航畫面「{}」",
-                        cur_diag.screen_label_zh_tw
-                    ),
-                );
+            clean_streak += 1;
+            if clean_streak >= MM_PREFLIGHT_CLEAN_STREAK {
+                if attempt > 0 {
+                    log_info(
+                        "mementomori",
+                        format!(
+                            "前置彈窗清理完成（共 {attempt} 輪，連續 {clean_streak} 次檢查皆為可導航畫面），已進入「{}」",
+                            cur_diag.screen_label_zh_tw
+                        ),
+                    );
+                }
+                return Ok((cur_norm, cur_diag));
             }
-            return Ok((cur_norm, cur_diag));
+            // One clean frame is not proof: wait and look again before declaring victory.
+            tokio::time::sleep(Duration::from_millis(MM_PREFLIGHT_RECHECK_MS)).await;
+            cur_norm = capture_norm_frame(driver).await?;
+            cur_diag = inspect_mm_frame(&cur_norm.data, cur_norm.width, cur_norm.height, profile);
+            continue;
         }
+        clean_streak = 0;
+
+        // What this round actually saw: the rc.56 failure could not be replayed because the frame
+        // between the claim and the next stage was never saved.
+        let seen_path = debug_dir.join(format!("mm_preflight_{ts}_r{attempt}.png"));
+        let _ = encode_rgba_to_png(&cur_norm, &seen_path);
 
         if is_cancelled() {
             log_warn("mementomori", "前置彈窗清理階段收到急停信號，立即中止");
@@ -152,7 +274,7 @@ where
         );
 
         let settle = cfg.step_delay_ms;
-        match cur_diag.screen_state {
+        let tapped: Option<RgbaFrame> = match cur_diag.screen_state {
             MmScreenState::LoginBonusModal => {
                 let claim_rect = profile
                     .anchors
@@ -184,7 +306,7 @@ where
                         tap_seq,
                         total_executed_taps,
                     )
-                    .await?;
+                    .await
                 } else if !attempted_login_claim
                     && is_login_bonus_claim_active(
                         &cur_norm.data,
@@ -196,9 +318,9 @@ where
                     attempted_login_claim = true;
                     log_info(
                         "mementomori",
-                        "前置清理：偵測到登入簽到彈窗且「領取」有效，點擊「領取」並關閉獲得獎勵提示",
+                        "前置清理：偵測到登入簽到彈窗且「領取」有效，點擊「領取」",
                     );
-                    tap_guarded_anchor(
+                    let claimed = tap_guarded_anchor(
                         driver,
                         profile,
                         "login_bonus_claim",
@@ -209,18 +331,30 @@ where
                         total_executed_taps,
                     )
                     .await?;
-                    if !is_cancelled() {
-                        tap_guarded_anchor(
-                            driver,
-                            profile,
-                            "reward_dismiss_tap",
-                            "關閉簽到獎勵提示",
-                            cfg.jitter_radius_px,
-                            settle,
-                            tap_seq,
-                            total_executed_taps,
-                        )
-                        .await?;
+                    match claimed {
+                        Some(after) => {
+                            // Dismiss a reward popup only when one is really there — never tap blind.
+                            let after_diag =
+                                inspect_mm_frame(&after.data, after.width, after.height, profile);
+                            if !is_cancelled()
+                                && after_diag.screen_state == MmScreenState::RewardOrNoticePopup
+                            {
+                                tap_guarded_anchor(
+                                    driver,
+                                    profile,
+                                    "reward_dismiss_tap",
+                                    "關閉簽到獎勵提示",
+                                    cfg.jitter_radius_px,
+                                    settle,
+                                    tap_seq,
+                                    total_executed_taps,
+                                )
+                                .await
+                            } else {
+                                Some(after)
+                            }
+                        }
+                        None => None,
                     }
                 } else {
                     log_info(
@@ -237,86 +371,59 @@ where
                         tap_seq,
                         total_executed_taps,
                     )
-                    .await?;
+                    .await
                 }
             }
             MmScreenState::EventSignInModal => {
-                // Event sign-in popup (e.g. 「佳節簽到獎勵」): gold 「領取」 bottom-right, X top-right.
-                // The 1000-diamond icon on this page is a reward and lies outside the claim rect.
-                let claim_rect = profile
-                    .anchors
-                    .get("event_signin_claim")
-                    .copied()
-                    .unwrap_or_else(|| LogicalRect::new(1525.0, 877.0, 260.0, 78.0));
-                let diamond = detect_diamond_icon_in_rect(
-                    &cur_norm.data,
-                    cur_norm.width,
-                    cur_norm.height,
-                    claim_rect,
-                );
-                if diamond.diamond_detected {
-                    *diamond_guard_blocks += 1;
+                // Priority block: claim while the button is gold and free, otherwise close. It is
+                // re-applied every round, so a popup that comes back after a clean frame is closed
+                // instead of being trusted away. Claims are bounded: a button that never greys out
+                // would otherwise be pressed once per round for ten rounds.
+                let exhausted = event_claim_attempts >= MAX_EVENT_SIGNIN_CLAIMS;
+                if exhausted && event_signin_next_action(&cur_norm, profile) == SigninAction::Claim
+                {
                     log_warn(
                         "mementomori",
                         format!(
-                            "零花鑽護欄攔截：活動簽到「領取」區檢出鑽石圖標 (pixels={}, ratio={:.3})，改點右上角 X 關閉彈窗",
-                            diamond.crystal_pixel_count, diamond.crystal_ratio
+                            "活動簽到：「領取」已按 {MAX_EVENT_SIGNIN_CLAIMS} 次仍未置灰，改為關閉彈窗，不再重複領取"
                         ),
                     );
-                    tap_guarded_anchor(
-                        driver,
-                        profile,
-                        "modal_close",
-                        "活動簽到・關閉（鑽石攔截回退）",
-                        cfg.jitter_radius_px,
-                        settle,
-                        tap_seq,
-                        total_executed_taps,
-                    )
-                    .await?;
-                } else if event_claim_attempts < MAX_EVENT_SIGNIN_CLAIMS
-                    && is_login_bonus_claim_active(
-                        &cur_norm.data,
-                        cur_norm.width,
-                        cur_norm.height,
-                        claim_rect,
-                    )
-                {
-                    event_claim_attempts += 1;
-                    log_info(
-                        "mementomori",
-                        format!(
-                            "前置清理：偵測到活動簽到彈窗且「領取」有效，點擊「領取」 ({event_claim_attempts}/{MAX_EVENT_SIGNIN_CLAIMS})"
-                        ),
-                    );
-                    tap_guarded_anchor(
-                        driver,
-                        profile,
-                        "event_signin_claim",
-                        "活動簽到・領取",
-                        cfg.jitter_radius_px,
-                        settle + 350,
-                        tap_seq,
-                        total_executed_taps,
-                    )
-                    .await?;
-                } else {
-                    log_info(
-                        "mementomori",
-                        "前置清理：活動簽到已領取或無可領取獎勵，點擊右上角 X 關閉",
-                    );
-                    tap_guarded_anchor(
-                        driver,
-                        profile,
-                        "modal_close",
-                        "活動簽到・關閉",
-                        cfg.jitter_radius_px,
-                        settle,
-                        tap_seq,
-                        total_executed_taps,
-                    )
-                    .await?;
                 }
+                let frame = if exhausted {
+                    // Close it instead of claiming again.
+                    tap_guarded_anchor(
+                        driver,
+                        profile,
+                        "modal_close",
+                        "活動簽到・關閉（領取次數已達上限）",
+                        cfg.jitter_radius_px,
+                        cfg.step_delay_ms,
+                        tap_seq,
+                        total_executed_taps,
+                    )
+                    .await?
+                } else {
+                    let (frame, priced) = step_event_signin_popup(
+                        driver,
+                        profile,
+                        cfg,
+                        cancel_rx,
+                        &cur_norm,
+                        tap_seq,
+                        total_executed_taps,
+                    )
+                    .await?;
+                    if priced {
+                        *diamond_guard_blocks += 1;
+                    }
+                    if frame.is_some()
+                        && event_signin_next_action(&cur_norm, profile) == SigninAction::Claim
+                    {
+                        event_claim_attempts += 1;
+                    }
+                    frame
+                };
+                frame
             }
             MmScreenState::RewardOrNoticePopup => {
                 let (key, label) = match attempt % 3 {
@@ -335,7 +442,7 @@ where
                     tap_seq,
                     total_executed_taps,
                 )
-                .await?;
+                .await
             }
             MmScreenState::GiftBoxModal => {
                 // The gift box's top-right icon is the 「？」 help button (it opens the 指南 page),
@@ -355,7 +462,7 @@ where
                     tap_seq,
                     total_executed_taps,
                 )
-                .await?;
+                .await
             }
             MmScreenState::MissionsModal => {
                 let (key, label) = match attempt % 3 {
@@ -374,7 +481,7 @@ where
                     tap_seq,
                     total_executed_taps,
                 )
-                .await?;
+                .await
             }
             _ => {
                 let (key, label) = match attempt % 3 {
@@ -399,13 +506,15 @@ where
                     tap_seq,
                     total_executed_taps,
                 )
-                .await?;
+                .await
             }
-        }
+        };
 
-        let next_raw = driver.capture_rgba_frame().await?;
-        let next_cal = ViewportCalibrator::calibrate_frame(&next_raw)?;
-        cur_norm = ViewportCalibrator::normalize_frame_to_1080p(&next_raw, &next_cal.transform)?;
+        // Judge what the tap really produced; capture a frame only when nothing was tapped.
+        cur_norm = match tapped {
+            Some(frame) => frame,
+            None => capture_norm_frame(driver).await?,
+        };
         cur_diag = inspect_mm_frame(&cur_norm.data, cur_norm.width, cur_norm.height, profile);
     }
 
@@ -424,6 +533,106 @@ where
     );
 }
 
+/// Brings the game back from wherever a failed stage left it, checking the screen after every tap
+/// instead of tapping a fixed list. Each round looks at the settled frame and:
+///
+/// - a popup is open: close it with the key that belongs to that popup (the event sign-in popup
+///   goes through its own priority block; the gift box only leaves through its bottom 「關閉」);
+/// - no popup, but not the lobby: tap the bottom-bar home slot;
+/// - a navigable screen: done.
+///
+/// It never taps a claim or a purchase button, so a popup it cannot close simply exhausts the
+/// rounds and the caller stops the run rather than carrying the popup into the next stage.
+#[allow(clippy::too_many_arguments)]
+async fn return_to_lobby_verified(
+    driver: &dyn DeviceDriver,
+    profile: &MmAnchorProfile,
+    cfg: &MmDailyConfig,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+    mut frame: RgbaFrame,
+    debug_dir: &Path,
+    ts: i64,
+    tap_seq: &mut usize,
+    total_executed_taps: &mut usize,
+) -> Result<(RgbaFrame, MmFrameDiagnostic)> {
+    for round in 0..MM_RECOVERY_MAX_ROUNDS {
+        if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+            break;
+        }
+        let diag = inspect_mm_frame(&frame.data, frame.width, frame.height, profile);
+        if diag.bottom_nav_visible && !diag.modal_backdrop_dark {
+            if round > 0 {
+                log_info(
+                    "mementomori",
+                    format!(
+                        "復原完成（{round} 輪），已回到「{}」",
+                        diag.screen_label_zh_tw
+                    ),
+                );
+            }
+            return Ok((frame, diag));
+        }
+        log_info(
+            "mementomori",
+            format!(
+                "復原：目前畫面為「{}」（第 {}/{} 輪）",
+                diag.screen_label_zh_tw,
+                round + 1,
+                MM_RECOVERY_MAX_ROUNDS
+            ),
+        );
+        let next = match diag.screen_state {
+            MmScreenState::EventSignInModal => {
+                step_event_signin_popup(
+                    driver,
+                    profile,
+                    cfg,
+                    cancel_rx,
+                    &frame,
+                    tap_seq,
+                    total_executed_taps,
+                )
+                .await?
+                .0
+            }
+            state => {
+                let (key, label) = if state == MmScreenState::GiftBoxModal {
+                    ("dialog_close", "復原・關閉禮物箱")
+                } else if diag.modal_backdrop_dark {
+                    ("modal_close", "復原・關閉彈窗")
+                } else {
+                    ("nav_lobby", "復原・返回主頁")
+                };
+                tap_guarded_anchor(
+                    driver,
+                    profile,
+                    key,
+                    label,
+                    cfg.jitter_radius_px,
+                    cfg.step_delay_ms,
+                    tap_seq,
+                    total_executed_taps,
+                )
+                .await?
+            }
+        };
+        frame = match next {
+            Some(after) => after,
+            None => capture_norm_frame(driver).await?,
+        };
+        let _ = encode_rgba_to_png(
+            &frame,
+            &debug_dir.join(format!("mm_recover_{ts}_r{round}.png")),
+        );
+    }
+    let diag = inspect_mm_frame(&frame.data, frame.width, frame.height, profile);
+    let _ = encode_rgba_to_png(
+        &frame,
+        &debug_dir.join(format!("mm_recover_stuck_{ts}.png")),
+    );
+    Ok((frame, diag))
+}
+
 /// Whole-frame changed-pixel ratio (per-channel tolerance 18) below which a tap is considered to
 /// have had no visible effect. Page transitions measured on a real device change ~60% of the frame;
 /// the lobby's idle animation alone stays far below this.
@@ -433,13 +642,13 @@ const MM_TAP_EFFECT_MIN_DIFF: f32 = 0.015;
 /// lobby, and the next stage runs.
 const MM_MAX_FAILED_STAGES: u32 = 2;
 /// Poll interval while waiting for a page to finish loading after a tap.
-const MM_SETTLE_POLL_MS: u64 = 300;
+const MM_SETTLE_POLL_MS: u64 = if cfg!(test) { 20 } else { 300 };
 /// Longest a single tap may wait for its page to load before the step is declared failed. The real
 /// run (rc.49) met a tower page still blank after 21s while the others took 4-14s.
-const MM_SETTLE_MAX_MS: u64 = 45_000;
+const MM_SETTLE_MAX_MS: u64 = if cfg!(test) { 3_000 } else { 45_000 };
 /// A page that is no longer the `Loading` screen but keeps animating (Live2D lobby, clouds) never
 /// reaches "two near-identical polls"; once it has been loaded this long it counts as settled.
-const MM_ANIMATED_PAGE_SETTLE_MS: u64 = 2_500;
+const MM_ANIMATED_PAGE_SETTLE_MS: u64 = if cfg!(test) { 150 } else { 2_500 };
 /// How long to wait for the arena battle's `跳過` button to appear after `戰鬥開始`.
 const MM_BATTLE_SKIP_WAIT_MS: u64 = 90_000;
 /// How long a button located by label is waited for before its step is skipped as "not on screen".
@@ -1726,6 +1935,43 @@ where
         }
 
         // Live guarded execution
+        // A startup popup can also appear between stages (rc.56: the event sign-in popup came back
+        // over the adventure page and swallowed the next two stages). The frame the previous stage
+        // left behind may be stale, so capture a settled one and judge it before the first tap.
+        {
+            let (current, _, _) =
+                wait_for_settled_frame(driver, cancel_rx, MM_SETTLE_POLL_MS, MM_SETTLE_MAX_MS)
+                    .await?;
+            let diag = inspect_mm_frame(&current.data, current.width, current.height, &profile);
+            if diag.modal_backdrop_dark || !diag.bottom_nav_visible {
+                log_warn(
+                    "mementomori",
+                    format!(
+                        "階段「{}」開始前畫面為「{}」（底欄被遮擋），先清理彈窗",
+                        stage.title_zh_tw, diag.screen_label_zh_tw
+                    ),
+                );
+                let (cleared, _) = clear_blocking_modals_before_hub(
+                    driver,
+                    &profile,
+                    &cfg,
+                    &debug_dir,
+                    ts,
+                    cancel_rx,
+                    current,
+                    diag,
+                    &mut tap_seq,
+                    &mut total_executed_taps,
+                    &mut diamond_guard_blocks,
+                    &mut on_progress,
+                )
+                .await?;
+                tap_ref_norm = Some(cleared);
+            } else {
+                tap_ref_norm = Some(current);
+            }
+        }
+
         let mut stage_executed = 0usize;
         let mut stage_skipped_disabled = 0usize;
         let mut stage_blocked_diamond = 0usize;
@@ -2227,49 +2473,33 @@ where
                     "點擊無效：連續 {MM_MAX_FAILED_STAGES} 個階段的點擊均未生效（最後一個：{reason}；已執行 {total_executed_taps} 次點擊）；請確認遊戲未被重新開啟、沒有被其他視窗遮擋，並查看 mm_debug 內的 mm_fail_*.png 證據截圖"
                 );
             }
-            // Bring the game back to the lobby so the next stage starts from a known screen.
-            if let Some(current) = tap_ref_norm.as_ref() {
-                let diag = inspect_mm_frame(&current.data, current.width, current.height, &profile);
-                if diag.screen_state != MmScreenState::Lobby {
-                    log_info(
-                        "mementomori",
-                        format!(
-                            "復原：目前畫面為「{}」，嘗試關閉彈窗並返回主頁後繼續下一階段",
-                            diag.screen_label_zh_tw
-                        ),
+            // Bring the game back to the lobby so the next stage starts from a known screen —
+            // and verify it. rc.56 tapped a fixed list and moved on regardless, so the next stage
+            // ran on top of a popup and the run aborted after two blind stages.
+            if let Some(current) = tap_ref_norm.take() {
+                let (frame, diag) = return_to_lobby_verified(
+                    driver,
+                    &profile,
+                    &cfg,
+                    cancel_rx,
+                    current,
+                    &debug_dir,
+                    ts,
+                    &mut tap_seq,
+                    &mut total_executed_taps,
+                )
+                .await?;
+                if !diag.bottom_nav_visible || diag.modal_backdrop_dark {
+                    anyhow::bail!(
+                        "復原失敗：階段「{}」失敗後連續 {MM_RECOVERY_MAX_ROUNDS} 輪仍無法回到可導航畫面（目前為「{}」），中止收菜以免盲點；證據截圖：{}",
+                        stage.title_zh_tw,
+                        diag.screen_label_zh_tw,
+                        debug_dir
+                            .join(format!("mm_recover_stuck_{ts}.png"))
+                            .display()
                     );
-                    // The gift box's top-right icon is the help 「？」 (its 指南 page is classified
-                    // as the same ivory GiftBoxModal state): only the bottom stone 「關閉」 exits.
-                    let recovery_keys: &[(&str, &str)] =
-                        if diag.screen_state == MmScreenState::GiftBoxModal {
-                            &[
-                                ("dialog_close", "復原・關閉禮物箱"),
-                                ("nav_lobby", "復原・返回主頁"),
-                            ]
-                        } else {
-                            &[
-                                ("modal_close", "復原・關閉彈窗"),
-                                ("nav_lobby", "復原・返回主頁"),
-                            ]
-                        };
-                    for (key, label) in recovery_keys {
-                        tap_guarded_anchor(
-                            driver,
-                            &profile,
-                            key,
-                            label,
-                            cfg.jitter_radius_px,
-                            cfg.step_delay_ms,
-                            &mut tap_seq,
-                            &mut total_executed_taps,
-                        )
-                        .await?;
-                    }
                 }
-                let (settled, _, _) =
-                    wait_for_settled_frame(driver, cancel_rx, MM_SETTLE_POLL_MS, MM_SETTLE_MAX_MS)
-                        .await?;
-                tap_ref_norm = Some(settled);
+                tap_ref_norm = Some(frame);
             }
             continue;
         }
@@ -2442,6 +2672,121 @@ mod tests {
     use super::*;
     use core_hal::MockReplayDriver;
     use ephemeris_plugin_sdk::AccountProfileId;
+
+    /// A driver whose screen is a small state machine: each tap advances to the next state and
+    /// every capture returns the current one. Unlike the replay driver, how many frames a consumer
+    /// captures does not matter — only the taps it sends — so a test can describe "claim → the
+    /// popup comes back greyed → close → lobby" without counting captures.
+    struct ScriptedMmDriver {
+        states: Vec<RgbaFrame>,
+        /// States that hand over to the next one the first time they are captured, so a test can
+        /// model "the popup comes back on its own a moment later" without a tap in between.
+        transient: Vec<bool>,
+        captured_transient: std::sync::Mutex<Vec<bool>>,
+        cursor: std::sync::atomic::AtomicUsize,
+        taps: std::sync::Mutex<Vec<(f32, f32)>>,
+    }
+
+    impl ScriptedMmDriver {
+        fn new(states: Vec<RgbaFrame>) -> Self {
+            let transient = vec![false; states.len()];
+            Self {
+                captured_transient: std::sync::Mutex::new(vec![false; states.len()]),
+                transient,
+                states,
+                cursor: std::sync::atomic::AtomicUsize::new(0),
+                taps: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        /// Marks state `index` as transient: the first capture returns it and then moves on, as a
+        /// popup that reappears after a short clean-looking moment does.
+        fn transient(mut self, index: usize) -> Self {
+            self.transient[index] = true;
+            self
+        }
+
+        fn taps(&self) -> Vec<(f32, f32)> {
+            self.taps.lock().expect("poisoned taps").clone()
+        }
+    }
+
+    impl core_hal::DeviceDriver for ScriptedMmDriver {
+        async fn capture_rgba_frame(&self) -> Result<RgbaFrame, core_hal::HalError> {
+            let i = self
+                .cursor
+                .load(std::sync::atomic::Ordering::SeqCst)
+                .min(self.states.len() - 1);
+            let frame = self.states[i].clone();
+            if self.transient.get(i).copied().unwrap_or(false) {
+                let mut seen = self.captured_transient.lock().expect("poisoned transient");
+                if !seen[i] {
+                    seen[i] = true;
+                    self.cursor.store(
+                        (i + 1).min(self.states.len() - 1),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                }
+            }
+            Ok(frame)
+        }
+
+        async fn tap(
+            &self,
+            point: LogicalPoint,
+            _hold: Duration,
+        ) -> Result<(), core_hal::HalError> {
+            self.taps
+                .lock()
+                .expect("poisoned taps")
+                .push((point.x, point.y));
+            let next = self.cursor.load(std::sync::atomic::Ordering::SeqCst) + 1;
+            self.cursor.store(
+                next.min(self.states.len() - 1),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            Ok(())
+        }
+
+        async fn swipe(
+            &self,
+            _start: LogicalPoint,
+            _end: LogicalPoint,
+            _options: core_hal::SwipeOptions,
+        ) -> Result<(), core_hal::HalError> {
+            Ok(())
+        }
+
+        async fn long_press_drag_polyline(
+            &self,
+            _waypoints: &[LogicalPoint],
+            _options: core_hal::PolylineDragOptions,
+        ) -> Result<(), core_hal::HalError> {
+            Ok(())
+        }
+
+        fn device_info(&self) -> core_hal::DeviceInfo {
+            let frame = &self.states[0];
+            let cal = ViewportCalibrator::calibrate_frame(frame).expect("calibrate");
+            core_hal::DeviceInfo {
+                device_uri: "mock://mm-scripted".into(),
+                driver: core_hal::DriverKind::MockReplay,
+                display_name: "MM Scripted".into(),
+                physical_size: PhysicalSize {
+                    width: frame.width,
+                    height: frame.height,
+                },
+                viewport: cal.transform,
+                is_running: true,
+                capabilities: core_hal::DriverCapabilities {
+                    supports_background_capture: true,
+                    supports_minimized_capture: false,
+                    supports_polyline_drag: false,
+                    estimated_capture_latency_ms: 1,
+                },
+            }
+        }
+    }
 
     fn synthetic_mm_lobby_frame(paint_diamond_on_fast_battle: bool) -> RgbaFrame {
         let (w, h) = (1920u32, 1080u32);
@@ -2696,22 +3041,13 @@ mod tests {
         prof.calibrated = true;
         save_mm_anchor_profile_raw(ledger.data_root(), &prof).unwrap();
 
-        // Frame 1: LoginBonusModal with gold 領取
-        // Frame 2: LoginBonusModal still open (now greyed out) after claiming
-        // Frame 3+: Clean Lobby ready for harvest (pre-flight exit + gift_claim_all guard + after shot)
-        let driver = MockReplayDriver::from_frames(
-            "mock://mm-login-bonus",
-            "MM Login Bonus",
-            vec![
-                synthetic_mm_login_bonus_frame(true, false),
-                synthetic_mm_login_bonus_frame(false, false),
-                synthetic_mm_lobby_frame(false),
-                synthetic_mm_lobby_frame(false),
-                synthetic_mm_lobby_frame(false),
-            ],
-            false,
-        )
-        .unwrap();
+        // Each tap advances one state, however many frames a consumer captures:
+        // gold 領取 -> the 「獲得道具」 reward popup -> lobby (where it stays).
+        let driver = ScriptedMmDriver::new(vec![
+            synthetic_mm_login_bonus_frame(true, false),
+            synthetic_mm_reward_popup_frame(),
+            synthetic_mm_lobby_frame(false),
+        ]);
         let params = MmDailyHarvestParams {
             account_profile_id: AccountProfileId::new("acc-main"),
             device_uri: "mumu12://0".into(),
@@ -2730,16 +3066,16 @@ mod tests {
         assert_eq!(res.initial_screen_state, "login_bonus_modal");
         assert_eq!(res.completed_stages, 1);
         assert_eq!(res.diamond_guard_blocks, 0);
-        // Pre-flight should have tapped: 領取 (~1122,960), reward_dismiss (~960,960), 取消 (~808,960)
-        let inputs = driver.recorded_inputs();
-        assert!(inputs.len() >= 3);
-        let tap_xy = |idx: usize| match inputs[idx] {
-            core_hal::RecordedInput::Tap { logical, .. } => (logical.x, logical.y),
-            _ => panic!("expected tap at {idx}"),
-        };
-        assert!((tap_xy(0).0 - 1122.0).abs() <= 15.0);
-        assert!((tap_xy(1).0 - 960.0).abs() <= 15.0);
-        assert!((tap_xy(2).0 - 808.0).abs() <= 15.0);
+        // The claim is followed by the reward popup, which is dismissed with the safe tap — and
+        // then the screen is the lobby, so no 取消 is pressed.
+        let taps = driver.taps();
+        assert!(taps.len() >= 2, "{taps:?}");
+        assert!((taps[0].0 - 1122.0).abs() <= 15.0, "{:?}", taps[0]);
+        assert!((taps[1].0 - 960.0).abs() <= 15.0, "{:?}", taps[1]);
+        assert!(
+            !taps.iter().any(|(x, _)| (x - 808.0).abs() <= 15.0),
+            "the lobby needs no 取消 tap: {taps:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2750,18 +3086,10 @@ mod tests {
         prof.calibrated = true;
         save_mm_anchor_profile_raw(ledger.data_root(), &prof).unwrap();
 
-        let driver = MockReplayDriver::from_frames(
-            "mock://mm-login-diamond",
-            "MM Login Diamond Guard",
-            vec![
-                synthetic_mm_login_bonus_frame(true, true),
-                synthetic_mm_lobby_frame(false),
-                synthetic_mm_lobby_frame(false),
-                synthetic_mm_lobby_frame(false),
-            ],
-            false,
-        )
-        .unwrap();
+        let driver = ScriptedMmDriver::new(vec![
+            synthetic_mm_login_bonus_frame(true, true),
+            synthetic_mm_lobby_frame(false),
+        ]);
         let params = MmDailyHarvestParams {
             account_profile_id: AccountProfileId::new("acc-main"),
             device_uri: "mumu12://0".into(),
@@ -2779,12 +3107,10 @@ mod tests {
             .expect("live run should block diamond claim and cancel safely");
         assert_eq!(res.diamond_guard_blocks, 1);
         assert_eq!(res.completed_stages, 1);
-        let first_tap = match driver.recorded_inputs()[0] {
-            core_hal::RecordedInput::Tap { logical, .. } => logical,
-            _ => panic!("expected first input to be tap"),
-        };
         // First tap MUST be 取消 (~808,960), NEVER 領取 (~1122,960)
-        assert!((first_tap.x - 808.0).abs() <= 15.0);
+        let taps = driver.taps();
+        assert!(!taps.is_empty(), "nothing was tapped");
+        assert!((taps[0].0 - 808.0).abs() <= 15.0, "{:?}", taps[0]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2866,6 +3192,30 @@ mod tests {
         }
     }
 
+    /// A reward/notice popup: a bright centre panel over a dark backdrop, which is what
+    /// `center_dimmed_modal` (and therefore `RewardOrNoticePopup`) keys on — bright panel, dark
+    /// left and right margins.
+    fn synthetic_mm_reward_popup_frame() -> RgbaFrame {
+        let (w, h) = (1920u32, 1080u32);
+        let mut data = vec![0u8; (w as usize) * (h as usize) * 4];
+        for px in data.as_chunks_mut::<4>().0.iter_mut() {
+            *px = [24, 22, 26, 255];
+        }
+        for y in 220..820 {
+            let row = (y as usize) * (w as usize) * 4;
+            for x in 560..1360 {
+                let idx = row + (x as usize) * 4;
+                data[idx..idx + 4].copy_from_slice(&[246, 243, 238, 255]);
+            }
+        }
+        RgbaFrame {
+            width: w,
+            height: h,
+            data,
+            timestamp_ms: 1_700_000_000_000,
+        }
+    }
+
     /// Darkens a rect to 45% brightness (a greyed button keeps its shape but loses its colour).
     fn dim_region(frame: &mut RgbaFrame, x: u32, y: u32, w: u32, h: u32) {
         for yy in y..y + h {
@@ -2886,25 +3236,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_run_claims_the_event_signin_popup_then_closes_it_with_the_x() {
+    async fn the_event_signin_popup_is_claimed_then_closed_even_when_it_returns_after_a_clean_frame(
+    ) {
         let (ledger, dir) = temp_ledger("event-signin");
         mark_calibrated(&ledger);
 
-        // Frame 0: popup with the gold 領取 active. Frame 1: after claiming, the button is greyed.
-        // Frame 2+: clean lobby (pre-flight exit + gift_claim_all guard + after shot).
-        let driver = MockReplayDriver::from_frames(
-            "mock://mm-event-signin",
-            "MM Event Sign-in",
-            vec![
-                synthetic_mm_event_signin_frame(true, false),
-                synthetic_mm_event_signin_frame(false, false),
-                synthetic_mm_lobby_frame(false),
-                synthetic_mm_lobby_frame(false),
-                synthetic_mm_lobby_frame(false),
-            ],
-            false,
-        )
-        .unwrap();
+        // The rc.56 live failure: the claim is followed by a frame that looks navigable, and the
+        // popup then comes back with the button greyed out. The priority block must claim, look
+        // again instead of trusting that frame, see the greyed popup and close it with the X.
+        let gold = synthetic_mm_event_signin_frame(true, false);
+        let grey = synthetic_mm_event_signin_frame(false, false);
+        let lobby = synthetic_mm_lobby_frame(false);
+        //   gold popup --claim--> a clean-looking frame that hands over on the next capture -->
+        //   the popup is back, greyed --X--> lobby (where it stays).
+        // The middle state is transient: it is what the run sees right after the claim, and the
+        // next look must not trust it.
+        let driver = ScriptedMmDriver::new(vec![
+            gold.clone(),
+            lobby.clone(),
+            grey.clone(),
+            lobby.clone(),
+            lobby.clone(),
+        ])
+        .transient(1);
+
+        // The rule itself, on the very frames the run uses.
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        assert_eq!(
+            event_signin_next_action(&gold, &profile),
+            SigninAction::Claim
+        );
+        assert_eq!(
+            event_signin_next_action(&grey, &profile),
+            SigninAction::Close
+        );
+
         let res = run_mm_daily_harvest_with_driver(
             &driver,
             &live_params(vec!["gift_box_claim".into()]),
@@ -2913,21 +3279,17 @@ mod tests {
             |_, _| {},
         )
         .await
-        .expect("live run should claim the event sign-in and finish the gift box stage");
+        .expect("live run should claim the event sign-in, close it and finish the gift box stage");
         assert_eq!(res.initial_screen_state, "event_sign_in_modal");
         assert_eq!(res.completed_stages, 1);
         assert_eq!(res.diamond_guard_blocks, 0);
-        // First 領取 (bottom-right, ~1655,916), then the top-right X (~1800,87).
-        let (x0, y0) = tap_logical(&driver, 0);
-        assert!(
-            (x0 - 1655.0).abs() <= 15.0 && (y0 - 916.0).abs() <= 15.0,
-            "{x0},{y0}"
-        );
-        let (x1, y1) = tap_logical(&driver, 1);
-        assert!(
-            (x1 - 1800.0).abs() <= 15.0 && (y1 - 87.0).abs() <= 15.0,
-            "{x1},{y1}"
-        );
+        let taps = driver.taps();
+        // First the gold 領取 (bottom-right), then the top-right X — never a blind second 領取.
+        assert!(taps.len() >= 2, "{taps:?}");
+        assert!((taps[0].0 - 1655.0).abs() <= 15.0, "{:?}", taps[0]);
+        assert!((taps[0].1 - 916.0).abs() <= 15.0, "{:?}", taps[0]);
+        assert!((taps[1].0 - 1800.0).abs() <= 15.0, "{:?}", taps[1]);
+        assert!((taps[1].1 - 87.0).abs() <= 15.0, "{:?}", taps[1]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2936,18 +3298,15 @@ mod tests {
         let (ledger, dir) = temp_ledger("event-signin-gem");
         mark_calibrated(&ledger);
 
-        let driver = MockReplayDriver::from_frames(
-            "mock://mm-event-signin-gem",
-            "MM Event Sign-in Gem",
-            vec![
-                synthetic_mm_event_signin_frame(true, true),
-                synthetic_mm_lobby_frame(false),
-                synthetic_mm_lobby_frame(false),
-                synthetic_mm_lobby_frame(false),
-            ],
-            false,
-        )
-        .unwrap();
+        let priced = synthetic_mm_event_signin_frame(true, true);
+        let lobby = synthetic_mm_lobby_frame(false);
+        assert_eq!(
+            event_signin_next_action(&priced, &MmAnchorProfile::default_global_zh_tw()),
+            SigninAction::ClosePriced,
+            "a diamond inside the claim rect is a price, not a reward"
+        );
+        // Priced popup --X--> lobby, where it stays; the tap count never matters.
+        let driver = ScriptedMmDriver::new(vec![priced, lobby.clone(), lobby]);
         let res = run_mm_daily_harvest_with_driver(
             &driver,
             &live_params(vec!["gift_box_claim".into()]),
@@ -2960,10 +3319,12 @@ mod tests {
         assert_eq!(res.diamond_guard_blocks, 1);
         assert_eq!(res.completed_stages, 1);
         // The very first tap is the X, never the 領取.
-        let (x0, y0) = tap_logical(&driver, 0);
+        let taps = driver.taps();
+        assert!(!taps.is_empty(), "nothing was tapped");
         assert!(
-            (x0 - 1800.0).abs() <= 15.0 && (y0 - 87.0).abs() <= 15.0,
-            "{x0},{y0}"
+            (taps[0].0 - 1800.0).abs() <= 15.0 && (taps[0].1 - 87.0).abs() <= 15.0,
+            "{:?}",
+            taps[0]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3819,18 +4180,10 @@ mod tests {
         // top-right `modal_close` there; it must press the stone 「關閉」 at the bottom centre.
         let (ledger, dir) = temp_ledger("gift-preflight");
         mark_calibrated(&ledger);
-        let driver = MockReplayDriver::from_frames(
-            "mock://mm-gift-preflight",
-            "MM Gift Preflight",
-            vec![
-                synthetic_mm_gift_box_modal_frame(),
-                synthetic_mm_lobby_frame(false),
-                synthetic_mm_lobby_frame(false),
-                synthetic_mm_lobby_frame(false),
-            ],
-            false,
-        )
-        .unwrap();
+        let driver = ScriptedMmDriver::new(vec![
+            synthetic_mm_gift_box_modal_frame(),
+            synthetic_mm_lobby_frame(false),
+        ]);
         let res = run_mm_daily_harvest_with_driver(
             &driver,
             &live_params(vec!["gift_box_claim".into()]),
@@ -3841,7 +4194,9 @@ mod tests {
         .await
         .expect("preflight must clear the open gift box");
         assert_eq!(res.initial_screen_state, "gift_box_modal");
-        let (x0, y0) = tap_logical(&driver, 0);
+        let taps = driver.taps();
+        assert!(!taps.is_empty(), "nothing was tapped");
+        let (x0, y0) = taps[0];
         assert!(
             (x0 - 959.0).abs() <= 25.0 && (y0 - 960.0).abs() <= 25.0,
             "first tap must be the bottom 關閉, got ({x0},{y0})"
