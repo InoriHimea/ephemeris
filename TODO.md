@@ -369,6 +369,10 @@
   - 更严重的缺陷（代码核实）：收菜期间 `session.panic_stop_all`（F12 全局急停）排在收菜请求后面，且 `mm.daily_harvest` 传 `cancel_rx=None` —— MM 收菜**完全无法中止**。rc.58 修。
   - ③ ROI 根因：`inspect_mm_frame` 把 `ANCHOR_CATALOG` 全部 71 个锚点画到当前画面，与当前场景无关；大厅上因此出现大量无关框，并误报 `cave_skip` 红点。
   - 红点归因（本轮大厅实测）：`mm inspect` 只报 `nav_trials, nav_guild, lobby_friends, cave_skip`；精選組合、商城属付费红线按设计不点；公告、角色、召喚未自动化；試煉、公會、好友待逐个查。
+  - **rc.58 已发版（2026-12-23）**：commit `1ed370d`，tag `v1.0.0-rc.58`，PR #5；Linux Core / Windows main / Windows tag 三条 CI 全部 success，Release（pre-release）已发布。收菜请求脱离读循环、可被急停取消、实时帧推送、ROI 按当前场景绘制、客户端超时 45 分钟。细节见 `CHANGELOG.md`。
+  - 验证边界：仅单元测试与 `flutter analyze`；实时帧、收菜中急停、并发响应**未在实机端到端验证**。
+  - [ ] 本人实机验证：超时消失；收菜中 MM 页实时刷新并有点击标记；收菜中 F12 能停；ROI 框只含当前场景。
+  - [ ] 未修：公會討伐掃蕩缺一步导航（s7 跳过）；公告/角色/召喚红点未自动化，好友/試煉红点待查。
 
 - [ ] **MM-SCRIPT-01** **收菜步骤脚本化：把「做什么/点哪里」从程序核心里拆出去（2026-12-22，本人提出，设计中）**
   - 本人提问：这类流程是不是应该整理成脚本，而不是每次都更新整个程序；程序核心不应和动作的具体步骤绑定。
