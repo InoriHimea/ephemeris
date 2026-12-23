@@ -1737,9 +1737,6 @@ where
             "安全攔截：截取到的 MementoMori 畫面為黑屏，無法確認遊戲狀態；請確認遊戲停在首頁且未被重新開啟後重試（未執行任何點擊）"
         );
     }
-    // Reference frame for the tap-effect check: the last frame seen before the next tap. The stage
-    // loop captures a settled one before every stage, so nothing is carried in from here.
-    let mut tap_ref_norm: Option<RgbaFrame> = None;
     let mut failed_stage_streak = 0u32;
     let mut evidence_failures = 0usize;
     let mut skip_evidence = 0usize;
@@ -1930,6 +1927,9 @@ where
         }
 
         // Live guarded execution
+        // Reference frame for the tap-effect check: the last frame seen before the next tap. It is
+        // captured fresh at the start of every stage, so nothing carries over between stages.
+        let mut tap_ref_norm: Option<RgbaFrame>;
         // A startup popup can also appear between stages (rc.56: the event sign-in popup came back
         // over the adventure page and swallowed the next two stages). The frame the previous stage
         // left behind may be stale, so capture a settled one and judge it before the first tap.
