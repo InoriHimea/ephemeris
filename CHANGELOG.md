@@ -4,6 +4,22 @@
 
 ---
 
+## [v1.0.0-rc.61] - 2026-12-24
+
+### Added
+
+- **方案二（SocksDroid）全自動一鍵配置與 VPN 開關**：
+  - 支援雙路徑自動寫入 SocksDroid 的 `Ephemeris` 設定（`127.0.0.1:<宿主機端口>`、`DNS 8.8.8.8:53`、`Connect on Boot = true` 及分應用包名）：有 Root 時直接寫入 `profile.xml` 並預授 `ACTIVATE_VPN` 權限；無 Root 時透過 `uiautomator` + `adb input`（相容 MuMu 12 多屏視窗）自動填表並嘗試撥開 VPN 開關與確認授權視窗。
+  - 工具箱方案二卡片新增 3 檔分應用模式切換：**僅 MM + Google**（預設）、**繞過 FGO 國服**（Bypass Mode 排除 `com.bilibili.fgo` / `com.bilibili.fatego`）、**全模擬器**，以及「**自動開啟開關**」核取項。
+
+### Fixed
+
+- **MuMu 12 V5 Root 權限探測與執行引號修復**：
+  - 補強 `detect_adb_root_mode`：除 `id` 與多路徑 `su`（`/system/xbin/su`、`/system/bin/su`、`/sbin/su`、`/vendor/bin/su`、`/su/bin/su`、`/debug_ramdisk/su` 及 `-c` / `0 sh -c` / `root sh -c` / 管道回退）外，自動嘗試 `adb -s <serial> root` 並重連，解決 MuMu 12 V5 已在「開發者選項 → Root 權限」開啟卻仍提示找不到 Root 的問題。
+  - 統一 `run_adb_root_shell` 為單參數單引號轉義執行，並將 Root 探測提前到建立 `adb reverse` 之前，避免 `adb root` 重啟 `adbd` 沖掉反向隧道；失敗時於提示中輸出完整探測診斷細節。
+
+---
+
 ## [v1.0.0-rc.60] - 2026-12-23
 
 ### Added

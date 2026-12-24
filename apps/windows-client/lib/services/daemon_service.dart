@@ -2833,12 +2833,15 @@ class DaemonService extends ChangeNotifier {
     String? proxyHostPort,
     String? downloadProxyUrl,
     bool autoInstall = true,
+    String scope = 'mm_and_gms',
+    bool autoConfigure = true,
+    bool autoConnect = true,
   }) async {
     if (!connected) return null;
     final dev = deviceUri ?? selectedDeviceUri ?? 'mumu12://0';
     toolkitBusy = true;
     lastError = null;
-    statusMessage = '正在配置方案二（ADB 反向隧道 + 輕量代理 App）...';
+    statusMessage = '正在一鍵配置方案二（ADB 反向隧道 + SocksDroid 自動寫入並連線）...';
     notifyListeners();
     try {
       final raw = await _call(
@@ -2850,6 +2853,9 @@ class DaemonService extends ChangeNotifier {
           if (downloadProxyUrl != null && downloadProxyUrl.trim().isNotEmpty)
             'download_proxy_url': downloadProxyUrl.trim(),
           'auto_install': autoInstall,
+          'scope': scope,
+          'auto_configure': autoConfigure,
+          'auto_connect': autoConnect,
         },
         timeout: const Duration(minutes: 10),
       ) as Map<String, dynamic>;

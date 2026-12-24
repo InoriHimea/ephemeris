@@ -21,6 +21,8 @@ class _ToolkitPageState extends State<ToolkitPage> {
   final TextEditingController _localSingboxCtrl = TextEditingController();
   String _proxyMode = 'adb_reverse';
   String _hostProcessProto = 'auto';
+  String _vpnAppScope = 'mm_and_gms';
+  bool _vpnAppAutoConnect = true;
   String _rootTproxyScope = 'mm_and_gms';
   String _rootTproxyProto = 'auto';
   bool _rootTproxyHijackDns = true;
@@ -966,13 +968,14 @@ class _ToolkitPageState extends State<ToolkitPage> {
                         ),
                         const SizedBox(height: 6),
                         const Text(
-                          '完全不改宿主機網路，免開 Allow LAN。自動建立 ADB 反向隧道並安裝/拉起開源 SocksDroid（~790KB），在模擬器內走 Android VpnService（可分應用僅代理 MM+Google）。',
+                          '完全不改宿主機網路，免開 Allow LAN。自動建立 ADB 反向隧道、安裝 SocksDroid，並自動寫入 127.0.0.1:<端口> + DNS 8.8.8.8 + 分應用包名與開機自連（有 Root 秒寫配置，免 Root 自動填表），最後自動撥開 VPN 開關。',
                           style: TextStyle(fontSize: 11.5, color: Colors.black87),
                         ),
                         const SizedBox(height: 8),
                         Wrap(
                           spacing: 6,
                           runSpacing: 6,
+                          crossAxisAlignment: WrapCrossAlignment.center,
                           children: [
                             Chip(
                               visualDensity: VisualDensity.compact,
@@ -985,9 +988,44 @@ class _ToolkitPageState extends State<ToolkitPage> {
                                     ? 'SocksDroid：已安裝'
                                     : superProxyInstalled
                                         ? 'SuperProxy：已安裝'
-                                        : '輕量代理 App：點擊自動安裝',
+                                        : 'SocksDroid：點擊自動安裝',
                                 style: const TextStyle(fontSize: 11),
                               ),
+                            ),
+                            ChoiceChip(
+                              label: const Text('僅 MM + Google',
+                                  style: TextStyle(fontSize: 11)),
+                              selected: _vpnAppScope == 'mm_and_gms',
+                              onSelected: (v) {
+                                if (v) {
+                                  setState(() => _vpnAppScope = 'mm_and_gms');
+                                }
+                              },
+                            ),
+                            ChoiceChip(
+                              label: const Text('繞過 FGO 國服',
+                                  style: TextStyle(fontSize: 11)),
+                              selected: _vpnAppScope == 'bypass_cn',
+                              onSelected: (v) {
+                                if (v) {
+                                  setState(() => _vpnAppScope = 'bypass_cn');
+                                }
+                              },
+                            ),
+                            ChoiceChip(
+                              label: const Text('全模擬器',
+                                  style: TextStyle(fontSize: 11)),
+                              selected: _vpnAppScope == 'all',
+                              onSelected: (v) {
+                                if (v) setState(() => _vpnAppScope = 'all');
+                              },
+                            ),
+                            FilterChip(
+                              label: const Text('自動開啟開關',
+                                  style: TextStyle(fontSize: 11)),
+                              selected: _vpnAppAutoConnect,
+                              onSelected: (v) =>
+                                  setState(() => _vpnAppAutoConnect = v),
                             ),
                           ],
                         ),
@@ -1005,13 +1043,16 @@ class _ToolkitPageState extends State<ToolkitPage> {
                                         downloadProxyUrl:
                                             _downloadProxyCtrl.text,
                                         autoInstall: true,
+                                        scope: _vpnAppScope,
+                                        autoConfigure: true,
+                                        autoConnect: _vpnAppAutoConnect,
                                       ),
                               icon: const Icon(Icons.rocket_launch_outlined,
                                   size: 16),
                               label: Text(
                                 (socksDroidInstalled || superProxyInstalled)
-                                    ? '一鍵建隧道並拉起'
-                                    : '一鍵安裝並拉起 SocksDroid',
+                                    ? '一鍵自動配置並開啟 VPN'
+                                    : '一鍵安裝 + 自動配置並開啟',
                               ),
                             ),
                           ],

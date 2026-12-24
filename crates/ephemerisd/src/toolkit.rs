@@ -9,7 +9,9 @@
 
 use crate::runtime_log::{log_info, log_warn};
 use anyhow::{Context, Result};
-use core_hal::{resolve_device_adb_serial, run_adb_command, MuMu12Enumerator};
+use core_hal::{
+    parse_resumed_packages, resolve_device_adb_serial, run_adb_command, MuMu12Enumerator,
+};
 use core_ipc::{
     RpcNotification, ToolkitActionParams, ToolkitActionResult, ToolkitAppStatusDto,
     ToolkitDeviceParams, ToolkitEnvStatusResult, ToolkitHostProcessProxyParams,
@@ -54,6 +56,10 @@ const TPROXY_MM_GMS_PACKAGES: &[&str] = &[
     "com.qooapp.qoohelper",
     "com.apkpure.aegon",
 ];
+
+const SOCKSDROID_BYPASS_CN_PACKAGES: &[&str] = &["com.bilibili.fgo", "com.bilibili.fatego"];
+const SOCKSDROID_REMOTE_PREF_TMP: &str = "/data/local/tmp/ephemeris_socksdroid_profile.xml";
+const SOCKSDROID_REMOTE_APPLY_SH: &str = "/data/local/tmp/ephemeris_socksdroid_apply.sh";
 
 const DEFAULT_EMULATOR_PROCESSES: &[&str] = &[
     "MuMuVMMHeadless.exe",
@@ -967,9 +973,10 @@ pub async fn inspect_device_env(params: &ToolkitDeviceParams) -> Result<ToolkitE
     let detected_host_proxies = tokio::task::spawn_blocking(detect_host_proxies)
         .await
         .unwrap_or_default();
-    let root_mode = detect_adb_root_mode(&serial).await;
+    let allow_adb_root = active_adb_reverse_rules.is_empty();
+    let (root_mode, _root_diag) = detect_adb_root_mode_with_diag(&serial, allow_adb_root).await;
     let root_available = root_mode.is_some();
-    let (root_tproxy_active, root_tproxy_detail) = if let Some(mode) = root_mode {
+    let (root_tproxy_active, root_tproxy_detail) = if let Some(ref mode) = root_mode {
         query_root_tproxy_runtime(&serial, mode).await
     } else {
         (false, None)
@@ -2332,67 +2339,153 @@ pub async fn run_device_action(params: &ToolkitActionParams) -> Result<ToolkitAc
 // Non-TUN Alternative Proxy Solutions (Solutions 1 / 2 / 3)
 // ============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum AdbRootMode {
+    /// `adb shell id` already reports `uid=0` (directly or after `adb -s <serial> root`).
     DirectRoot,
-    SuDashC,
-    SuZeroSh,
+    /// `<su_bin> -c '<cmd>'` (single properly quoted shell command).
+    SuDashC(String),
+    /// `<su_bin> 0 sh -c '<cmd>'` (single properly quoted shell command).
+    SuZeroSh(String),
+    /// `<su_bin> root sh -c '<cmd>'` (single properly quoted shell command).
+    SuRootSh(String),
+    /// `printf '%s\n' '<cmd>' | <su_bin>` (piped stdin for custom `su` binaries that reject `-c`).
+    SuStdinPipe(String),
+}
+
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn format_adb_root_shell_cmd(mode: &AdbRootMode, shell_cmd: &str) -> String {
+    match mode {
+        AdbRootMode::DirectRoot => shell_cmd.to_owned(),
+        AdbRootMode::SuDashC(su) => format!("{su} -c {}", shell_single_quote(shell_cmd)),
+        AdbRootMode::SuZeroSh(su) => format!("{su} 0 sh -c {}", shell_single_quote(shell_cmd)),
+        AdbRootMode::SuRootSh(su) => format!("{su} root sh -c {}", shell_single_quote(shell_cmd)),
+        AdbRootMode::SuStdinPipe(su) => {
+            format!("printf '%s\\n' {} | {su}", shell_single_quote(shell_cmd))
+        }
+    }
 }
 
 async fn run_adb_root_shell(
     serial: &str,
-    mode: AdbRootMode,
+    mode: &AdbRootMode,
     shell_cmd: &str,
     timeout: Duration,
 ) -> Result<String> {
-    let out = match mode {
-        AdbRootMode::DirectRoot => {
-            run_adb_command(None, &["-s", serial, "shell", shell_cmd], timeout).await
-        }
-        AdbRootMode::SuDashC => {
-            run_adb_command(
-                None,
-                &["-s", serial, "shell", "su", "-c", shell_cmd],
-                timeout,
-            )
-            .await
-        }
-        AdbRootMode::SuZeroSh => {
-            run_adb_command(
-                None,
-                &["-s", serial, "shell", "su", "0", "sh", "-c", shell_cmd],
-                timeout,
-            )
-            .await
-        }
-    };
-    out.map_err(|e| anyhow::anyhow!("{e}"))
+    let wrapped = format_adb_root_shell_cmd(mode, shell_cmd);
+    run_adb_command(None, &["-s", serial, "shell", &wrapped], timeout)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
-async fn detect_adb_root_mode(serial: &str) -> Option<AdbRootMode> {
-    let timeout = Duration::from_secs(5);
+async fn detect_adb_root_mode_with_diag(
+    serial: &str,
+    allow_adb_root: bool,
+) -> (Option<AdbRootMode>, String) {
+    let timeout = Duration::from_secs(6);
+    let mut notes: Vec<String> = Vec::new();
+
+    // 1. Check if adbd shell is already running as uid=0(root).
     if let Ok(out) = run_adb_command(None, &["-s", serial, "shell", "id"], timeout).await {
-        if out.contains("uid=0(") {
-            return Some(AdbRootMode::DirectRoot);
+        let trimmed = out.trim();
+        if trimmed.contains("uid=0(") {
+            return (Some(AdbRootMode::DirectRoot), "direct uid=0".into());
+        }
+        if !trimmed.is_empty() {
+            notes.push(format!("id={trimmed}"));
         }
     }
-    if let Ok(out) =
-        run_adb_command(None, &["-s", serial, "shell", "su", "-c", "id"], timeout).await
-    {
-        if out.contains("uid=0(") {
-            return Some(AdbRootMode::SuDashC);
+
+    // 2. Discover candidate `su` binaries across standard & emulator-specific paths.
+    let find_su_cmd = "for p in su /system/xbin/su /system/bin/su /sbin/su /vendor/bin/su /su/bin/su /debug_ramdisk/su; do \
+        if command -v \"$p\" >/dev/null 2>&1 || [ -x \"$p\" ]; then echo \"$p\"; fi; \
+    done";
+    let su_out = run_adb_command(None, &["-s", serial, "shell", find_su_cmd], timeout)
+        .await
+        .unwrap_or_default();
+    let mut su_bins: Vec<String> = Vec::new();
+    for line in su_out.lines() {
+        let p = line.trim();
+        if !p.is_empty() && !su_bins.iter().any(|x| x == p) {
+            su_bins.push(p.to_owned());
         }
     }
-    if let Ok(out) = run_adb_command(None, &["-s", serial, "shell", "su", "0", "id"], timeout).await
-    {
-        if out.contains("uid=0(") {
-            return Some(AdbRootMode::SuZeroSh);
+    if su_bins.is_empty() {
+        notes.push("su_bins=none".into());
+    } else {
+        notes.push(format!("su_bins=[{}]", su_bins.join(",")));
+    }
+
+    // 3. Probe each discovered `su` binary across the 4 common invocation syntaxes.
+    for su in su_bins.iter().take(4) {
+        let candidates = [
+            AdbRootMode::SuDashC(su.clone()),
+            AdbRootMode::SuZeroSh(su.clone()),
+            AdbRootMode::SuRootSh(su.clone()),
+            AdbRootMode::SuStdinPipe(su.clone()),
+        ];
+        for mode in candidates {
+            match run_adb_root_shell(serial, &mode, "id", timeout).await {
+                Ok(out) if out.contains("uid=0(") => {
+                    return (Some(mode), format!("ok via {su}"));
+                }
+                Ok(out) => {
+                    let s = out.trim();
+                    if !s.is_empty() && notes.len() < 8 {
+                        notes.push(format!("{su} -> {s}"));
+                    }
+                }
+                Err(e) => {
+                    if notes.len() < 8 {
+                        notes.push(format!("{su} err={e}"));
+                    }
+                }
+            }
         }
     }
-    None
+
+    // 4. MuMu 12 V5/V6 (`开发者选项 → Root 权限 = 开`) often requires `adb -s <serial> root`
+    //    to switch adbd to uid=0 directly!
+    if allow_adb_root {
+        match run_adb_command(None, &["-s", serial, "root"], Duration::from_secs(8)).await {
+            Ok(root_out) => {
+                let r = root_out.trim().to_owned();
+                if !r.is_empty() {
+                    notes.push(format!("adb_root={r}"));
+                }
+                tokio::time::sleep(Duration::from_millis(900)).await;
+                if serial.contains(':') {
+                    let _ =
+                        run_adb_command(None, &["connect", serial], Duration::from_secs(6)).await;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                if let Ok(out) =
+                    run_adb_command(None, &["-s", serial, "shell", "id"], timeout).await
+                {
+                    if out.contains("uid=0(") {
+                        return (
+                            Some(AdbRootMode::DirectRoot),
+                            format!("ok via adb root ({r})"),
+                        );
+                    }
+                    if !out.trim().is_empty() {
+                        notes.push(format!("post_adb_root_id={}", out.trim()));
+                    }
+                }
+            }
+            Err(e) => {
+                notes.push(format!("adb_root_err={e}"));
+            }
+        }
+    }
+
+    (None, notes.join(" ; "))
 }
 
-async fn query_root_tproxy_runtime(serial: &str, mode: AdbRootMode) -> (bool, Option<String>) {
+async fn query_root_tproxy_runtime(serial: &str, mode: &AdbRootMode) -> (bool, Option<String>) {
     let probe = format!(
         "PID_OK=0; \
          if [ -f {SING_BOX_REMOTE_PID} ]; then \
@@ -2840,28 +2933,552 @@ async fn resolve_listening_host_proxy_port(explicit_proxy: Option<&str>) -> Resu
     Ok(host_port)
 }
 
-/// Solution 2: One-click non-root setup combining `adb reverse` + lightweight in-emulator
-/// VPN forwarding app (`SocksDroid` / `SuperProxy`), so Windows stays on System Proxy.
+pub fn normalize_socksdroid_scope(raw: Option<&str>) -> &'static str {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("all") => "all",
+        Some("bypass_cn") => "bypass_cn",
+        _ => "mm_and_gms",
+    }
+}
+
+/// Returns `(per_app, bypass_mode, app_list)` for a normalized SocksDroid scope.
+pub fn socksdroid_scope_spec(scope: &str) -> (bool, bool, Vec<&'static str>) {
+    match scope {
+        "all" => (false, false, Vec::new()),
+        "bypass_cn" => (true, true, SOCKSDROID_BYPASS_CN_PACKAGES.to_vec()),
+        _ => (true, false, TPROXY_MM_GMS_PACKAGES.to_vec()),
+    }
+}
+
+/// Renders an Android SharedPreferences `profile.xml` for `net.typeblog.socks` (`SocksDroid`)
+/// with a dedicated `"Ephemeris"` profile (`127.0.0.1:<host_port>`, TCP DNS `8.8.8.8:53`,
+/// `Connect on Boot = true`, and per-app package list per `scope`).
+pub fn render_socksdroid_profile_xml(host_port: u16, scope: &str) -> String {
+    let (per_app, bypass_mode, pkgs) = socksdroid_scope_spec(scope);
+    let app_list_escaped = escape_xml_text(&pkgs.join("\n"));
+    format!(
+        "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n\
+         <map>\n\
+             <string name=\"profile\">Ephemeris</string>\n\
+             <string name=\"last_profile\">Ephemeris</string>\n\
+             <string name=\"Ephemerisserver\">127.0.0.1</string>\n\
+             <int name=\"Ephemerisport\" value=\"{host_port}\" />\n\
+             <string name=\"Ephemerisroute\">all</string>\n\
+             <string name=\"Ephemerisdns\">8.8.8.8</string>\n\
+             <int name=\"Ephemerisdns_port\" value=\"53\" />\n\
+             <boolean name=\"Ephemerisperapp\" value=\"{per_app}\" />\n\
+             <boolean name=\"Ephemerisappbypass\" value=\"{bypass_mode}\" />\n\
+             <string name=\"Ephemerisapplist\">{app_list_escaped}</string>\n\
+             <boolean name=\"Ephemerisipv6\" value=\"false\" />\n\
+             <boolean name=\"Ephemerisudp\" value=\"false\" />\n\
+             <boolean name=\"Ephemerisauto\" value=\"true\" />\n\
+         </map>\n"
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiNode {
+    pub text: String,
+    pub resource_id: String,
+    pub class_name: String,
+    pub package: String,
+    pub checked: bool,
+    pub enabled: bool,
+    pub bounds: (i32, i32, i32, i32),
+}
+
+impl UiNode {
+    pub fn center(&self) -> (i32, i32) {
+        (
+            (self.bounds.0 + self.bounds.2) / 2,
+            (self.bounds.1 + self.bounds.3) / 2,
+        )
+    }
+}
+
+fn unescape_xml_attr(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#10;", "\n")
+}
+
+fn extract_xml_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let needle = format!("{attr_name}=\"");
+    let start = tag.find(&needle)? + needle.len();
+    let rest = &tag[start..];
+    let end = rest.find('"')?;
+    Some(unescape_xml_attr(&rest[..end]))
+}
+
+fn parse_ui_bounds(raw: &str) -> Option<(i32, i32, i32, i32)> {
+    // Format: "[x1,y1][x2,y2]"
+    let trimmed = raw.trim();
+    let mid = trimmed.find("][")?;
+    let first = trimmed.strip_prefix('[')?.get(..mid - 1)?;
+    let second = trimmed.get(mid + 2..)?.strip_suffix(']')?;
+    let (x1, y1) = first.split_once(',')?;
+    let (x2, y2) = second.split_once(',')?;
+    Some((
+        x1.trim().parse().ok()?,
+        y1.trim().parse().ok()?,
+        x2.trim().parse().ok()?,
+        y2.trim().parse().ok()?,
+    ))
+}
+
+/// Parses `<node ...>` elements from Android `uiautomator dump` XML output.
+pub fn parse_uiautomator_nodes(xml: &str) -> Vec<UiNode> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(pos) = rest.find("<node ") {
+        let after = &rest[pos + 6..];
+        let Some(end) = after.find('>') else {
+            break;
+        };
+        let tag = &after[..end];
+        if let Some(bounds) = extract_xml_attr(tag, "bounds").and_then(|b| parse_ui_bounds(&b)) {
+            out.push(UiNode {
+                text: extract_xml_attr(tag, "text").unwrap_or_default(),
+                resource_id: extract_xml_attr(tag, "resource-id").unwrap_or_default(),
+                class_name: extract_xml_attr(tag, "class").unwrap_or_default(),
+                package: extract_xml_attr(tag, "package").unwrap_or_default(),
+                checked: extract_xml_attr(tag, "checked").as_deref() == Some("true"),
+                enabled: extract_xml_attr(tag, "enabled").as_deref() != Some("false"),
+                bounds,
+            });
+        }
+        rest = &after[end + 1..];
+    }
+    out
+}
+
+/// Finds the `android.widget.CheckBox` aligned with a preference row titled `title`.
+pub fn find_checkbox_for_pref_title<'a>(nodes: &'a [UiNode], title: &str) -> Option<&'a UiNode> {
+    let label = nodes.iter().find(|n| n.text == title)?;
+    let label_cy = label.center().1;
+    nodes
+        .iter()
+        .filter(|n| {
+            n.class_name == "android.widget.CheckBox" && (n.center().1 - label_cy).abs() <= 90
+        })
+        .min_by_key(|n| (n.center().1 - label_cy).abs())
+}
+
+async fn resolve_package_display_id(serial: &str, pkg: &str) -> Option<i32> {
+    let dump = run_adb_command(
+        None,
+        &["-s", serial, "shell", "dumpsys", "activity", "activities"],
+        Duration::from_secs(6),
+    )
+    .await
+    .ok()?;
+    parse_resumed_packages(&dump)
+        .into_iter()
+        .find(|(_, p)| p == pkg)
+        .map(|(id, _)| id)
+}
+
+async fn adb_input_on_display(
+    serial: &str,
+    display_id: Option<i32>,
+    input_args: &[&str],
+) -> Result<String> {
+    let mut args: Vec<String> = vec!["-s".into(), serial.into(), "shell".into(), "input".into()];
+    if let Some(d) = display_id.filter(|&id| id > 0) {
+        args.push("-d".into());
+        args.push(d.to_string());
+    }
+    for a in input_args {
+        args.push((*a).to_owned());
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_adb_command(None, &arg_refs, Duration::from_secs(8))
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+async fn dump_ui_nodes(serial: &str) -> Result<Vec<UiNode>> {
+    let out = run_adb_command(
+        None,
+        &[
+            "-s",
+            serial,
+            "shell",
+            "uiautomator dump /sdcard/ephemeris_ui.xml >/dev/null 2>&1 && cat /sdcard/ephemeris_ui.xml && rm -f /sdcard/ephemeris_ui.xml",
+        ],
+        Duration::from_secs(12),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("uiautomator dump 失敗: {e}"))?;
+    let nodes = parse_uiautomator_nodes(&out);
+    if nodes.is_empty() {
+        anyhow::bail!("uiautomator dump 未回傳任何介面節點");
+    }
+    Ok(nodes)
+}
+
+async fn configure_socksdroid_via_root(
+    serial: &str,
+    root_mode: &AdbRootMode,
+    host_port: u16,
+    scope: &str,
+    data_root: &Path,
+) -> Result<()> {
+    let _ = run_adb_command(
+        None,
+        &[
+            "-s",
+            serial,
+            "shell",
+            "am",
+            "force-stop",
+            SOCKSDROID_PACKAGE,
+        ],
+        Duration::from_secs(8),
+    )
+    .await;
+
+    let tmp_dir = data_root.join("toolkit").join("tproxy_tmp");
+    std::fs::create_dir_all(&tmp_dir)?;
+    let xml = render_socksdroid_profile_xml(host_port, scope);
+    let xml_local = tmp_dir.join("ephemeris_socksdroid_profile.xml");
+    std::fs::write(&xml_local, xml.as_bytes())?;
+
+    let apply_script = format!(
+        "#!/system/bin/sh\nset -e\n\
+         PKG_DIR=/data/user/0/{SOCKSDROID_PACKAGE}\n\
+         if [ ! -d \"$PKG_DIR\" ]; then PKG_DIR=/data/data/{SOCKSDROID_PACKAGE}; fi\n\
+         UID_VAL=$(stat -c %u \"$PKG_DIR\" 2>/dev/null || true)\n\
+         mkdir -p \"$PKG_DIR/shared_prefs\"\n\
+         cp {SOCKSDROID_REMOTE_PREF_TMP} \"$PKG_DIR/shared_prefs/profile.xml\"\n\
+         if [ -n \"$UID_VAL\" ]; then\n\
+           chown \"$UID_VAL:$UID_VAL\" \"$PKG_DIR/shared_prefs\" \"$PKG_DIR/shared_prefs/profile.xml\"\n\
+         fi\n\
+         chmod 660 \"$PKG_DIR/shared_prefs/profile.xml\"\n\
+         restorecon \"$PKG_DIR/shared_prefs/profile.xml\" 2>/dev/null || true\n\
+         appops set {SOCKSDROID_PACKAGE} ACTIVATE_VPN allow 2>/dev/null || true\n\
+         echo EPH_SD_PREF_OK\n"
+    );
+    let sh_local = tmp_dir.join("ephemeris_socksdroid_apply.sh");
+    std::fs::write(&sh_local, apply_script.as_bytes())?;
+
+    let xml_s = xml_local.to_string_lossy().into_owned();
+    let sh_s = sh_local.to_string_lossy().into_owned();
+    run_adb_command(
+        None,
+        &["-s", serial, "push", &xml_s, SOCKSDROID_REMOTE_PREF_TMP],
+        Duration::from_secs(10),
+    )
+    .await
+    .context("推送 SocksDroid 設定檔失敗")?;
+    run_adb_command(
+        None,
+        &["-s", serial, "push", &sh_s, SOCKSDROID_REMOTE_APPLY_SH],
+        Duration::from_secs(10),
+    )
+    .await
+    .context("推送 SocksDroid 寫入腳本失敗")?;
+
+    let out = run_adb_root_shell(
+        serial,
+        root_mode,
+        &format!("sh {SOCKSDROID_REMOTE_APPLY_SH}"),
+        Duration::from_secs(12),
+    )
+    .await?;
+    if !out.contains("EPH_SD_PREF_OK") {
+        anyhow::bail!(
+            "寫入 SocksDroid SharedPreferences 未回報成功：{}",
+            out.trim()
+        );
+    }
+    Ok(())
+}
+
+async fn ui_edit_socksdroid_pref(
+    serial: &str,
+    display_id: Option<i32>,
+    title: &str,
+    lines: &[&str],
+) -> Result<()> {
+    let mut found_node = None;
+    for attempt in 0..4 {
+        let nodes = dump_ui_nodes(serial).await?;
+        if let Some(n) = nodes.into_iter().find(|n| n.text == title) {
+            found_node = Some(n);
+            break;
+        }
+        if attempt < 3 {
+            let _ = adb_input_on_display(
+                serial,
+                display_id,
+                &["swipe", "500", "820", "500", "220", "280"],
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+    }
+    let Some(target) = found_node else {
+        anyhow::bail!("在 SocksDroid 畫面找不到 `{title}` 選項");
+    };
+    let (cx, cy) = target.center();
+    adb_input_on_display(
+        serial,
+        display_id,
+        &["tap", &cx.to_string(), &cy.to_string()],
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(450)).await;
+
+    let dlg_nodes = dump_ui_nodes(serial).await?;
+    let Some(edit_node) = dlg_nodes
+        .iter()
+        .find(|n| n.resource_id == "android:id/edit" || n.class_name == "android.widget.EditText")
+    else {
+        anyhow::bail!("點擊 `{title}` 後未彈出輸入對話框");
+    };
+    let (ex, ey) = edit_node.center();
+    let _ = adb_input_on_display(
+        serial,
+        display_id,
+        &["tap", &ex.to_string(), &ey.to_string()],
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(180)).await;
+
+    // Select all (Ctrl+A) and delete; also handle older Android builds without keycombination
+    let _ = adb_input_on_display(serial, display_id, &["keycombination", "113", "29"]).await;
+    let _ = adb_input_on_display(serial, display_id, &["keyevent", "67"]).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    if let Ok(check_nodes) = dump_ui_nodes(serial).await {
+        if let Some(ed) = check_nodes.iter().find(|n| {
+            n.resource_id == "android:id/edit" || n.class_name == "android.widget.EditText"
+        }) {
+            let leftover_chars = ed.text.chars().count();
+            if leftover_chars > 0 && leftover_chars <= 220 {
+                let _ = adb_input_on_display(serial, display_id, &["keyevent", "123"]).await;
+                let dels = vec!["67"; leftover_chars.min(80)];
+                let mut args = vec!["keyevent"];
+                args.extend(dels);
+                let _ = adb_input_on_display(serial, display_id, &args).await;
+            }
+        }
+    }
+
+    for (idx, line) in lines.iter().enumerate() {
+        if !line.is_empty() {
+            adb_input_on_display(serial, display_id, &["text", line]).await?;
+        }
+        if idx + 1 < lines.len() {
+            adb_input_on_display(serial, display_id, &["keyevent", "66"]).await?;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let ok_nodes = dump_ui_nodes(serial).await?;
+    let Some(ok_btn) = ok_nodes
+        .iter()
+        .find(|n| n.resource_id == "android:id/button1")
+    else {
+        anyhow::bail!("找不到 `{title}` 對話框的確定按鈕");
+    };
+    let (ox, oy) = ok_btn.center();
+    adb_input_on_display(
+        serial,
+        display_id,
+        &["tap", &ox.to_string(), &oy.to_string()],
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    Ok(())
+}
+
+async fn ui_set_socksdroid_checkbox(
+    serial: &str,
+    display_id: Option<i32>,
+    title: &str,
+    want_checked: bool,
+) -> Result<()> {
+    for attempt in 0..4 {
+        let nodes = dump_ui_nodes(serial).await?;
+        if let Some(cb) = find_checkbox_for_pref_title(&nodes, title) {
+            if cb.checked != want_checked {
+                let (cx, cy) = cb.center();
+                adb_input_on_display(
+                    serial,
+                    display_id,
+                    &["tap", &cx.to_string(), &cy.to_string()],
+                )
+                .await?;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            return Ok(());
+        }
+        if attempt < 3 {
+            let _ = adb_input_on_display(
+                serial,
+                display_id,
+                &["swipe", "500", "820", "500", "220", "280"],
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+    }
+    anyhow::bail!("在 SocksDroid 畫面找不到 `{title}` 勾選框")
+}
+
+async fn configure_socksdroid_via_ui(serial: &str, host_port: u16, scope: &str) -> Result<()> {
+    let _ = run_adb_command(
+        None,
+        &[
+            "-s",
+            serial,
+            "shell",
+            "am",
+            "start",
+            "-n",
+            "net.typeblog.socks/.MainActivity",
+        ],
+        Duration::from_secs(10),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let display_id = resolve_package_display_id(serial, SOCKSDROID_PACKAGE).await;
+
+    // If VPN switch is currently ON, toggle it OFF so preference edits apply cleanly on reconnect
+    if let Ok(nodes) = dump_ui_nodes(serial).await {
+        if let Some(sw) = nodes
+            .iter()
+            .find(|n| n.resource_id == "net.typeblog.socks:id/switch_action_button")
+        {
+            if sw.checked {
+                let (sx, sy) = sw.center();
+                let _ = adb_input_on_display(
+                    serial,
+                    display_id,
+                    &["tap", &sx.to_string(), &sy.to_string()],
+                )
+                .await;
+                tokio::time::sleep(Duration::from_millis(800)).await;
+            }
+        }
+    }
+
+    // Ensure scrolled to top for Connection settings
+    let _ = adb_input_on_display(
+        serial,
+        display_id,
+        &["swipe", "500", "220", "500", "880", "250"],
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let port_str = host_port.to_string();
+    ui_edit_socksdroid_pref(serial, display_id, "Server IP", &["127.0.0.1"]).await?;
+    ui_edit_socksdroid_pref(serial, display_id, "Server Port", &[&port_str]).await?;
+
+    // Scroll to Advanced settings
+    let _ = adb_input_on_display(
+        serial,
+        display_id,
+        &["swipe", "500", "850", "500", "180", "300"],
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    let (per_app, bypass_mode, pkgs) = socksdroid_scope_spec(scope);
+    let _ = ui_set_socksdroid_checkbox(serial, display_id, "Connect on Boot", true).await;
+    ui_set_socksdroid_checkbox(serial, display_id, "Per-app Proxy", per_app).await?;
+    if per_app {
+        ui_set_socksdroid_checkbox(serial, display_id, "Bypass Mode", bypass_mode).await?;
+        ui_edit_socksdroid_pref(serial, display_id, "App List", &pkgs).await?;
+    }
+    Ok(())
+}
+
+async fn auto_toggle_socksdroid_vpn(serial: &str) -> bool {
+    let display_id = resolve_package_display_id(serial, SOCKSDROID_PACKAGE).await;
+    for _ in 0..6 {
+        if let Ok(nodes) = dump_ui_nodes(serial).await {
+            if let Some(sw) = nodes
+                .iter()
+                .find(|n| n.resource_id == "net.typeblog.socks:id/switch_action_button")
+            {
+                if sw.checked {
+                    return true;
+                }
+                if sw.enabled {
+                    let (sx, sy) = sw.center();
+                    let _ = adb_input_on_display(
+                        serial,
+                        display_id,
+                        &["tap", &sx.to_string(), &sy.to_string()],
+                    )
+                    .await;
+                    tokio::time::sleep(Duration::from_millis(950)).await;
+
+                    // Auto-confirm Android's system VPN consent dialog if shown
+                    if let Ok(consent_nodes) = dump_ui_nodes(serial).await {
+                        if let Some(ok_btn) = consent_nodes.iter().find(|n| {
+                            n.resource_id == "android:id/button1"
+                                && (n.package.contains("vpndialog") || n.package == "android")
+                        }) {
+                            let (ox, oy) = ok_btn.center();
+                            let _ = adb_input_on_display(
+                                serial,
+                                display_id,
+                                &["tap", &ox.to_string(), &oy.to_string()],
+                            )
+                            .await;
+                            tokio::time::sleep(Duration::from_millis(1000)).await;
+                        }
+                    }
+
+                    if let Ok(after_nodes) = dump_ui_nodes(serial).await {
+                        if after_nodes.iter().any(|n| {
+                            n.resource_id == "net.typeblog.socks:id/switch_action_button"
+                                && n.checked
+                        }) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    false
+}
+
+/// Solution 2: One-click setup combining `adb reverse` + lightweight in-emulator VPN app
+/// (`SocksDroid` / `SuperProxy`), with automatic SocksDroid profile configuration (Root fast-path
+/// or non-root UI automation) and automatic VPN switch toggle.
 pub async fn setup_vpn_app_proxy_with_progress(
     params: &ToolkitVpnAppProxyParams,
     data_root: &Path,
     events_tx: Option<&broadcast::Sender<RpcNotification>>,
 ) -> Result<ToolkitVpnAppProxyResult> {
+    let scope = normalize_socksdroid_scope(params.scope.as_deref()).to_owned();
     let mut reporter = ToolkitProgressReporter::new(
         events_tx,
-        "方案二：ADB 反向隧道 + 輕量透明代理 App",
+        "方案二：ADB 反向隧道 + SocksDroid 全自動配置",
         &params.device_uri,
         vec![
             ("connect", "連接與偵測代理"),
             ("reverse", "建立反向隧道"),
             ("app", "檢查/安裝代理工具"),
-            ("launch", "啟動並指引"),
+            ("configure", "自動寫入配置"),
+            ("launch", "啟動並開啟 VPN"),
         ],
     );
 
     reporter.stage(
         "connect",
-        0.10,
+        0.08,
         None,
         format!("正在連接 {} 並核對宿主機代理端口...", params.device_uri),
         None,
@@ -2884,9 +3501,16 @@ pub async fn setup_vpn_app_proxy_with_progress(
         }
     };
 
+    // Probe Root BEFORE establishing `adb reverse` so an `adb root` adbd restart cannot drop the tunnel.
+    let pre_root_mode = if params.auto_configure {
+        detect_adb_root_mode_with_diag(&serial, true).await.0
+    } else {
+        None
+    };
+
     reporter.stage(
         "reverse",
-        0.30,
+        0.22,
         None,
         format!("正在建立 ADB 反向隧道 tcp:{host_port} -> 宿主機 127.0.0.1:{host_port}..."),
         None,
@@ -2906,7 +3530,7 @@ pub async fn setup_vpn_app_proxy_with_progress(
 
     reporter.stage(
         "app",
-        0.50,
+        0.38,
         None,
         "正在檢查模擬器是否已安裝 SocksDroid / SuperProxy...",
         None,
@@ -2942,7 +3566,7 @@ pub async fn setup_vpn_app_proxy_with_progress(
             .or_else(|| Some(format!("http://127.0.0.1:{host_port}")));
         reporter.stage(
             "app",
-            0.58,
+            0.46,
             None,
             "模擬器尚未安裝輕量代理 App，正在自動下載並安裝開源 SocksDroid (~790KB)...",
             None,
@@ -2966,19 +3590,113 @@ pub async fn setup_vpn_app_proxy_with_progress(
         anyhow::bail!(msg);
     };
 
+    let mut configured = false;
+    let mut config_method = "manual".to_owned();
+    let mut config_note = String::new();
+
+    if app_pkg == SOCKSDROID_PACKAGE && params.auto_configure {
+        if let Some(ref mode) = pre_root_mode {
+            reporter.stage(
+                "configure",
+                0.68,
+                None,
+                format!("偵測到模擬器 Root 權限，正在直接寫入 SocksDroid 配置（127.0.0.1:{host_port}）..."),
+                None,
+            );
+            match configure_socksdroid_via_root(&serial, mode, host_port, &scope, data_root).await {
+                Ok(()) => {
+                    configured = true;
+                    config_method = "root_prefs".to_owned();
+                }
+                Err(e) => {
+                    log_warn(
+                        "toolkit",
+                        format!("Root 寫入 SocksDroid 失敗，回退 UI 自動填表：{e}"),
+                    );
+                }
+            }
+        }
+        if !configured {
+            reporter.stage(
+                "configure",
+                0.70,
+                None,
+                format!("正在透過無障礙 UI 自動填入 SocksDroid 設定（127.0.0.1:{host_port} + 分應用包名）..."),
+                None,
+            );
+            match configure_socksdroid_via_ui(&serial, host_port, &scope).await {
+                Ok(()) => {
+                    configured = true;
+                    config_method = "ui_auto".to_owned();
+                }
+                Err(e) => {
+                    log_warn("toolkit", format!("SocksDroid UI 自動填表未完成：{e}"));
+                    config_note = format!("（自動填表未完整：{e}，請手動核對 Server IP=127.0.0.1 / Port={host_port}）");
+                }
+            }
+        }
+    }
+
     reporter.stage(
         "launch",
         0.88,
         None,
-        format!("正在拉起 {app_name} ({app_pkg})..."),
+        format!("正在啟動 {app_name} 並嘗試開啟 VPN 開關..."),
         None,
     );
-    let _ = launch_package_by_monkey(&serial, &app_pkg).await;
+    if app_pkg == SOCKSDROID_PACKAGE {
+        let _ = run_adb_command(
+            None,
+            &[
+                "-s",
+                &serial,
+                "shell",
+                "am",
+                "start",
+                "-n",
+                "net.typeblog.socks/.MainActivity",
+            ],
+            Duration::from_secs(10),
+        )
+        .await;
+    } else {
+        let _ = launch_package_by_monkey(&serial, &app_pkg).await;
+    }
 
-    let msg = format!(
-        "方案二已就緒！已建立 ADB 反向隧道 127.0.0.1:{host_port} 並拉起 {app_name}{}。請在 {app_name} 填入 Server IP = 127.0.0.1、Port = {host_port}（建議開啟 Per-App Proxy 僅勾選 MementoMori 與 Google Play），點開開關並確認一次 VPN 授權即可，宿主機完全無需開 TUN！",
-        if installed_now { "（本次已自動安裝）" } else { "" }
-    );
+    let mut vpn_connected = false;
+    if app_pkg == SOCKSDROID_PACKAGE && params.auto_connect {
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        vpn_connected = auto_toggle_socksdroid_vpn(&serial).await;
+    }
+
+    let scope_label = match scope.as_str() {
+        "all" => "全模擬器流量",
+        "bypass_cn" => "全模擬器（繞過 FGO 國服）",
+        _ => "僅代理 MM + Google/市場",
+    };
+
+    let msg = if configured && vpn_connected {
+        format!(
+            "方案二已全自動配置並開啟 VPN！已透過{}寫入 127.0.0.1:{host_port}（DNS 8.8.8.8:53 · {scope_label} · 開機自動連線）並已撥開開關{}，現在可直接登入 MementoMori！",
+            if config_method == "root_prefs" {
+                " Root 快速寫入"
+            } else {
+                "免 Root 自動填表"
+            },
+            if installed_now { "（本次已自動安裝 SocksDroid）" } else { "" }
+        )
+    } else if configured {
+        format!(
+            "方案二已完成一鍵配置！已寫入 127.0.0.1:{host_port}（DNS 8.8.8.8:53 · {scope_label}）並拉起 {app_name}{}。請在模擬器點一下右上角開關（首次需確認一次系統 VPN 授權）即可登入 MementoMori！",
+            if installed_now { "（本次已自動安裝）" } else { "" }
+        )
+    } else {
+        format!(
+            "已建立 ADB 反向隧道 127.0.0.1:{host_port} 並拉起 {app_name}{}{}。請於 {app_name} 確認 Server IP = 127.0.0.1、Port = {host_port} 後點開開關即可。",
+            if installed_now { "（本次已自動安裝）" } else { "" },
+            config_note
+        )
+    };
     reporter.done(&msg);
     log_info("toolkit", &msg);
 
@@ -2991,6 +3709,10 @@ pub async fn setup_vpn_app_proxy_with_progress(
         installed_now,
         reverse_port: host_port,
         server_address: "127.0.0.1".into(),
+        configured,
+        config_method,
+        vpn_connected,
+        scope,
         message: msg,
     })
 }
@@ -3487,7 +4209,7 @@ pub async fn manage_root_tproxy_with_progress(
     .map(|s| s.trim().to_owned())
     .unwrap_or_else(|_| "unknown".into());
 
-    let root_mode = detect_adb_root_mode(&serial).await;
+    let (root_mode, root_diag) = detect_adb_root_mode_with_diag(&serial, true).await;
     let scope = match params
         .scope
         .as_deref()
@@ -3499,7 +4221,7 @@ pub async fn manage_root_tproxy_with_progress(
     };
 
     if action == "status" {
-        let Some(mode) = root_mode else {
+        let Some(ref mode) = root_mode else {
             return Ok(ToolkitRootTproxyResult {
                 ok: true,
                 active: false,
@@ -3512,7 +4234,9 @@ pub async fn manage_root_tproxy_with_progress(
                 scope,
                 hijack_dns: params.hijack_dns,
                 matched_uids: Vec::new(),
-                message: "未偵測到模擬器 Root 權限（請於 MuMu 12「設定 → 其他 → 開啟 Root 權限」並重啟模擬器）。".into(),
+                message: format!(
+                    "未偵測到模擬器 Root 權限（探測細節：{root_diag}）。若已在 MuMu 12「開發者選項 → Root 權限」開啟，請確認模擬器畫面是否彈出 Root 授權確認視窗並點允許，或重啟模擬器後重試。"
+                ),
             });
         };
         let (active, detail) = query_root_tproxy_runtime(&serial, mode).await;
@@ -3528,13 +4252,14 @@ pub async fn manage_root_tproxy_with_progress(
             scope,
             hijack_dns: params.hijack_dns,
             matched_uids: Vec::new(),
-            message: detail.unwrap_or_else(|| "Root 權限已就緒，目前透明代理未啟用。".into()),
+            message: detail
+                .unwrap_or_else(|| format!("Root 權限已就緒（{root_diag}），目前透明代理未啟用。")),
         });
     }
 
-    let Some(mode) = root_mode else {
+    let Some(ref mode) = root_mode else {
         anyhow::bail!(
-            "未偵測到模擬器 Root 權限：請先在 MuMu 12 右上角「設定 → 其他 → 開啟 Root 權限」並重啟模擬器後重試；若不想開 Root，可直接使用免 Root 的方案一（Proxifier/Netch）或方案二（SocksDroid）。"
+            "未偵測到模擬器 Root 權限（探測細節：{root_diag}）。若已在 MuMu 12「開發者選項 → Root 權限」開啟，請查看模擬器畫面是否彈出 Root 授權確認視窗並點允許，或重啟模擬器後重試；也可直接使用已驗證可行的方案二（SocksDroid 一鍵自動配置）。"
         );
     };
 
@@ -4245,5 +4970,68 @@ package:com.bilibili.fgo uid:10188
         assert!(extract_singbox_binary_from_targz(&bad_tgz, &bad_out).is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn renders_socksdroid_profile_xml_and_parses_uiautomator_nodes() {
+        let xml_mm = render_socksdroid_profile_xml(2080, "mm_and_gms");
+        assert!(xml_mm.contains(r#"<string name="profile">Ephemeris</string>"#));
+        assert!(xml_mm.contains(r#"<string name="last_profile">Ephemeris</string>"#));
+        assert!(xml_mm.contains(r#"<string name="Ephemerisserver">127.0.0.1</string>"#));
+        assert!(xml_mm.contains(r#"<int name="Ephemerisport" value="2080" />"#));
+        assert!(xml_mm.contains(r#"<boolean name="Ephemerisperapp" value="true" />"#));
+        assert!(xml_mm.contains(r#"<boolean name="Ephemerisappbypass" value="false" />"#));
+        assert!(xml_mm.contains("jp.boi.mementomori.android"));
+        assert!(xml_mm.contains(r#"<boolean name="Ephemerisauto" value="true" />"#));
+
+        let xml_bypass = render_socksdroid_profile_xml(7897, "bypass_cn");
+        assert!(xml_bypass.contains(r#"<boolean name="Ephemerisperapp" value="true" />"#));
+        assert!(xml_bypass.contains(r#"<boolean name="Ephemerisappbypass" value="true" />"#));
+        assert!(xml_bypass.contains("com.bilibili.fgo"));
+
+        let xml_all = render_socksdroid_profile_xml(7897, "all");
+        assert!(xml_all.contains(r#"<boolean name="Ephemerisperapp" value="false" />"#));
+
+        let ui_dump = r#"
+<hierarchy rotation="0">
+  <node text="" resource-id="net.typeblog.socks:id/switch_action_button" class="android.widget.Switch" package="net.typeblog.socks" checked="false" enabled="true" bounds="[1750,30][1860,96]" />
+  <node text="Per-app Proxy" resource-id="android:id/title" class="android.widget.TextView" package="net.typeblog.socks" checked="false" enabled="true" bounds="[48,540][360,590]" />
+  <node text="" resource-id="android:id/checkbox" class="android.widget.CheckBox" package="net.typeblog.socks" checked="true" enabled="true" bounds="[1800,530][1872,602]" />
+  <node text="Bypass Mode" resource-id="android:id/title" class="android.widget.TextView" package="net.typeblog.socks" checked="false" enabled="true" bounds="[48,710][360,760]" />
+  <node text="" resource-id="android:id/checkbox" class="android.widget.CheckBox" package="net.typeblog.socks" checked="false" enabled="true" bounds="[1800,700][1872,772]" />
+</hierarchy>
+"#;
+        let nodes = parse_uiautomator_nodes(ui_dump);
+        assert_eq!(nodes.len(), 5);
+        assert_eq!(nodes[0].center(), (1805, 63));
+        let cb_perapp = find_checkbox_for_pref_title(&nodes, "Per-app Proxy").unwrap();
+        assert!(cb_perapp.checked);
+        assert_eq!(cb_perapp.center(), (1836, 566));
+        let cb_bypass = find_checkbox_for_pref_title(&nodes, "Bypass Mode").unwrap();
+        assert!(!cb_bypass.checked);
+        assert_eq!(cb_bypass.center(), (1836, 736));
+    }
+
+    #[test]
+    fn formats_quoted_root_shell_commands_across_all_su_variants() {
+        assert_eq!(
+            format_adb_root_shell_cmd(&AdbRootMode::DirectRoot, "sh /data/local/tmp/up.sh"),
+            "sh /data/local/tmp/up.sh"
+        );
+        assert_eq!(
+            format_adb_root_shell_cmd(
+                &AdbRootMode::SuDashC("/system/xbin/su".into()),
+                "sh /data/local/tmp/up.sh"
+            ),
+            "/system/xbin/su -c 'sh /data/local/tmp/up.sh'"
+        );
+        assert_eq!(
+            format_adb_root_shell_cmd(&AdbRootMode::SuZeroSh("su".into()), "echo 'hi'"),
+            "su 0 sh -c 'echo '\\''hi'\\'''"
+        );
+        assert_eq!(
+            format_adb_root_shell_cmd(&AdbRootMode::SuStdinPipe("su".into()), "id"),
+            "printf '%s\\n' 'id' | su"
+        );
     }
 }

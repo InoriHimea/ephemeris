@@ -1852,6 +1852,10 @@ class ToolkitVpnAppProxyResultModel {
   final bool installedNow;
   final int reversePort;
   final String serverAddress;
+  final bool configured;
+  final String configMethod;
+  final bool vpnConnected;
+  final String scope;
   final String message;
 
   const ToolkitVpnAppProxyResultModel({
@@ -1863,6 +1867,10 @@ class ToolkitVpnAppProxyResultModel {
     required this.installedNow,
     required this.reversePort,
     required this.serverAddress,
+    this.configured = false,
+    this.configMethod = '',
+    this.vpnConnected = false,
+    this.scope = 'mm_and_gms',
     required this.message,
   });
 
@@ -1876,6 +1884,10 @@ class ToolkitVpnAppProxyResultModel {
       installedNow: (j['installed_now'] as bool?) ?? false,
       reversePort: (j['reverse_port'] as num?)?.toInt() ?? 0,
       serverAddress: (j['server_address'] as String?) ?? '127.0.0.1',
+      configured: (j['configured'] as bool?) ?? false,
+      configMethod: (j['config_method'] as String?) ?? '',
+      vpnConnected: (j['vpn_connected'] as bool?) ?? false,
+      scope: (j['scope'] as String?) ?? 'mm_and_gms',
       message: (j['message'] as String?) ?? '',
     );
   }

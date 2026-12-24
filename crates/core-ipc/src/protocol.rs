@@ -1938,6 +1938,17 @@ pub struct ToolkitVpnAppProxyParams {
     /// Automatically download & install `SocksDroid` if no lightweight proxy app is installed yet.
     #[serde(default = "default_true")]
     pub auto_install: bool,
+    /// Proxy scope for SocksDroid: `"mm_and_gms"` (default, proxy only MementoMori + Google/Stores),
+    /// `"bypass_cn"` (proxy all apps except FGO CN), or `"all"` (proxy entire emulator).
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// Automatically write SocksDroid Server IP, Port, DNS, Connect on Boot, and Per-app list
+    /// (via Root SharedPreferences fast-path if available, or non-root UI automation fallback).
+    #[serde(default = "default_true")]
+    pub auto_configure: bool,
+    /// Automatically toggle the SocksDroid VPN switch ON and confirm the Android VPN dialog.
+    #[serde(default = "default_true")]
+    pub auto_connect: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1950,6 +1961,14 @@ pub struct ToolkitVpnAppProxyResult {
     pub installed_now: bool,
     pub reverse_port: u16,
     pub server_address: String,
+    #[serde(default)]
+    pub configured: bool,
+    #[serde(default)]
+    pub config_method: String,
+    #[serde(default)]
+    pub vpn_connected: bool,
+    #[serde(default)]
+    pub scope: String,
     pub message: String,
 }
 
