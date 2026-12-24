@@ -1791,58 +1791,6 @@ class ToolkitProgressModel {
   }
 }
 
-class ToolkitHostProcessProxyResultModel {
-  final bool ok;
-  final String tool;
-  final String profilePath;
-  final String proxyHost;
-  final int proxyPort;
-  final String proxyProtocol;
-  final String? installedExecutable;
-  final String? copiedToAppDir;
-  final bool launched;
-  final String officialDownloadUrl;
-  final List<String> processes;
-  final String profilePreview;
-  final String message;
-
-  const ToolkitHostProcessProxyResultModel({
-    required this.ok,
-    required this.tool,
-    required this.profilePath,
-    required this.proxyHost,
-    required this.proxyPort,
-    required this.proxyProtocol,
-    required this.installedExecutable,
-    required this.copiedToAppDir,
-    required this.launched,
-    required this.officialDownloadUrl,
-    required this.processes,
-    required this.profilePreview,
-    required this.message,
-  });
-
-  factory ToolkitHostProcessProxyResultModel.fromJson(Map<String, dynamic> j) {
-    return ToolkitHostProcessProxyResultModel(
-      ok: (j['ok'] as bool?) ?? false,
-      tool: (j['tool'] as String?) ?? '',
-      profilePath: (j['profile_path'] as String?) ?? '',
-      proxyHost: (j['proxy_host'] as String?) ?? '127.0.0.1',
-      proxyPort: (j['proxy_port'] as num?)?.toInt() ?? 7897,
-      proxyProtocol: (j['proxy_protocol'] as String?) ?? 'socks5',
-      installedExecutable: j['installed_executable'] as String?,
-      copiedToAppDir: j['copied_to_app_dir'] as String?,
-      launched: (j['launched'] as bool?) ?? false,
-      officialDownloadUrl: (j['official_download_url'] as String?) ?? '',
-      processes: (j['processes'] as List<dynamic>? ?? const [])
-          .map((e) => e.toString())
-          .toList(),
-      profilePreview: (j['profile_preview'] as String?) ?? '',
-      message: (j['message'] as String?) ?? '',
-    );
-  }
-}
-
 class ToolkitVpnAppProxyResultModel {
   final bool ok;
   final String deviceUri;

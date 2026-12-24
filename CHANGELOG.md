@@ -4,6 +4,23 @@
 
 ---
 
+## [v1.0.0-rc.62] - 2026-12-24
+
+### Added
+
+- **工具箱免宿主機 TUN 代理支援非本機 / 局域網代理位址**：方案一（MuMu Root 透明代理）與方案二（SocksDroid）現在均支援填入非本機代理（例如 `192.168.51.160:37905`）：自動驗證 TCP 連通性並跳過 `adb reverse` 改走模擬器直連，且在 `EPHEMERIS_TPROXY` 鏈頂部自動補入 `-d <代理IP>/32 -j RETURN` 防環路規則。
+
+### Fixed
+
+- **首次 `adb root` 後建立 ADB 反向隧道失敗**：`adb root` 重啟 `adbd` 後改為輪詢重連至 `uid=0` 穩定在線，並為 `adb reverse` 增加最多 4 次自動重連重試。
+- **MuMu 12 V5 多屏下 SocksDroid 未自動開啟 VPN**：有 Root 權限時改為直接啟動 `net.typeblog.socks/.SocksVpnService`（含 `BootReceiver` 兜底）並透過 `26.26.26.1` 網卡驗證隧道生效，不再受限於主屏 `uiautomator` 抓不到獨立屏視窗的問題；免 Root 路徑改以 `--display 0` 啟動再自動撥開開關。
+
+### Removed
+
+- **精簡掉實機表現不佳的宿主機進程代理（Proxifier / Netch）**：實測 Proxifier 不管 UDP 導致 MM `203`、Netch 實機易出現 `代碼 3` 且需額外安裝驅動；工具箱介面現精簡為已實機驗證穩定的 **方案一（推薦：MuMu Root 一鍵透明代理）** 與 **方案二（免 Root 通用：SocksDroid 一鍵全自動代理）**。
+
+---
+
 ## [v1.0.0-rc.61] - 2026-12-24
 
 ### Added

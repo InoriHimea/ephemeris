@@ -41,7 +41,7 @@ use crate::session::{SessionError, SessionManager};
 use crate::toolkit::{
     inspect_device_env, install_package_with_progress, install_preset_with_progress,
     list_toolkit_presets, manage_root_tproxy_with_progress, run_device_action, set_device_proxy,
-    setup_host_process_proxy, setup_vpn_app_proxy_with_progress, test_device_proxy,
+    setup_vpn_app_proxy_with_progress, test_device_proxy,
 };
 use core_hal::{
     adb_connect_wireless, adb_disconnect_wireless, adb_enable_tcpip, adb_kill_server,
@@ -67,9 +67,9 @@ use core_ipc::{
     ProcessListResult, ProcessStopAllParams, ProcessStopAllResult, RpcNotification, RpcRequest,
     RpcResponse, ScriptIdParams, ScriptRunParams, ScriptSaveParams, ScriptValidateParams,
     SessionIdParams, SessionStartParams, SessionState, SessionSummary, ToolkitActionParams,
-    ToolkitDeviceParams, ToolkitHostProcessProxyParams, ToolkitInstallPackageParams,
-    ToolkitInstallPresetParams, ToolkitProxyParams, ToolkitRootTproxyParams,
-    ToolkitVpnAppProxyParams, VisionInspectParams, PROTOCOL_VERSION,
+    ToolkitDeviceParams, ToolkitInstallPackageParams, ToolkitInstallPresetParams,
+    ToolkitProxyParams, ToolkitRootTproxyParams, ToolkitVpnAppProxyParams, VisionInspectParams,
+    PROTOCOL_VERSION,
 };
 use core_ledger::{
     now_epoch_ms, AccountProfile, ActionPolicy, AuditEventType, CronSchedule, LedgerStore,
@@ -1989,21 +1989,6 @@ async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse 
             },
             Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
         },
-        "toolkit.setup_host_process_proxy" => {
-            match serde_json::from_value::<ToolkitHostProcessProxyParams>(req.params) {
-                Ok(p) => match setup_host_process_proxy(&p, state.ledger.data_root()).await {
-                    Ok(res) => {
-                        RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
-                    }
-                    Err(err) => {
-                        RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
-                    }
-                },
-                Err(err) => {
-                    RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None)
-                }
-            }
-        }
         "toolkit.setup_vpn_app_proxy" => {
             match serde_json::from_value::<ToolkitVpnAppProxyParams>(req.params) {
                 Ok(p) => match setup_vpn_app_proxy_with_progress(

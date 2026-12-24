@@ -9,16 +9,14 @@
 
 use crate::runtime_log::{log_info, log_warn};
 use anyhow::{Context, Result};
-use core_hal::{
-    parse_resumed_packages, resolve_device_adb_serial, run_adb_command, MuMu12Enumerator,
-};
+use core_hal::{parse_resumed_packages, resolve_device_adb_serial, run_adb_command};
 use core_ipc::{
     RpcNotification, ToolkitActionParams, ToolkitActionResult, ToolkitAppStatusDto,
-    ToolkitDeviceParams, ToolkitEnvStatusResult, ToolkitHostProcessProxyParams,
-    ToolkitHostProcessProxyResult, ToolkitHostProxyCandidateDto, ToolkitInstallPackageParams,
-    ToolkitInstallPresetParams, ToolkitInstallResult, ToolkitPresetDto, ToolkitProgressEvent,
-    ToolkitProxyParams, ToolkitProxyTestResult, ToolkitRootTproxyParams, ToolkitRootTproxyResult,
-    ToolkitStageStepDto, ToolkitVpnAppProxyParams, ToolkitVpnAppProxyResult,
+    ToolkitDeviceParams, ToolkitEnvStatusResult, ToolkitHostProxyCandidateDto,
+    ToolkitInstallPackageParams, ToolkitInstallPresetParams, ToolkitInstallResult,
+    ToolkitPresetDto, ToolkitProgressEvent, ToolkitProxyParams, ToolkitProxyTestResult,
+    ToolkitRootTproxyParams, ToolkitRootTproxyResult, ToolkitStageStepDto,
+    ToolkitVpnAppProxyParams, ToolkitVpnAppProxyResult,
 };
 use core_ledger::now_epoch_ms;
 use flate2::read::GzDecoder;
@@ -60,21 +58,6 @@ const TPROXY_MM_GMS_PACKAGES: &[&str] = &[
 const SOCKSDROID_BYPASS_CN_PACKAGES: &[&str] = &["com.bilibili.fgo", "com.bilibili.fatego"];
 const SOCKSDROID_REMOTE_PREF_TMP: &str = "/data/local/tmp/ephemeris_socksdroid_profile.xml";
 const SOCKSDROID_REMOTE_APPLY_SH: &str = "/data/local/tmp/ephemeris_socksdroid_apply.sh";
-
-const DEFAULT_EMULATOR_PROCESSES: &[&str] = &[
-    "MuMuVMMHeadless.exe",
-    "MuMuNxDevice.exe",
-    "MuMuNxMain.exe",
-    "MuMuPlayer.exe",
-    "MuMuManager.exe",
-    "NemuHeadless.exe",
-    "NemuPlayer.exe",
-    "NemuService.exe",
-    "Ld9BoxHeadless.exe",
-    "dnplayer.exe",
-    "HD-Player.exe",
-    "BstkSVC.exe",
-];
 
 /// Emits real-time `event.toolkit_progress` notifications over the daemon broadcast channel.
 pub struct ToolkitProgressReporter<'a> {
@@ -2448,7 +2431,7 @@ async fn detect_adb_root_mode_with_diag(
     }
 
     // 4. MuMu 12 V5/V6 (`开发者选项 → Root 权限 = 开`) often requires `adb -s <serial> root`
-    //    to switch adbd to uid=0 directly!
+    //    to switch adbd to uid=0 directly! Wait & poll reconnect because adbd takes 1-3s to restart.
     if allow_adb_root {
         match run_adb_command(None, &["-s", serial, "root"], Duration::from_secs(8)).await {
             Ok(root_out) => {
@@ -2456,24 +2439,35 @@ async fn detect_adb_root_mode_with_diag(
                 if !r.is_empty() {
                     notes.push(format!("adb_root={r}"));
                 }
-                tokio::time::sleep(Duration::from_millis(900)).await;
-                if serial.contains(':') {
-                    let _ =
-                        run_adb_command(None, &["connect", serial], Duration::from_secs(6)).await;
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                let mut last_id = String::new();
+                for attempt in 0..10 {
+                    tokio::time::sleep(Duration::from_millis(if attempt == 0 { 800 } else { 600 }))
+                        .await;
+                    if serial.contains(':') {
+                        let _ = run_adb_command(None, &["connect", serial], Duration::from_secs(6))
+                            .await;
+                    }
+                    if let Ok(out) =
+                        run_adb_command(None, &["-s", serial, "shell", "id"], timeout).await
+                    {
+                        let trimmed = out.trim();
+                        if trimmed.contains("uid=0(") {
+                            return (
+                                Some(AdbRootMode::DirectRoot),
+                                format!("ok via adb root ({r})"),
+                            );
+                        }
+                        if !trimmed.is_empty() {
+                            last_id = trimmed.to_owned();
+                            // If adbd explicitly responded as non-root after restart, no need to keep polling
+                            if attempt >= 2 {
+                                break;
+                            }
+                        }
+                    }
                 }
-                if let Ok(out) =
-                    run_adb_command(None, &["-s", serial, "shell", "id"], timeout).await
-                {
-                    if out.contains("uid=0(") {
-                        return (
-                            Some(AdbRootMode::DirectRoot),
-                            format!("ok via adb root ({r})"),
-                        );
-                    }
-                    if !out.trim().is_empty() {
-                        notes.push(format!("post_adb_root_id={}", out.trim()));
-                    }
+                if !last_id.is_empty() {
+                    notes.push(format!("post_adb_root_id={last_id}"));
                 }
             }
             Err(e) => {
@@ -2549,388 +2543,71 @@ fn resolve_proxy_protocol(
     }
 }
 
-fn build_emulator_process_list(extra: &[String]) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for raw in DEFAULT_EMULATOR_PROCESSES
-        .iter()
-        .map(|s| (*s).to_owned())
-        .chain(extra.iter().cloned())
-    {
-        let cleaned = raw.trim();
-        if cleaned.is_empty()
-            || cleaned
-                .chars()
-                .any(|c| matches!(c, ';' | '<' | '>' | '&' | '\r' | '\n' | '"'))
-        {
-            continue;
-        }
-        let key = cleaned.to_ascii_lowercase();
-        if seen.insert(key) {
-            out.push(cleaned.to_owned());
-        }
-    }
-    out
-}
-
-/// Renders a valid Proxifier v4 `.ppx` XML profile that routes ONLY emulator processes
-/// through the local proxy while keeping all other Windows traffic `Direct` (no global TUN).
-pub fn render_proxifier_profile_xml(
-    host: &str,
-    port: u16,
-    protocol: &str,
-    processes: &[String],
-) -> String {
-    let proxy_type = if protocol.eq_ignore_ascii_case("http") {
-        "HTTPS"
-    } else {
-        "SOCKS5"
+fn is_tcp_endpoint_reachable(host: &str, port: u16) -> bool {
+    use std::net::ToSocketAddrs;
+    let Ok(addrs) = (host, port).to_socket_addrs() else {
+        return false;
     };
-    let apps = processes.join("; ");
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<ProxifierProfile version="102" platform="Windows" product_id="0" product_minver="400">
-    <Options>
-        <Resolve>
-            <AutoModeDetection enabled="true" />
-            <ViaProxy enabled="true" />
-            <ExclusionList OnlyFromListMode="false">%ComputerName%; localhost; *.local</ExclusionList>
-            <DnsUdpMode>0</DnsUdpMode>
-        </Resolve>
-        <Encryption mode="basic" />
-        <HttpProxiesSupport enabled="true" />
-        <HandleDirectConnections enabled="false" />
-        <ConnectionLoopDetection enabled="true" />
-        <ProcessServices enabled="false" />
-        <ProcessOtherUsers enabled="false" />
-    </Options>
-    <ProxyList>
-        <Proxy id="100" type="{proxy_type}">
-            <Address>{}</Address>
-            <Port>{port}</Port>
-            <Options>0</Options>
-        </Proxy>
-    </ProxyList>
-    <ChainList />
-    <RuleList>
-        <Rule enabled="true">
-            <Name>Localhost</Name>
-            <Targets>localhost; 127.0.0.1; ::1; %ComputerName%</Targets>
-            <Action type="Direct" />
-        </Rule>
-        <Rule enabled="true">
-            <Name>Ephemeris Emulators (MuMu / LDPlayer / BlueStacks)</Name>
-            <Applications>{}</Applications>
-            <Action type="Proxy">100</Action>
-        </Rule>
-        <Rule enabled="true">
-            <Name>Default</Name>
-            <Action type="Direct" />
-        </Rule>
-    </RuleList>
-</ProxifierProfile>
-"#,
-        escape_xml_text(host),
-        escape_xml_text(&apps),
-    )
+    let timeout = Duration::from_secs(2);
+    for addr in addrs.take(4) {
+        if TcpStream::connect_timeout(&addr, timeout).is_ok() {
+            return true;
+        }
+    }
+    false
 }
 
-/// Renders a Netch Process Mode `.txt` rule file (mode type `0`) matching MuMu 12 and
-/// other Android emulator executables without creating a global Windows TUN interface.
-pub fn render_netch_process_mode_txt(
-    processes: &[String],
-    mumu_install_dir: Option<&Path>,
-) -> String {
-    let mut lines = vec!["# Ephemeris MuMu 12 (Process Mode), 0, 0, 0, 0, 0, 0, 0".to_owned()];
-    for proc_name in processes {
-        lines.push(proc_name.clone());
-    }
-    if let Some(dir) = mumu_install_dir {
-        let dir_str = dir.to_string_lossy();
-        if !dir_str.is_empty() {
-            let escaped = dir_str.replace('\\', r"\\");
-            lines.push(format!("^{escaped}.*\\.exe$"));
-        }
-    }
-    lines.push(String::new());
-    lines.join("\n")
-}
-
-fn detect_host_process_proxy_exe(tool: &str) -> Option<PathBuf> {
-    #[allow(unused_mut)]
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if tool == "proxifier" {
-        for key in ["EPHEMERIS_PROXIFIER_PATH", "PROXIFIER_PATH"] {
-            if let Ok(v) = std::env::var(key) {
-                let p = PathBuf::from(v.trim());
-                if p.is_file() {
-                    return Some(p);
-                }
-            }
-        }
-        #[cfg(windows)]
-        {
-            for root in [
-                r"C:\Program Files (x86)\Proxifier",
-                r"C:\Program Files\Proxifier",
-                r"D:\Program Files (x86)\Proxifier",
-                r"D:\Program Files\Proxifier",
-            ] {
-                candidates.push(PathBuf::from(root).join("Proxifier.exe"));
-            }
-            if let Ok(local) = std::env::var("LOCALAPPDATA") {
-                candidates.push(
-                    PathBuf::from(&local)
-                        .join("Proxifier")
-                        .join("Proxifier.exe"),
-                );
-            }
-            for reg_key in [
-                r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Proxifier_is1",
-                r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Proxifier_is1",
-                r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Proxifier_is1",
-            ] {
-                if let Ok(out) = std::process::Command::new("reg")
-                    .args(["query", reg_key, "/v", "InstallLocation"])
-                    .output()
-                {
-                    if out.status.success() {
-                        let s = String::from_utf8_lossy(&out.stdout);
-                        for line in s.lines() {
-                            if let Some((_, val)) = line.split_once("REG_SZ") {
-                                let dir = val.trim().trim_matches('"');
-                                if !dir.is_empty() {
-                                    candidates.push(PathBuf::from(dir).join("Proxifier.exe"));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    } else if tool == "netch" {
-        for key in ["EPHEMERIS_NETCH_PATH", "NETCH_PATH"] {
-            if let Ok(v) = std::env::var(key) {
-                let p = PathBuf::from(v.trim());
-                if p.is_file() {
-                    return Some(p);
-                }
-                if p.is_dir() && p.join("Netch.exe").is_file() {
-                    return Some(p.join("Netch.exe"));
-                }
-            }
-        }
-        #[cfg(windows)]
-        {
-            for root in [
-                r"C:\Netch",
-                r"D:\Netch",
-                r"C:\Program Files\Netch",
-                r"D:\Program Files\Netch",
-                r"C:\Tools\Netch",
-                r"D:\Tools\Netch",
-            ] {
-                candidates.push(PathBuf::from(root).join("Netch.exe"));
-            }
-            if let Ok(profile) = std::env::var("USERPROFILE") {
-                candidates.push(
-                    PathBuf::from(&profile)
-                        .join("Desktop")
-                        .join("Netch")
-                        .join("Netch.exe"),
-                );
-                candidates.push(
-                    PathBuf::from(&profile)
-                        .join("Downloads")
-                        .join("Netch")
-                        .join("Netch.exe"),
-                );
-            }
-            if let Ok(local) = std::env::var("LOCALAPPDATA") {
-                candidates.push(PathBuf::from(&local).join("Netch").join("Netch.exe"));
-            }
-        }
-    }
-
-    candidates.into_iter().find(|p| p.is_file())
-}
-
-/// Solution 1: Generates a ready-to-import Windows process-level proxy profile for
-/// **Proxifier** (`.ppx`) or **Netch** (Process Mode `.txt`), routing ONLY MuMu/emulator
-/// executables through the host local proxy without enabling Windows global TUN.
-pub async fn setup_host_process_proxy(
-    params: &ToolkitHostProcessProxyParams,
-    data_root: &Path,
-) -> Result<ToolkitHostProcessProxyResult> {
-    let tool = params.tool.trim().to_ascii_lowercase();
-    if tool != "proxifier" && tool != "netch" {
-        anyhow::bail!(
-            "不支援的宿主機進程代理工具 `{}`（僅支援 `proxifier` 或 `netch`）",
-            params.tool
-        );
-    }
-
-    let raw_proxy = params.proxy_host_port.as_deref().unwrap_or("").trim();
-    let (proxy_host, proxy_port) = if !raw_proxy.is_empty() {
-        let (h_opt, p) = parse_proxy_host_or_port(raw_proxy)?;
-        (h_opt.unwrap_or_else(|| "127.0.0.1".to_owned()), p)
-    } else {
-        let detected = tokio::task::spawn_blocking(detect_host_proxies)
-            .await
-            .unwrap_or_default();
-        if let Some(first) = detected.first() {
-            let host = first
-                .host_port
-                .rsplit_once(':')
-                .map(|(h, _)| h.to_owned())
-                .unwrap_or_else(|| "127.0.0.1".to_owned());
-            (host, first.port)
-        } else {
-            ("127.0.0.1".to_owned(), 7897)
-        }
-    };
-
-    let proxy_protocol =
-        resolve_proxy_protocol(params.proxy_protocol.as_deref(), proxy_port, "socks5").to_owned();
-    let processes = build_emulator_process_list(&params.extra_processes);
-
-    let profiles_dir = data_root.join("toolkit").join("profiles");
-    std::fs::create_dir_all(&profiles_dir)
-        .with_context(|| format!("建立配置輸出目錄失敗: {}", profiles_dir.display()))?;
-
-    let (profile_path, content, official_download_url) = if tool == "proxifier" {
-        let path = profiles_dir.join("ephemeris_mumu_proxifier.ppx");
-        let xml =
-            render_proxifier_profile_xml(&proxy_host, proxy_port, &proxy_protocol, &processes);
-        (path, xml, "https://www.proxifier.com/download/".to_owned())
-    } else {
-        let mumu_dir = MuMu12Enumerator::resolve_install_dir();
-        let path = profiles_dir.join("ephemeris_mumu_netch_mode.txt");
-        let txt = render_netch_process_mode_txt(&processes, mumu_dir.as_deref());
-        (
-            path,
-            txt,
-            "https://github.com/netchx/netch/releases".to_owned(),
-        )
-    };
-
-    std::fs::write(&profile_path, content.as_bytes())
-        .with_context(|| format!("寫入設定檔失敗: {}", profile_path.display()))?;
-
-    let installed_exe = tokio::task::spawn_blocking({
-        let tool = tool.clone();
-        move || detect_host_process_proxy_exe(&tool)
-    })
-    .await
-    .unwrap_or(None);
-
-    let mut copied_to_app_dir: Option<String> = None;
-    if tool == "netch" {
-        if let Some(exe) = &installed_exe {
-            if let Some(parent) = exe.parent() {
-                let mode_dir = parent.join("mode");
-                if std::fs::create_dir_all(&mode_dir).is_ok() {
-                    let target = mode_dir.join("Ephemeris_MuMu12.txt");
-                    if std::fs::write(&target, content.as_bytes()).is_ok() {
-                        copied_to_app_dir = Some(target.to_string_lossy().into_owned());
-                    }
-                }
-            }
-        }
-    }
-
-    #[allow(unused_mut)]
-    let mut launched = false;
-    #[cfg(windows)]
-    if params.launch_app {
-        if let Some(exe) = &installed_exe {
-            let mut cmd = std::process::Command::new(exe);
-            if tool == "proxifier" {
-                cmd.arg(&profile_path);
-            } else if let Some(parent) = exe.parent() {
-                cmd.current_dir(parent);
-            }
-            if cmd.spawn().is_ok() {
-                launched = true;
-            }
-        } else {
-            let _ = std::process::Command::new("explorer.exe")
-                .arg(format!("/select,{}", profile_path.display()))
-                .spawn();
-        }
-    }
-
-    let profile_path_str = profile_path.to_string_lossy().into_owned();
-    let message = match (tool.as_str(), installed_exe.as_ref(), launched) {
-        ("proxifier", Some(exe), true) => format!(
-            "已生成 Proxifier 專用配置 ({profile_path_str}) 並自動喚起 {} 匯入！僅 MuMu/模擬器進程走 {proxy_protocol}://{proxy_host}:{proxy_port}，其餘 Windows 流量直連（免開 TUN）。",
-            exe.display()
-        ),
-        ("proxifier", Some(_), false) => format!(
-            "已生成 Proxifier 專用配置：{profile_path_str}（代理 {proxy_protocol}://{proxy_host}:{proxy_port}，Default=Direct）。雙擊該 .ppx 或在 Proxifier → File → Import Profile 即可生效。"
-        ),
-        ("proxifier", None, _) => format!(
-            "已生成 Proxifier 專用配置：{profile_path_str}（代理 {proxy_protocol}://{proxy_host}:{proxy_port}，僅劫持 MuMu/模擬器進程）。本機尚未偵測到 Proxifier，安裝後雙擊該 .ppx 即可一鍵匯入生效。"
-        ),
-        ("netch", Some(exe), true) => format!(
-            "已生成 Netch 進程模式規則{}並已啟動 {}！請在 Netch 中新增本地 Socks5 伺服器 {proxy_host}:{proxy_port}，模式選「Ephemeris MuMu 12 (Process Mode)」點「啟動」即可。",
-            copied_to_app_dir
-                .as_ref()
-                .map(|p| format!("並自動寫入 {p} "))
-                .unwrap_or_else(|| format!(" ({profile_path_str}) ")),
-            exe.display()
-        ),
-        ("netch", _, _) => format!(
-            "已生成 Netch 進程模式規則：{profile_path_str}。將此檔案放入 Netch 目錄的 `mode/` 資料夾，在 Netch 新增本機 Socks5（{proxy_host}:{proxy_port}）並選用該模式點「啟動」即可，無需開啟 Windows TUN。"
-        ),
-        _ => unreachable!(),
-    };
-
-    log_info("toolkit", &message);
-    Ok(ToolkitHostProcessProxyResult {
-        ok: true,
-        tool,
-        profile_path: profile_path_str,
-        proxy_host,
-        proxy_port,
-        proxy_protocol,
-        installed_executable: installed_exe.map(|p| p.to_string_lossy().into_owned()),
-        copied_to_app_dir,
-        launched,
-        official_download_url,
-        processes,
-        profile_preview: content,
-        message,
-    })
-}
-
-async fn resolve_listening_host_proxy_port(explicit_proxy: Option<&str>) -> Result<u16> {
+/// Resolves a proxy address for Solutions 2 & 3 into `(server_host, port, use_adb_reverse)`.
+///
+/// - Empty / bare port (`2080`) / loopback (`127.0.0.1:2080`): uses `127.0.0.1:<port>` via `adb reverse`.
+/// - Non-loopback LAN or remote address (`192.168.51.160:37905`): verifies TCP reachability and
+///   skips `adb reverse` so the emulator connects directly to that upstream proxy.
+async fn resolve_proxy_endpoint(explicit_proxy: Option<&str>) -> Result<(String, u16, bool)> {
     let raw = explicit_proxy.unwrap_or("").trim();
-    let host_port = if !raw.is_empty() {
-        parse_proxy_host_or_port(raw)?.1
-    } else {
-        let detected = tokio::task::spawn_blocking(detect_host_proxies)
+    if !raw.is_empty() {
+        let (host_opt, port) = parse_proxy_host_or_port(raw)?;
+        if let Some(host) = host_opt.filter(|h| !is_loopback_host(h)) {
+            let host_check = host.clone();
+            let reachable =
+                tokio::task::spawn_blocking(move || is_tcp_endpoint_reachable(&host_check, port))
+                    .await
+                    .unwrap_or(false);
+            if !reachable {
+                anyhow::bail!(
+                    "無法連通非本機代理 {host}:{port}，請確認該機器代理已啟動、開啟局域網允許連線 (Allow LAN) 且防火牆已放行端口 {port}"
+                );
+            }
+            return Ok((host, port, false));
+        }
+        let listening = tokio::task::spawn_blocking(move || is_local_tcp_port_listening(port))
             .await
-            .unwrap_or_default();
-        detected
-            .first()
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "未能自動偵測到宿主機本地代理監聽端口，請先啟動 Clash / Mihomo / v2rayN 等代理程式，或手動填入端口號（如 7897 / 7890 / 10808）"
-                )
-            })?
-            .port
-    };
+            .unwrap_or(false);
+        if !listening {
+            anyhow::bail!(
+                "宿主機 127.0.0.1:{port} 未偵測到監聽，請確認代理軟體已啟動且代理端口為 {port}"
+            );
+        }
+        return Ok(("127.0.0.1".to_owned(), port, true));
+    }
 
-    let listening = tokio::task::spawn_blocking(move || is_local_tcp_port_listening(host_port))
+    let detected = tokio::task::spawn_blocking(detect_host_proxies)
+        .await
+        .unwrap_or_default();
+    let first = detected.first().ok_or_else(|| {
+        anyhow::anyhow!(
+            "未能自動偵測到宿主機本地代理監聽端口，請先啟動代理程式，或手動填入本機端口（如 2080 / 7897）或局域網代理（如 192.168.51.160:37905）"
+        )
+    })?;
+    let port = first.port;
+    let listening = tokio::task::spawn_blocking(move || is_local_tcp_port_listening(port))
         .await
         .unwrap_or(false);
     if !listening {
         anyhow::bail!(
-            "宿主機 127.0.0.1:{host_port} 未偵測到監聽，請確認代理軟體已啟動且代理端口為 {host_port}"
+            "宿主機 127.0.0.1:{port} 未偵測到監聽，請確認代理軟體已啟動且代理端口為 {port}"
         );
     }
-    Ok(host_port)
+    Ok(("127.0.0.1".to_owned(), port, true))
 }
 
 pub fn normalize_socksdroid_scope(raw: Option<&str>) -> &'static str {
@@ -2951,17 +2628,18 @@ pub fn socksdroid_scope_spec(scope: &str) -> (bool, bool, Vec<&'static str>) {
 }
 
 /// Renders an Android SharedPreferences `profile.xml` for `net.typeblog.socks` (`SocksDroid`)
-/// with a dedicated `"Ephemeris"` profile (`127.0.0.1:<host_port>`, TCP DNS `8.8.8.8:53`,
+/// with a dedicated `"Ephemeris"` profile (`<server_host>:<host_port>`, TCP DNS `8.8.8.8:53`,
 /// `Connect on Boot = true`, and per-app package list per `scope`).
-pub fn render_socksdroid_profile_xml(host_port: u16, scope: &str) -> String {
+pub fn render_socksdroid_profile_xml(server_host: &str, host_port: u16, scope: &str) -> String {
     let (per_app, bypass_mode, pkgs) = socksdroid_scope_spec(scope);
+    let server_escaped = escape_xml_text(server_host);
     let app_list_escaped = escape_xml_text(&pkgs.join("\n"));
     format!(
         "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n\
          <map>\n\
              <string name=\"profile\">Ephemeris</string>\n\
              <string name=\"last_profile\">Ephemeris</string>\n\
-             <string name=\"Ephemerisserver\">127.0.0.1</string>\n\
+             <string name=\"Ephemerisserver\">{server_escaped}</string>\n\
              <int name=\"Ephemerisport\" value=\"{host_port}\" />\n\
              <string name=\"Ephemerisroute\">all</string>\n\
              <string name=\"Ephemerisdns\">8.8.8.8</string>\n\
@@ -3123,6 +2801,7 @@ async fn dump_ui_nodes(serial: &str) -> Result<Vec<UiNode>> {
 async fn configure_socksdroid_via_root(
     serial: &str,
     root_mode: &AdbRootMode,
+    server_host: &str,
     host_port: u16,
     scope: &str,
     data_root: &Path,
@@ -3143,7 +2822,7 @@ async fn configure_socksdroid_via_root(
 
     let tmp_dir = data_root.join("toolkit").join("tproxy_tmp");
     std::fs::create_dir_all(&tmp_dir)?;
-    let xml = render_socksdroid_profile_xml(host_port, scope);
+    let xml = render_socksdroid_profile_xml(server_host, host_port, scope);
     let xml_local = tmp_dir.join("ephemeris_socksdroid_profile.xml");
     std::fs::write(&xml_local, xml.as_bytes())?;
 
@@ -3331,7 +3010,12 @@ async fn ui_set_socksdroid_checkbox(
     anyhow::bail!("在 SocksDroid 畫面找不到 `{title}` 勾選框")
 }
 
-async fn configure_socksdroid_via_ui(serial: &str, host_port: u16, scope: &str) -> Result<()> {
+async fn configure_socksdroid_via_ui(
+    serial: &str,
+    server_host: &str,
+    host_port: u16,
+    scope: &str,
+) -> Result<()> {
     let _ = run_adb_command(
         None,
         &[
@@ -3378,7 +3062,7 @@ async fn configure_socksdroid_via_ui(serial: &str, host_port: u16, scope: &str) 
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     let port_str = host_port.to_string();
-    ui_edit_socksdroid_pref(serial, display_id, "Server IP", &["127.0.0.1"]).await?;
+    ui_edit_socksdroid_pref(serial, display_id, "Server IP", &[server_host]).await?;
     ui_edit_socksdroid_pref(serial, display_id, "Server Port", &[&port_str]).await?;
 
     // Scroll to Advanced settings
@@ -3454,6 +3138,109 @@ async fn auto_toggle_socksdroid_vpn(serial: &str) -> bool {
     false
 }
 
+async fn establish_adb_reverse_with_retry(serial: &str, host_port: u16) -> Result<()> {
+    let tcp_spec = format!("tcp:{host_port}");
+    let mut last_err = String::new();
+    for attempt in 0..4 {
+        if attempt > 0 {
+            if serial.contains(':') {
+                let _ = run_adb_command(None, &["connect", serial], Duration::from_secs(6)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(700)).await;
+        }
+        match run_adb_command(
+            None,
+            &["-s", serial, "reverse", &tcp_spec, &tcp_spec],
+            Duration::from_secs(10),
+        )
+        .await
+        {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                last_err = e.to_string();
+            }
+        }
+    }
+    anyhow::bail!("建立 adb reverse {tcp_spec} 失敗（已重試 4 次）：{last_err}")
+}
+
+/// Builds the Android `am start-foreground-service` shell command to launch `SocksVpnService`
+/// directly with `Ephemeris` profile extras (no UI tapping or multi-display dependency).
+pub fn build_socksdroid_start_service_cmd(
+    server_host: &str,
+    host_port: u16,
+    scope: &str,
+) -> String {
+    let (per_app, bypass_mode, pkgs) = socksdroid_scope_spec(scope);
+    let mut extra = format!(
+        "-n net.typeblog.socks/.SocksVpnService \
+         --es SOCKSNAME Ephemeris \
+         --es SOCKSSERV {server_host} \
+         --ei SOCKSPORT {host_port} \
+         --es SOCKSROUTE all \
+         --es SOCKSDNS 8.8.8.8 \
+         --ei SOCKSDNSPORT 53 \
+         --ez SOCKSPERAPP {per_app} \
+         --ez SOCKSIPV6 false"
+    );
+    if per_app {
+        extra.push_str(&format!(" --ez SOCKSAPPBYPASS {bypass_mode}"));
+        if !pkgs.is_empty() {
+            extra.push_str(&format!(" --esa SOCKSAPPLIST {}", pkgs.join(",")));
+        }
+    }
+    format!("am start-foreground-service {extra} || am startservice {extra}")
+}
+
+async fn is_socksdroid_vpn_tunnel_up(serial: &str) -> bool {
+    // SocksDroid's `SocksVpnService.configure()` always assigns `26.26.26.1/24` to its tun interface.
+    run_adb_command(
+        None,
+        &[
+            "-s",
+            serial,
+            "shell",
+            "ip addr show 2>/dev/null | grep -q '26\\.26\\.26\\.1' && echo EPH_SD_TUN_UP || echo EPH_SD_TUN_DOWN",
+        ],
+        Duration::from_secs(6),
+    )
+    .await
+    .map(|o| o.contains("EPH_SD_TUN_UP"))
+    .unwrap_or(false)
+}
+
+async fn start_socksdroid_vpn_via_root(
+    serial: &str,
+    root_mode: &AdbRootMode,
+    server_host: &str,
+    host_port: u16,
+    scope: &str,
+) -> bool {
+    let start_cmd = build_socksdroid_start_service_cmd(server_host, host_port, scope);
+    let _ = run_adb_root_shell(serial, root_mode, &start_cmd, Duration::from_secs(10)).await;
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if is_socksdroid_vpn_tunnel_up(serial).await {
+            return true;
+        }
+    }
+    // Backup: trigger BootReceiver directly (starts VPN via ProfileManager.getDefault())
+    let _ = run_adb_root_shell(
+        serial,
+        root_mode,
+        "am broadcast -a android.intent.action.BOOT_COMPLETED -n net.typeblog.socks/.BootReceiver",
+        Duration::from_secs(8),
+    )
+    .await;
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if is_socksdroid_vpn_tunnel_up(serial).await {
+            return true;
+        }
+    }
+    false
+}
+
 /// Solution 2: One-click setup combining `adb reverse` + lightweight in-emulator VPN app
 /// (`SocksDroid` / `SuperProxy`), with automatic SocksDroid profile configuration (Root fast-path
 /// or non-root UI automation) and automatic VPN switch toggle.
@@ -3465,7 +3252,7 @@ pub async fn setup_vpn_app_proxy_with_progress(
     let scope = normalize_socksdroid_scope(params.scope.as_deref()).to_owned();
     let mut reporter = ToolkitProgressReporter::new(
         events_tx,
-        "方案二：ADB 反向隧道 + SocksDroid 全自動配置",
+        "方案二：SocksDroid 全自動透明代理",
         &params.device_uri,
         vec![
             ("connect", "連接與偵測代理"),
@@ -3492,14 +3279,14 @@ pub async fn setup_vpn_app_proxy_with_progress(
         }
     };
 
-    let host_port = match resolve_listening_host_proxy_port(params.proxy_host_port.as_deref()).await
-    {
-        Ok(p) => p,
-        Err(e) => {
-            reporter.failed(e.to_string());
-            return Err(e);
-        }
-    };
+    let (server_host, host_port, use_adb_reverse) =
+        match resolve_proxy_endpoint(params.proxy_host_port.as_deref()).await {
+            Ok(ep) => ep,
+            Err(e) => {
+                reporter.failed(e.to_string());
+                return Err(e);
+            }
+        };
 
     // Probe Root BEFORE establishing `adb reverse` so an `adb root` adbd restart cannot drop the tunnel.
     let pre_root_mode = if params.auto_configure {
@@ -3508,24 +3295,27 @@ pub async fn setup_vpn_app_proxy_with_progress(
         None
     };
 
-    reporter.stage(
-        "reverse",
-        0.22,
-        None,
-        format!("正在建立 ADB 反向隧道 tcp:{host_port} -> 宿主機 127.0.0.1:{host_port}..."),
-        None,
-    );
-    let tcp_spec = format!("tcp:{host_port}");
-    if let Err(e) = run_adb_command(
-        None,
-        &["-s", &serial, "reverse", &tcp_spec, &tcp_spec],
-        Duration::from_secs(10),
-    )
-    .await
-    {
-        let msg = format!("建立 adb reverse {tcp_spec} 失敗：{e}");
-        reporter.failed(&msg);
-        anyhow::bail!(msg);
+    if use_adb_reverse {
+        reporter.stage(
+            "reverse",
+            0.22,
+            None,
+            format!("正在建立 ADB 反向隧道 tcp:{host_port} -> 宿主機 127.0.0.1:{host_port}..."),
+            None,
+        );
+        if let Err(e) = establish_adb_reverse_with_retry(&serial, host_port).await {
+            let msg = e.to_string();
+            reporter.failed(&msg);
+            anyhow::bail!(msg);
+        }
+    } else {
+        reporter.stage(
+            "reverse",
+            0.22,
+            None,
+            format!("已偵測非本機代理 {server_host}:{host_port}，跳過 ADB 反向隧道改走直連..."),
+            None,
+        );
     }
 
     reporter.stage(
@@ -3563,7 +3353,7 @@ pub async fn setup_vpn_app_proxy_with_progress(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
-            .or_else(|| Some(format!("http://127.0.0.1:{host_port}")));
+            .or_else(|| Some(format!("socks5h://{server_host}:{host_port}")));
         reporter.stage(
             "app",
             0.46,
@@ -3600,10 +3390,19 @@ pub async fn setup_vpn_app_proxy_with_progress(
                 "configure",
                 0.68,
                 None,
-                format!("偵測到模擬器 Root 權限，正在直接寫入 SocksDroid 配置（127.0.0.1:{host_port}）..."),
+                format!("偵測到模擬器 Root 權限，正在直接寫入 SocksDroid 配置（{server_host}:{host_port}）..."),
                 None,
             );
-            match configure_socksdroid_via_root(&serial, mode, host_port, &scope, data_root).await {
+            match configure_socksdroid_via_root(
+                &serial,
+                mode,
+                &server_host,
+                host_port,
+                &scope,
+                data_root,
+            )
+            .await
+            {
                 Ok(()) => {
                     configured = true;
                     config_method = "root_prefs".to_owned();
@@ -3621,17 +3420,17 @@ pub async fn setup_vpn_app_proxy_with_progress(
                 "configure",
                 0.70,
                 None,
-                format!("正在透過無障礙 UI 自動填入 SocksDroid 設定（127.0.0.1:{host_port} + 分應用包名）..."),
+                format!("正在透過無障礙 UI 自動填入 SocksDroid 設定（{server_host}:{host_port} + 分應用包名）..."),
                 None,
             );
-            match configure_socksdroid_via_ui(&serial, host_port, &scope).await {
+            match configure_socksdroid_via_ui(&serial, &server_host, host_port, &scope).await {
                 Ok(()) => {
                     configured = true;
                     config_method = "ui_auto".to_owned();
                 }
                 Err(e) => {
                     log_warn("toolkit", format!("SocksDroid UI 自動填表未完成：{e}"));
-                    config_note = format!("（自動填表未完整：{e}，請手動核對 Server IP=127.0.0.1 / Port={host_port}）");
+                    config_note = format!("（自動填表未完整：{e}，請手動核對 Server IP={server_host} / Port={host_port}）");
                 }
             }
         }
@@ -3641,12 +3440,33 @@ pub async fn setup_vpn_app_proxy_with_progress(
         "launch",
         0.88,
         None,
-        format!("正在啟動 {app_name} 並嘗試開啟 VPN 開關..."),
+        format!("正在啟動 {app_name} 並開啟 VPN 隧道..."),
         None,
     );
+    let mut vpn_connected = false;
     if app_pkg == SOCKSDROID_PACKAGE {
-        let _ = run_adb_command(
-            None,
+        // 1. With Root: directly start `SocksVpnService` (works across all MuMu 12 multi-displays without UI tapping!)
+        if params.auto_connect {
+            if let Some(ref mode) = pre_root_mode {
+                vpn_connected =
+                    start_socksdroid_vpn_via_root(&serial, mode, &server_host, host_port, &scope)
+                        .await;
+            }
+        }
+        // Launch MainActivity so user can see the active switch (prefer display 0 when UI fallback is needed)
+        let launch_args: &[&str] = if !vpn_connected && params.auto_connect {
+            &[
+                "-s",
+                &serial,
+                "shell",
+                "am",
+                "start",
+                "--display",
+                "0",
+                "-n",
+                "net.typeblog.socks/.MainActivity",
+            ]
+        } else {
             &[
                 "-s",
                 &serial,
@@ -3655,18 +3475,18 @@ pub async fn setup_vpn_app_proxy_with_progress(
                 "start",
                 "-n",
                 "net.typeblog.socks/.MainActivity",
-            ],
-            Duration::from_secs(10),
-        )
-        .await;
+            ]
+        };
+        let _ = run_adb_command(None, launch_args, Duration::from_secs(10)).await;
+
+        // 2. Fallback (non-root or first-ever VPN consent dialog): toggle UI switch & verify tun0
+        if params.auto_connect && !vpn_connected {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            vpn_connected = auto_toggle_socksdroid_vpn(&serial).await
+                || is_socksdroid_vpn_tunnel_up(&serial).await;
+        }
     } else {
         let _ = launch_package_by_monkey(&serial, &app_pkg).await;
-    }
-
-    let mut vpn_connected = false;
-    if app_pkg == SOCKSDROID_PACKAGE && params.auto_connect {
-        tokio::time::sleep(Duration::from_millis(1200)).await;
-        vpn_connected = auto_toggle_socksdroid_vpn(&serial).await;
     }
 
     let scope_label = match scope.as_str() {
@@ -3677,7 +3497,7 @@ pub async fn setup_vpn_app_proxy_with_progress(
 
     let msg = if configured && vpn_connected {
         format!(
-            "方案二已全自動配置並開啟 VPN！已透過{}寫入 127.0.0.1:{host_port}（DNS 8.8.8.8:53 · {scope_label} · 開機自動連線）並已撥開開關{}，現在可直接登入 MementoMori！",
+            "方案二已全自動配置並開啟 VPN！已透過{}寫入 {server_host}:{host_port}（DNS 8.8.8.8:53 · {scope_label} · 開機自動連線）並已啟動 VPN 隧道{}，現在可直接登入 MementoMori！",
             if config_method == "root_prefs" {
                 " Root 快速寫入"
             } else {
@@ -3687,12 +3507,12 @@ pub async fn setup_vpn_app_proxy_with_progress(
         )
     } else if configured {
         format!(
-            "方案二已完成一鍵配置！已寫入 127.0.0.1:{host_port}（DNS 8.8.8.8:53 · {scope_label}）並拉起 {app_name}{}。請在模擬器點一下右上角開關（首次需確認一次系統 VPN 授權）即可登入 MementoMori！",
+            "方案二已完成一鍵配置！已寫入 {server_host}:{host_port}（DNS 8.8.8.8:53 · {scope_label}）並拉起 {app_name}{}。請在模擬器點一下右上角開關（首次需確認一次系統 VPN 授權）即可登入 MementoMori！",
             if installed_now { "（本次已自動安裝）" } else { "" }
         )
     } else {
         format!(
-            "已建立 ADB 反向隧道 127.0.0.1:{host_port} 並拉起 {app_name}{}{}。請於 {app_name} 確認 Server IP = 127.0.0.1、Port = {host_port} 後點開開關即可。",
+            "已設定目標代理 {server_host}:{host_port} 並拉起 {app_name}{}{}。請於 {app_name} 確認 Server IP = {server_host}、Port = {host_port} 後點開開關即可。",
             if installed_now { "（本次已自動安裝）" } else { "" },
             config_note
         )
@@ -3708,7 +3528,7 @@ pub async fn setup_vpn_app_proxy_with_progress(
         app_name,
         installed_now,
         reverse_port: host_port,
-        server_address: "127.0.0.1".into(),
+        server_address: server_host,
         configured,
         config_method,
         vpn_connected,
@@ -3738,14 +3558,20 @@ pub fn singbox_android_download_url(arch: &str) -> String {
 }
 
 /// Generates a `sing-box` v1.14-compatible transparent redirect + optional DNS hijack JSON config
-/// forwarding traffic over `adb reverse` (`127.0.0.1:<host_port>`).
-pub fn render_singbox_tproxy_config(host_port: u16, protocol: &str, hijack_dns: bool) -> String {
+/// forwarding traffic to `<server_host>:<host_port>` (either `127.0.0.1` via `adb reverse` or a
+/// directly reachable LAN/remote proxy such as `192.168.51.160:37905`).
+pub fn render_singbox_tproxy_config(
+    server_host: &str,
+    host_port: u16,
+    protocol: &str,
+    hijack_dns: bool,
+) -> String {
     let outbound =
         if protocol.eq_ignore_ascii_case("socks") || protocol.eq_ignore_ascii_case("socks5") {
             serde_json::json!({
                 "type": "socks",
                 "tag": "proxy",
-                "server": "127.0.0.1",
+                "server": server_host,
                 "server_port": host_port,
                 "version": "5"
             })
@@ -3753,7 +3579,7 @@ pub fn render_singbox_tproxy_config(host_port: u16, protocol: &str, hijack_dns: 
             serde_json::json!({
                 "type": "http",
                 "tag": "proxy",
-                "server": "127.0.0.1",
+                "server": server_host,
                 "server_port": host_port
             })
         };
@@ -3875,7 +3701,14 @@ pub fn build_tproxy_down_script() -> String {
 }
 
 /// Builds an atomic startup + iptables apply shell script for the root transparent proxy inside Android.
-pub fn build_tproxy_up_script(uids: &[u32], scope_all: bool, hijack_dns: bool) -> String {
+/// When `bypass_proxy_ip` is a valid IPv4 address (for LAN/remote upstream proxies), adds an explicit
+/// `-d <ip>/32 -j RETURN` rule at the top of the chain to prevent any possibility of routing loops.
+pub fn build_tproxy_up_script(
+    uids: &[u32],
+    scope_all: bool,
+    hijack_dns: bool,
+    bypass_proxy_ip: Option<&str>,
+) -> String {
     let mut s = String::new();
     s.push_str("#!/system/bin/sh\nset -e\n");
     s.push_str(&format!(
@@ -3902,6 +3735,14 @@ pub fn build_tproxy_up_script(uids: &[u32], scope_all: bool, hijack_dns: bool) -
          iptables -t nat -N {TPROXY_IPTABLES_CHAIN}\n\
          iptables -t nat -A {TPROXY_IPTABLES_CHAIN} -d 127.0.0.0/8 -j RETURN\n"
     ));
+
+    if let Some(ip) = bypass_proxy_ip.and_then(|raw| raw.parse::<std::net::Ipv4Addr>().ok()) {
+        if !ip.is_loopback() {
+            s.push_str(&format!(
+                "iptables -t nat -A {TPROXY_IPTABLES_CHAIN} -d {ip}/32 -j RETURN\n"
+            ));
+        }
+    }
 
     if hijack_dns {
         s.push_str(&format!(
@@ -4308,7 +4149,7 @@ pub async fn manage_root_tproxy_with_progress(
     // `enable` flow with live staged progress
     let mut reporter = ToolkitProgressReporter::new(
         events_tx,
-        "方案三：MuMu Root 一鍵透明代理",
+        "方案一：MuMu Root 一鍵透明代理",
         &params.device_uri,
         vec![
             ("connect", "核對 Root 與代理"),
@@ -4333,36 +4174,39 @@ pub async fn manage_root_tproxy_with_progress(
             return Err(e);
         }
     };
-    let host_port = match resolve_listening_host_proxy_port(params.proxy_host_port.as_deref()).await
-    {
-        Ok(p) => p,
-        Err(e) => {
-            reporter.failed(e.to_string());
-            return Err(e);
-        }
-    };
-    // Default to `http` for sing-box (works on Clash Mixed/HTTP, v2rayN 10809, Privoxy); auto-picks `socks` for 10808/1080/2080.
+    let (server_host, host_port, use_adb_reverse) =
+        match resolve_proxy_endpoint(params.proxy_host_port.as_deref()).await {
+            Ok(ep) => ep,
+            Err(e) => {
+                reporter.failed(e.to_string());
+                return Err(e);
+            }
+        };
+    // Default to `http` for sing-box (works on Clash Mixed/HTTP, v2rayN 10809, Privoxy); auto-picks `socks5` for 10808/1080/2080.
     let proxy_protocol =
         resolve_proxy_protocol(params.proxy_protocol.as_deref(), host_port, "http").to_owned();
 
-    reporter.stage(
-        "reverse",
-        0.18,
-        None,
-        format!("正在建立 ADB 反向隧道 tcp:{host_port} -> 宿主機 127.0.0.1:{host_port}..."),
-        None,
-    );
-    let tcp_spec = format!("tcp:{host_port}");
-    if let Err(e) = run_adb_command(
-        None,
-        &["-s", &serial, "reverse", &tcp_spec, &tcp_spec],
-        Duration::from_secs(10),
-    )
-    .await
-    {
-        let msg = format!("建立 adb reverse {tcp_spec} 失敗：{e}");
-        reporter.failed(&msg);
-        anyhow::bail!(msg);
+    if use_adb_reverse {
+        reporter.stage(
+            "reverse",
+            0.18,
+            None,
+            format!("正在建立 ADB 反向隧道 tcp:{host_port} -> 宿主機 127.0.0.1:{host_port}..."),
+            None,
+        );
+        if let Err(e) = establish_adb_reverse_with_retry(&serial, host_port).await {
+            let msg = e.to_string();
+            reporter.failed(&msg);
+            anyhow::bail!(msg);
+        }
+    } else {
+        reporter.stage(
+            "reverse",
+            0.18,
+            None,
+            format!("已偵測非本機代理 {server_host}:{host_port}，跳過 ADB 反向隧道改走直連..."),
+            None,
+        );
     }
 
     let dl_proxy = params
@@ -4371,7 +4215,14 @@ pub async fn manage_root_tproxy_with_progress(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
-        .or_else(|| Some(format!("http://127.0.0.1:{host_port}")));
+        .or_else(|| {
+            let scheme = if proxy_protocol == "socks5" {
+                "socks5h"
+            } else {
+                "http"
+            };
+            Some(format!("{scheme}://{server_host}:{host_port}"))
+        });
 
     let local_bin = match ensure_local_singbox_binary(
         arch,
@@ -4452,11 +4303,17 @@ pub async fn manage_root_tproxy_with_progress(
         .map(|(pkg, uid)| format!("{pkg} (uid={uid})"))
         .collect();
 
-    let cfg_json = render_singbox_tproxy_config(host_port, &proxy_protocol, params.hijack_dns);
-    let up_sh = build_tproxy_up_script(&uids, scope_all, params.hijack_dns);
+    let cfg_json =
+        render_singbox_tproxy_config(&server_host, host_port, &proxy_protocol, params.hijack_dns);
+    let up_sh = build_tproxy_up_script(
+        &uids,
+        scope_all,
+        params.hijack_dns,
+        (!use_adb_reverse).then_some(server_host.as_str()),
+    );
     let down_sh = build_tproxy_down_script();
     let state_line = format!(
-        "端口 {host_port} ({proxy_protocol}) · {} · DNS劫持{}",
+        "{server_host}:{host_port} ({proxy_protocol}) · {} · DNS劫持{}",
         if scope_all {
             "全模擬器流量".to_owned()
         } else {
@@ -4533,7 +4390,7 @@ pub async fn manage_root_tproxy_with_progress(
     }
 
     let msg = format!(
-        "方案三（Root 透明代理）已生效！{state_line}。宿主機無需開 TUN、模擬器內零 VPN 彈窗，現在可直接登入 MementoMori（不需要時隨時點「停用並還原」）。"
+        "Root 透明代理已生效！{state_line}。宿主機無需開 TUN、模擬器內零 VPN 彈窗，現在可直接登入 MementoMori（不需要時隨時點「停用並還原」）。"
     );
     reporter.done(&msg);
     log_info("toolkit", &msg);
@@ -4793,58 +4650,6 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
         assert_eq!(parse_windows_registry_proxy(reg_disabled), None);
     }
 
-    #[tokio::test]
-    async fn host_process_proxy_generates_proxifier_ppx_and_netch_mode() {
-        let tmp = std::env::temp_dir().join(format!("eph-host-proc-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-
-        let ppx = setup_host_process_proxy(
-            &ToolkitHostProcessProxyParams {
-                tool: "proxifier".into(),
-                proxy_host_port: Some("127.0.0.1:7897".into()),
-                proxy_protocol: Some("auto".into()),
-                extra_processes: vec!["CustomEmu.exe".into(), "bad;inject.exe".into()],
-                launch_app: false,
-            },
-            &tmp,
-        )
-        .await
-        .unwrap();
-        assert!(ppx.ok);
-        assert_eq!(ppx.proxy_port, 7897);
-        assert_eq!(ppx.proxy_protocol, "socks5");
-        assert!(Path::new(&ppx.profile_path).is_file());
-        let xml = std::fs::read_to_string(&ppx.profile_path).unwrap();
-        assert!(xml.contains(r#"<Proxy id="100" type="SOCKS5">"#));
-        assert!(xml.contains("MuMuVMMHeadless.exe"));
-        assert!(xml.contains("CustomEmu.exe"));
-        assert!(!xml.contains("bad;inject.exe"));
-        assert!(xml.contains(r#"<Name>Default</Name>"#));
-        assert!(xml.contains(r#"<Action type="Direct" />"#));
-
-        let netch = setup_host_process_proxy(
-            &ToolkitHostProcessProxyParams {
-                tool: "netch".into(),
-                proxy_host_port: Some("10809".into()),
-                proxy_protocol: Some("auto".into()),
-                extra_processes: vec![],
-                launch_app: false,
-            },
-            &tmp,
-        )
-        .await
-        .unwrap();
-        assert!(netch.ok);
-        assert_eq!(netch.proxy_port, 10809);
-        assert_eq!(netch.proxy_protocol, "http");
-        let txt = std::fs::read_to_string(&netch.profile_path).unwrap();
-        assert!(txt.starts_with("# Ephemeris MuMu 12 (Process Mode), 0, 0, 0, 0, 0, 0, 0\n"));
-        assert!(txt.contains("MuMuNxDevice.exe"));
-
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
     #[test]
     fn socksdroid_preset_and_singbox_config_helpers_work() {
         let presets = list_toolkit_presets();
@@ -4868,9 +4673,15 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
         assert_eq!(map_android_abi_to_singbox_arch("x86").unwrap(), "386");
         assert!(map_android_abi_to_singbox_arch("mips64").is_err());
 
-        let cfg_http: serde_json::Value =
-            serde_json::from_str(&render_singbox_tproxy_config(7897, "http", true)).unwrap();
+        let cfg_http: serde_json::Value = serde_json::from_str(&render_singbox_tproxy_config(
+            "127.0.0.1",
+            7897,
+            "http",
+            true,
+        ))
+        .unwrap();
         assert_eq!(cfg_http["outbounds"][0]["type"], "http");
+        assert_eq!(cfg_http["outbounds"][0]["server"], "127.0.0.1");
         assert_eq!(cfg_http["outbounds"][0]["server_port"], 7897);
         assert_eq!(cfg_http["dns"]["servers"][0]["detour"], "proxy");
         assert_eq!(cfg_http["inbounds"][0]["type"], "redirect");
@@ -4878,11 +4689,18 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
         assert_eq!(cfg_http["route"]["rules"][0]["action"], "sniff");
         assert_eq!(cfg_http["route"]["rules"][1]["action"], "hijack-dns");
 
-        let cfg_socks: serde_json::Value =
-            serde_json::from_str(&render_singbox_tproxy_config(10808, "socks5", false)).unwrap();
-        assert_eq!(cfg_socks["outbounds"][0]["type"], "socks");
-        assert_eq!(cfg_socks["outbounds"][0]["version"], "5");
-        assert!(cfg_socks.get("dns").is_none());
+        let cfg_lan: serde_json::Value = serde_json::from_str(&render_singbox_tproxy_config(
+            "192.168.51.160",
+            37905,
+            "socks5",
+            false,
+        ))
+        .unwrap();
+        assert_eq!(cfg_lan["outbounds"][0]["type"], "socks");
+        assert_eq!(cfg_lan["outbounds"][0]["server"], "192.168.51.160");
+        assert_eq!(cfg_lan["outbounds"][0]["server_port"], 37905);
+        assert_eq!(cfg_lan["outbounds"][0]["version"], "5");
+        assert!(cfg_lan.get("dns").is_none());
     }
 
     #[test]
@@ -4902,8 +4720,9 @@ package:com.bilibili.fgo uid:10188
             ]
         );
 
-        let up = build_tproxy_up_script(&[10142, 10099], false, true);
+        let up = build_tproxy_up_script(&[10142, 10099], false, true, Some("192.168.51.160"));
         let pos_loopback = up.find("-d 127.0.0.0/8 -j RETURN").unwrap();
+        let pos_proxy_ip = up.find("-d 192.168.51.160/32 -j RETURN").unwrap();
         let pos_dns = up
             .find("-p udp --dport 53 -j REDIRECT --to-ports 1053")
             .unwrap();
@@ -4911,7 +4730,8 @@ package:com.bilibili.fgo uid:10188
         let pos_uid = up
             .find("-m owner --uid-owner 10142 -p tcp -j REDIRECT --to-ports 12345")
             .unwrap();
-        assert!(pos_loopback < pos_dns);
+        assert!(pos_loopback < pos_proxy_ip);
+        assert!(pos_proxy_ip < pos_dns);
         assert!(pos_dns < pos_rfc1918);
         assert!(pos_rfc1918 < pos_uid);
 
@@ -4974,22 +4794,22 @@ package:com.bilibili.fgo uid:10188
 
     #[test]
     fn renders_socksdroid_profile_xml_and_parses_uiautomator_nodes() {
-        let xml_mm = render_socksdroid_profile_xml(2080, "mm_and_gms");
+        let xml_mm = render_socksdroid_profile_xml("192.168.51.160", 37905, "mm_and_gms");
         assert!(xml_mm.contains(r#"<string name="profile">Ephemeris</string>"#));
         assert!(xml_mm.contains(r#"<string name="last_profile">Ephemeris</string>"#));
-        assert!(xml_mm.contains(r#"<string name="Ephemerisserver">127.0.0.1</string>"#));
-        assert!(xml_mm.contains(r#"<int name="Ephemerisport" value="2080" />"#));
+        assert!(xml_mm.contains(r#"<string name="Ephemerisserver">192.168.51.160</string>"#));
+        assert!(xml_mm.contains(r#"<int name="Ephemerisport" value="37905" />"#));
         assert!(xml_mm.contains(r#"<boolean name="Ephemerisperapp" value="true" />"#));
         assert!(xml_mm.contains(r#"<boolean name="Ephemerisappbypass" value="false" />"#));
         assert!(xml_mm.contains("jp.boi.mementomori.android"));
         assert!(xml_mm.contains(r#"<boolean name="Ephemerisauto" value="true" />"#));
 
-        let xml_bypass = render_socksdroid_profile_xml(7897, "bypass_cn");
+        let xml_bypass = render_socksdroid_profile_xml("127.0.0.1", 7897, "bypass_cn");
         assert!(xml_bypass.contains(r#"<boolean name="Ephemerisperapp" value="true" />"#));
         assert!(xml_bypass.contains(r#"<boolean name="Ephemerisappbypass" value="true" />"#));
         assert!(xml_bypass.contains("com.bilibili.fgo"));
 
-        let xml_all = render_socksdroid_profile_xml(7897, "all");
+        let xml_all = render_socksdroid_profile_xml("127.0.0.1", 7897, "all");
         assert!(xml_all.contains(r#"<boolean name="Ephemerisperapp" value="false" />"#));
 
         let ui_dump = r#"
@@ -5033,5 +4853,19 @@ package:com.bilibili.fgo uid:10188
             format_adb_root_shell_cmd(&AdbRootMode::SuStdinPipe("su".into()), "id"),
             "printf '%s\\n' 'id' | su"
         );
+
+        let svc_mm = build_socksdroid_start_service_cmd("192.168.51.160", 37905, "mm_and_gms");
+        assert!(
+            svc_mm.contains("am start-foreground-service -n net.typeblog.socks/.SocksVpnService")
+        );
+        assert!(svc_mm.contains("--es SOCKSSERV 192.168.51.160"));
+        assert!(svc_mm.contains("--ei SOCKSPORT 37905"));
+        assert!(svc_mm.contains("--ez SOCKSPERAPP true"));
+        assert!(svc_mm.contains("--ez SOCKSAPPBYPASS false"));
+        assert!(svc_mm.contains("jp.boi.mementomori.android"));
+
+        let svc_all = build_socksdroid_start_service_cmd("127.0.0.1", 7897, "all");
+        assert!(svc_all.contains("--ez SOCKSPERAPP false"));
+        assert!(!svc_all.contains("--esa SOCKSAPPLIST"));
     }
 }

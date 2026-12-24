@@ -1885,46 +1885,7 @@ pub struct ToolkitProgressEvent {
     pub updated_at_ms: i64,
 }
 
-/// Solution 1: Host process-level proxy profile generator & launcher (`Proxifier` / `Netch`),
-/// routing only emulator processes through the host local proxy without enabling Windows TUN.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolkitHostProcessProxyParams {
-    /// Target Windows process-proxy tool: `"proxifier"` or `"netch"`.
-    pub tool: String,
-    /// Optional `host:port` or bare port (e.g. `127.0.0.1:7897` or `7897`); auto-detected if omitted.
-    #[serde(default)]
-    pub proxy_host_port: Option<String>,
-    /// Upstream proxy protocol: `"auto"` (default), `"socks5"`, or `"http"`.
-    #[serde(default)]
-    pub proxy_protocol: Option<String>,
-    /// Optional extra process executable names to include alongside the default MuMu/emulator list.
-    #[serde(default)]
-    pub extra_processes: Vec<String>,
-    /// When `true` (default), attempts to open/launch the installed tool or reveal the profile folder.
-    #[serde(default = "default_true")]
-    pub launch_app: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolkitHostProcessProxyResult {
-    pub ok: bool,
-    pub tool: String,
-    pub profile_path: String,
-    pub proxy_host: String,
-    pub proxy_port: u16,
-    pub proxy_protocol: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub installed_executable: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub copied_to_app_dir: Option<String>,
-    pub launched: bool,
-    pub official_download_url: String,
-    pub processes: Vec<String>,
-    pub profile_preview: String,
-    pub message: String,
-}
-
-/// Solution 2: Non-root in-emulator lightweight VPN proxy app (`SocksDroid` / `SuperProxy`)
+/// Non-root / Root in-emulator lightweight VPN proxy app (`SocksDroid` / `SuperProxy`)
 /// paired with `adb reverse` so the host stays on regular System Proxy (no host TUN).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolkitVpnAppProxyParams {

@@ -2788,45 +2788,8 @@ class DaemonService extends ChangeNotifier {
   }
 
   ToolkitProxyTestModel? lastToolkitProxyTest;
-  ToolkitHostProcessProxyResultModel? lastHostProcessProxy;
   ToolkitVpnAppProxyResultModel? lastVpnAppProxy;
   ToolkitRootTproxyResultModel? lastRootTproxy;
-
-  Future<ToolkitHostProcessProxyResultModel?> setupHostProcessProxy({
-    required String tool,
-    String? proxyHostPort,
-    String? proxyProtocol,
-    bool launchApp = true,
-  }) async {
-    if (!connected) return null;
-    toolkitBusy = true;
-    lastError = null;
-    statusMessage = '正在生成 $tool 進程代理設定檔...';
-    notifyListeners();
-    try {
-      final raw = await _call(
-        'toolkit.setup_host_process_proxy',
-        {
-          'tool': tool,
-          if (proxyHostPort != null && proxyHostPort.trim().isNotEmpty)
-            'proxy_host_port': proxyHostPort.trim(),
-          if (proxyProtocol != null && proxyProtocol.trim().isNotEmpty)
-            'proxy_protocol': proxyProtocol.trim(),
-          'launch_app': launchApp,
-        },
-        timeout: const Duration(seconds: 30),
-      ) as Map<String, dynamic>;
-      lastHostProcessProxy = ToolkitHostProcessProxyResultModel.fromJson(raw);
-      statusMessage = lastHostProcessProxy!.message;
-      return lastHostProcessProxy;
-    } catch (e) {
-      lastError = '生成 $tool 進程代理配置失敗：$e';
-      return null;
-    } finally {
-      toolkitBusy = false;
-      notifyListeners();
-    }
-  }
 
   Future<ToolkitVpnAppProxyResultModel?> setupVpnAppProxy({
     String? deviceUri,
