@@ -1495,6 +1495,14 @@ pub struct MmDailyHarvestParams {
     pub step_delay_ms: u64,
 }
 
+/// Something in a stage that the user has to look at, with the frame that shows it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MmStageNoticeDto {
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_path: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MmStageOutcomeDto {
     pub task_id: String,
@@ -1506,6 +1514,8 @@ pub struct MmStageOutcomeDto {
     pub blocked_diamond_guard_taps: usize,
     pub red_dot_seen: Option<bool>,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<MmStageNoticeDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

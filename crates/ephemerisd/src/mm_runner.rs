@@ -26,7 +26,7 @@ use core_hal::{
 };
 use core_ipc::{
     MmAnchorProbeDto, MmAnchorProfileResult, MmAnchorProfileSaveParams, MmAnchorSetParams,
-    MmDailyHarvestParams, MmDailyHarvestResult, MmInspectParams, MmInspectResult,
+    MmDailyHarvestParams, MmDailyHarvestResult, MmInspectParams, MmInspectResult, MmStageNoticeDto,
     MmStageOutcomeDto,
 };
 use core_ledger::{now_epoch_ms, AuditEventType, LedgerStore};
@@ -1988,6 +1988,7 @@ where
                 blocked_diamond_guard_taps: 0,
                 red_dot_seen: None,
                 detail: "已依急停/取消指令安全中止".into(),
+                notices: Vec::new(),
             });
             break;
         }
@@ -2032,6 +2033,7 @@ where
                 blocked_diamond_guard_taps: 0,
                 red_dot_seen,
                 detail: "入口錨點未偵測到紅點，按設定安全跳過".into(),
+                notices: Vec::new(),
             });
             continue;
         }
@@ -2057,6 +2059,7 @@ where
                     stage.actions.len(),
                     action_summary.join(" -> ")
                 ),
+                notices: Vec::new(),
             });
             continue;
         }
@@ -2086,6 +2089,7 @@ where
                     blocked_diamond_guard_taps: 0,
                     red_dot_seen: Some(false),
                     detail: "精選組合入口無紅點，每日福利視為已領取／暫不可領，零點擊跳過".into(),
+                    notices: Vec::new(),
                 });
                 continue;
             }
@@ -2099,6 +2103,11 @@ where
         // Guild raid: set once the current boss has no lit `掃蕩` left (or there is no second
         // boss), so its remaining sweep/confirm/dismiss steps are skipped.
         let mut guild_boss_exhausted = false;
+        // Which raid boss is on screen and whether it has been swept, so a boss that cannot be
+        // swept at all is reported (a spent one is not).
+        let mut guild_boss_no = 1u32;
+        let mut guild_boss_swept = false;
+        let mut stage_notices: Vec<MmStageNoticeDto> = Vec::new();
         // Reference frame for the tap-effect check. Without `verify_tap_effect` (the plain
         // driver-injection entry) nothing is verified, exactly as before: the variable stays empty
         // and every `if tap_ref_norm.is_some()` branch below is skipped.
@@ -2281,6 +2290,8 @@ where
                             continue;
                         }
                     }
+                    guild_boss_no = 2;
+                    guild_boss_swept = false;
                 }
             }
 
@@ -2466,6 +2477,19 @@ where
                         );
                         if action.anchor_key == "guild_raid_sweep" {
                             guild_boss_exhausted = true;
+                            if !guild_boss_swept {
+                                // Outside the skip-evidence budget: this frame is the notice.
+                                let path = debug_dir
+                                    .join(format!("mm_notice_{ts}_guild_boss{guild_boss_no}.png"));
+                                stage_notices.push(MmStageNoticeDto {
+                                    message: format!(
+                                        "公會討伐第 {guild_boss_no} 個頭目沒有可用的掃蕩：次數用盡，或尚未挑戰過（需手動挑戰一次）"
+                                    ),
+                                    screenshot_path: encode_rgba_to_png(&current, &path)
+                                        .is_ok()
+                                        .then(|| path.to_string_lossy().into_owned()),
+                                });
+                            }
                             stage_notes.push(format!(
                                 "{}[掃蕩置灰或未出現：次數用盡，或尚未挑戰過（需手動挑戰一次）]",
                                 action.label_zh_tw
@@ -2482,6 +2506,9 @@ where
                         continue;
                     }
                     LiveTarget::Tap { point, button } => {
+                        if action.anchor_key == "guild_raid_sweep" {
+                            guild_boss_swept = true;
+                        }
                         // A button found by its label is on screen and offering its action. No
                         // colour probe here: the grey stone buttons (friends `全部領取/贈送`, the
                         // `掃蕩` buttons) read as "disabled" to it and were skipped silently, while a
@@ -2686,6 +2713,7 @@ where
                     blocked_diamond_guard_taps: stage_blocked_diamond,
                     red_dot_seen,
                     detail: "連線中斷（系統錯誤/回到標題），已重新登入，重試本階段".into(),
+                    notices: Vec::new(),
                 });
                 queue.push_front((idx, stage, true));
                 continue;
@@ -2711,6 +2739,7 @@ where
                     "已執行 {stage_executed}/{} 步後中止本階段：{reason}",
                     stage.actions.len()
                 ),
+                notices: stage_notices,
             });
             continue;
         }
@@ -2730,6 +2759,7 @@ where
                     "已執行 {stage_executed}/{} 步後中止本階段：{reason}",
                     stage.actions.len()
                 ),
+                notices: stage_notices,
             });
             if failed_stage_streak >= MM_MAX_FAILED_STAGES {
                 log_error(
@@ -2807,6 +2837,7 @@ where
             blocked_diamond_guard_taps: stage_blocked_diamond,
             red_dot_seen,
             detail,
+            notices: stage_notices,
         });
     }
 
@@ -4592,6 +4623,32 @@ mod tests {
         // `挑戰` (right of the sweep button) is never touched.
         assert!(!taps.iter().any(|t| near(t, 1670.0, 895.0)), "{taps:?}");
         assert_eq!(res.completed_stages, 1, "{res:?}");
+        // The first boss was swept, so only the second one is reported, with its page.
+        let notices = &res.stages[0].notices;
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].message.contains("第 2 個頭目"), "{notices:?}");
+        assert!(notices[0].screenshot_path.is_some(), "{notices:?}");
+    }
+
+    #[tokio::test]
+    async fn guild_raid_bosses_that_cannot_be_swept_are_each_reported() {
+        let (res, taps) = run_guild_stage(vec![
+            guild_hub_frame(),              // 0: nav_guild
+            guild_hub_frame(),              // 1: raid entry
+            guild_raid_frame(false, true),  // 2: boss 1 greyed, on to boss 2
+            guild_raid_frame(false, false), // 3: boss 2 greyed, back
+            guild_hub_frame(),              // 4: after back
+        ])
+        .await;
+        assert!(!taps.iter().any(|t| near(t, 1389.0, 895.0)), "{taps:?}");
+        let messages: Vec<&str> = res.stages[0]
+            .notices
+            .iter()
+            .map(|n| n.message.as_str())
+            .collect();
+        assert_eq!(messages.len(), 2, "{messages:?} {res:?}");
+        assert!(messages[0].contains("第 1 個頭目"), "{messages:?}");
+        assert!(messages[1].contains("第 2 個頭目"), "{messages:?}");
     }
 
     #[tokio::test]
