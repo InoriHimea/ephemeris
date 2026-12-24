@@ -27,7 +27,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0-rc.59"
+version = "1.0.0-rc.62"
 edition = "2021"
 rust-version = "1.97"
 authors = ["Ephemeris Contributors"]
@@ -58,6 +58,7 @@ chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 clap = { version = "4", features = ["derive"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
+flate2 = "1.1"
 half = "2"
 jpeg-encoder = "0.6"
 libc = "0.2"

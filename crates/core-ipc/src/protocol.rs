@@ -1731,6 +1731,12 @@ pub struct ToolkitEnvStatusResult {
     pub detected_host_proxies: Vec<ToolkitHostProxyCandidateDto>,
     #[serde(default)]
     pub active_adb_reverse_rules: Vec<String>,
+    #[serde(default)]
+    pub root_available: bool,
+    #[serde(default)]
+    pub root_tproxy_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_tproxy_detail: Option<String>,
     pub gms_ready: bool,
     pub play_store_installed: bool,
     pub mementomori_installed: bool,
@@ -1877,6 +1883,99 @@ pub struct ToolkitProgressEvent {
     pub status: String,
     pub steps: Vec<ToolkitStageStepDto>,
     pub updated_at_ms: i64,
+}
+
+/// Non-root / Root in-emulator lightweight VPN proxy app (`SocksDroid` / `SuperProxy`)
+/// paired with `adb reverse` so the host stays on regular System Proxy (no host TUN).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolkitVpnAppProxyParams {
+    pub device_uri: String,
+    /// Optional `host:port` or bare port; auto-detected from active host proxy if omitted.
+    #[serde(default)]
+    pub proxy_host_port: Option<String>,
+    /// Optional HTTP/SOCKS5 proxy URL used when downloading the lightweight proxy APK.
+    #[serde(default)]
+    pub download_proxy_url: Option<String>,
+    /// Automatically download & install `SocksDroid` if no lightweight proxy app is installed yet.
+    #[serde(default = "default_true")]
+    pub auto_install: bool,
+    /// Proxy scope for SocksDroid: `"mm_and_gms"` (default, proxy only MementoMori + Google/Stores),
+    /// `"bypass_cn"` (proxy all apps except FGO CN), or `"all"` (proxy entire emulator).
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// Automatically write SocksDroid Server IP, Port, DNS, Connect on Boot, and Per-app list
+    /// (via Root SharedPreferences fast-path if available, or non-root UI automation fallback).
+    #[serde(default = "default_true")]
+    pub auto_configure: bool,
+    /// Automatically toggle the SocksDroid VPN switch ON and confirm the Android VPN dialog.
+    #[serde(default = "default_true")]
+    pub auto_connect: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolkitVpnAppProxyResult {
+    pub ok: bool,
+    pub device_uri: String,
+    pub adb_serial: String,
+    pub app_package: String,
+    pub app_name: String,
+    pub installed_now: bool,
+    pub reverse_port: u16,
+    pub server_address: String,
+    #[serde(default)]
+    pub configured: bool,
+    #[serde(default)]
+    pub config_method: String,
+    #[serde(default)]
+    pub vpn_connected: bool,
+    #[serde(default)]
+    pub scope: String,
+    pub message: String,
+}
+
+/// Solution 3: Root in-emulator transparent proxy (`adb reverse` + `sing-box` redirect/DNS hijack
+/// + atomic `iptables` chain `EPHEMERIS_TPROXY`), zero VPN prompt and zero Windows TUN.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolkitRootTproxyParams {
+    pub device_uri: String,
+    /// One of: `"enable"`, `"disable"`, or `"status"`.
+    pub action: String,
+    /// Optional `host:port` or bare port; auto-detected from active host proxy if omitted.
+    #[serde(default)]
+    pub proxy_host_port: Option<String>,
+    /// Upstream host proxy protocol: `"auto"` (default), `"http"`, or `"socks"`.
+    #[serde(default)]
+    pub proxy_protocol: Option<String>,
+    /// Traffic scope: `"mm_and_gms"` (default, only MementoMori + Google/Store UIDs) or `"all"`.
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// Redirect UDP/53 through `sing-box` remote TCP DNS over host proxy to bypass DNS pollution.
+    #[serde(default = "default_true")]
+    pub hijack_dns: bool,
+    /// Optional proxy URL used when downloading `sing-box` Android binary on first run.
+    #[serde(default)]
+    pub download_proxy_url: Option<String>,
+    /// Optional local path to a pre-downloaded `sing-box` binary or `.tar.gz` archive.
+    #[serde(default)]
+    pub local_singbox_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolkitRootTproxyResult {
+    pub ok: bool,
+    pub active: bool,
+    pub root_available: bool,
+    pub device_uri: String,
+    pub adb_serial: String,
+    pub cpu_abi: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_port: Option<u16>,
+    pub proxy_protocol: String,
+    pub scope: String,
+    pub hijack_dns: bool,
+    #[serde(default)]
+    pub matched_uids: Vec<String>,
+    pub message: String,
 }
 
 // ============================================================================

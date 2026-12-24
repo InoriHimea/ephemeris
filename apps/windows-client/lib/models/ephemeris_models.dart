@@ -1559,6 +1559,9 @@ class ToolkitEnvStatusModel {
   final String? deviceGatewayIp;
   final List<ToolkitHostProxyCandidateModel> detectedHostProxies;
   final List<String> activeAdbReverseRules;
+  final bool rootAvailable;
+  final bool rootTproxyActive;
+  final String? rootTproxyDetail;
   final bool gmsReady;
   final bool playStoreInstalled;
   final bool mementomoriInstalled;
@@ -1579,6 +1582,9 @@ class ToolkitEnvStatusModel {
     this.deviceGatewayIp,
     this.detectedHostProxies = const [],
     this.activeAdbReverseRules = const [],
+    this.rootAvailable = false,
+    this.rootTproxyActive = false,
+    this.rootTproxyDetail,
     required this.gmsReady,
     required this.playStoreInstalled,
     required this.mementomoriInstalled,
@@ -1608,6 +1614,9 @@ class ToolkitEnvStatusModel {
           (j['active_adb_reverse_rules'] as List<dynamic>? ?? const [])
               .map((e) => e.toString())
               .toList(),
+      rootAvailable: (j['root_available'] as bool?) ?? false,
+      rootTproxyActive: (j['root_tproxy_active'] as bool?) ?? false,
+      rootTproxyDetail: j['root_tproxy_detail'] as String?,
       gmsReady: (j['gms_ready'] as bool?) ?? false,
       playStoreInstalled: (j['play_store_installed'] as bool?) ?? false,
       mementomoriInstalled: (j['mementomori_installed'] as bool?) ?? false,
@@ -1778,6 +1787,105 @@ class ToolkitProgressModel {
           .map(ToolkitStageStepModel.fromJson)
           .toList(),
       updatedAtMs: (j['updated_at_ms'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class ToolkitVpnAppProxyResultModel {
+  final bool ok;
+  final String deviceUri;
+  final String adbSerial;
+  final String appPackage;
+  final String appName;
+  final bool installedNow;
+  final int reversePort;
+  final String serverAddress;
+  final bool configured;
+  final String configMethod;
+  final bool vpnConnected;
+  final String scope;
+  final String message;
+
+  const ToolkitVpnAppProxyResultModel({
+    required this.ok,
+    required this.deviceUri,
+    required this.adbSerial,
+    required this.appPackage,
+    required this.appName,
+    required this.installedNow,
+    required this.reversePort,
+    required this.serverAddress,
+    this.configured = false,
+    this.configMethod = '',
+    this.vpnConnected = false,
+    this.scope = 'mm_and_gms',
+    required this.message,
+  });
+
+  factory ToolkitVpnAppProxyResultModel.fromJson(Map<String, dynamic> j) {
+    return ToolkitVpnAppProxyResultModel(
+      ok: (j['ok'] as bool?) ?? false,
+      deviceUri: (j['device_uri'] as String?) ?? '',
+      adbSerial: (j['adb_serial'] as String?) ?? '',
+      appPackage: (j['app_package'] as String?) ?? '',
+      appName: (j['app_name'] as String?) ?? '',
+      installedNow: (j['installed_now'] as bool?) ?? false,
+      reversePort: (j['reverse_port'] as num?)?.toInt() ?? 0,
+      serverAddress: (j['server_address'] as String?) ?? '127.0.0.1',
+      configured: (j['configured'] as bool?) ?? false,
+      configMethod: (j['config_method'] as String?) ?? '',
+      vpnConnected: (j['vpn_connected'] as bool?) ?? false,
+      scope: (j['scope'] as String?) ?? 'mm_and_gms',
+      message: (j['message'] as String?) ?? '',
+    );
+  }
+}
+
+class ToolkitRootTproxyResultModel {
+  final bool ok;
+  final bool active;
+  final bool rootAvailable;
+  final String deviceUri;
+  final String adbSerial;
+  final String cpuAbi;
+  final int? proxyPort;
+  final String proxyProtocol;
+  final String scope;
+  final bool hijackDns;
+  final List<String> matchedUids;
+  final String message;
+
+  const ToolkitRootTproxyResultModel({
+    required this.ok,
+    required this.active,
+    required this.rootAvailable,
+    required this.deviceUri,
+    required this.adbSerial,
+    required this.cpuAbi,
+    required this.proxyPort,
+    required this.proxyProtocol,
+    required this.scope,
+    required this.hijackDns,
+    required this.matchedUids,
+    required this.message,
+  });
+
+  factory ToolkitRootTproxyResultModel.fromJson(Map<String, dynamic> j) {
+    return ToolkitRootTproxyResultModel(
+      ok: (j['ok'] as bool?) ?? false,
+      active: (j['active'] as bool?) ?? false,
+      rootAvailable: (j['root_available'] as bool?) ?? false,
+      deviceUri: (j['device_uri'] as String?) ?? '',
+      adbSerial: (j['adb_serial'] as String?) ?? '',
+      cpuAbi: (j['cpu_abi'] as String?) ?? '',
+      proxyPort: (j['proxy_port'] as num?)?.toInt(),
+      proxyProtocol: (j['proxy_protocol'] as String?) ?? 'http',
+      scope: (j['scope'] as String?) ?? 'mm_and_gms',
+      hijackDns: (j['hijack_dns'] as bool?) ?? true,
+      matchedUids: (j['matched_uids'] as List<dynamic>? ?? const [])
+          .map((e) => e.toString())
+          .toList(),
+      message: (j['message'] as String?) ?? '',
     );
   }
 }

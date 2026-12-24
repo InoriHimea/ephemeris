@@ -18,7 +18,13 @@ class _ToolkitPageState extends State<ToolkitPage> {
   final TextEditingController _emuProxyCtrl = TextEditingController();
   final TextEditingController _localPkgCtrl = TextEditingController();
   final TextEditingController _autoLaunchPkgCtrl = TextEditingController();
+  final TextEditingController _localSingboxCtrl = TextEditingController();
   String _proxyMode = 'adb_reverse';
+  String _vpnAppScope = 'mm_and_gms';
+  bool _vpnAppAutoConnect = true;
+  String _rootTproxyScope = 'mm_and_gms';
+  String _rootTproxyProto = 'auto';
+  bool _rootTproxyHijackDns = true;
 
   @override
   void initState() {
@@ -53,6 +59,7 @@ class _ToolkitPageState extends State<ToolkitPage> {
     _emuProxyCtrl.dispose();
     _localPkgCtrl.dispose();
     _autoLaunchPkgCtrl.dispose();
+    _localSingboxCtrl.dispose();
     super.dispose();
   }
 
@@ -186,6 +193,24 @@ class _ToolkitPageState extends State<ToolkitPage> {
                             Chip(
                               label: Text(
                                 '語系: ${env.systemLocale} · 代理: ${env.currentHttpProxy}',
+                                style: const TextStyle(fontSize: 12),
+                              ),
+                            ),
+                            Chip(
+                              avatar: Icon(
+                                env.rootAvailable
+                                    ? Icons.admin_panel_settings
+                                    : Icons.lock_outline,
+                                size: 16,
+                                color: env.rootAvailable
+                                    ? Colors.teal.shade700
+                                    : Colors.black45,
+                              ),
+                              backgroundColor: env.rootAvailable
+                                  ? Colors.teal.shade50
+                                  : Colors.grey.shade100,
+                              label: Text(
+                                'Root：${env.rootAvailable ? "已開啟" : "未開啟"}${env.rootTproxyActive ? " · 透明代理運行中" : ""}',
                                 style: const TextStyle(fontSize: 12),
                               ),
                             ),
@@ -385,10 +410,10 @@ class _ToolkitPageState extends State<ToolkitPage> {
                           controller: _emuProxyCtrl,
                           decoration: InputDecoration(
                             labelText: _proxyMode == 'adb_reverse'
-                                ? '宿主機代理端口或位址（留空自動偵測）'
+                                ? '代理位址（本機端口如 2080，或非本機 IP:端口）'
                                 : '直連代理 (主機IP:端口 或端口自動解析網關)',
                             hintText: _proxyMode == 'adb_reverse'
-                                ? '7897 或 127.0.0.1:7890'
+                                ? '2080 或 192.168.51.160:37905'
                                 : (env?.suggestedHostLanIp != null
                                     ? '${env!.suggestedHostLanIp}:7890'
                                     : '192.168.1.10:7890 或 10.0.2.2:7890'),
@@ -502,6 +527,16 @@ class _ToolkitPageState extends State<ToolkitPage> {
                 ],
               ),
             ),
+          ),
+          const SizedBox(height: 12),
+
+          // Non-TUN Alternative One-Click Proxy Solutions (3 Options)
+          _buildNonTunAlternativesCard(
+            context,
+            d,
+            activeDevice,
+            env,
+            installedPkgMap,
           ),
           const SizedBox(height: 12),
 
@@ -699,6 +734,408 @@ class _ToolkitPageState extends State<ToolkitPage> {
     ),
         ),
       ],
+    );
+  }
+
+  Widget _buildNonTunAlternativesCard(
+    BuildContext context,
+    DaemonService d,
+    String activeDevice,
+    ToolkitEnvStatusModel? env,
+    Map<String, ToolkitAppStatusModel> installedPkgMap,
+  ) {
+    final socksDroidInstalled =
+        installedPkgMap['net.typeblog.socks']?.installed == true;
+    final superProxyInstalled =
+        installedPkgMap['com.scheler.superproxy']?.installed == true;
+    final vpnRes = d.lastVpnAppProxy;
+    final rootRes = d.lastRootTproxy;
+    final rootAvailable = env?.rootAvailable ?? rootRes?.rootAvailable ?? false;
+    final rootActive = env?.rootTproxyActive ?? rootRes?.active ?? false;
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              '免宿主機 TUN · 模擬器一鍵透明代理方案（解決 Windows 全局 TUN 斷流 / 網路不穩）',
+              style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14.5),
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              '宿主機維持普通「系統代理」（不開全局 TUN 虛擬網卡），上方代理位址可填本機端口（如 2080，自動走 ADB 反向隧道）或局域網/非本機代理（如 192.168.51.160:37905，自動跳過隧道直連）：',
+              style: TextStyle(fontSize: 12, color: Colors.black54),
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 12,
+              runSpacing: 12,
+              children: [
+                // Solution 1 (Recommended): MuMu Root One-Click Transparent Proxy (sing-box + iptables)
+                SizedBox(
+                  width: 440,
+                  child: Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: Colors.deepPurple.shade50.withValues(alpha: 0.45),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: Colors.deepPurple.shade200),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(Icons.security_outlined,
+                                size: 18, color: Colors.deepPurple.shade700),
+                            const SizedBox(width: 6),
+                            const Expanded(
+                              child: Text(
+                                '方案一（推薦）：MuMu Root 一鍵透明代理（零 VPN 彈窗）',
+                                style: TextStyle(
+                                    fontWeight: FontWeight.w600, fontSize: 13),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        const Text(
+                          '最穩 · 零彈窗。需於 MuMu 12「開發者選項 / 設定」開啟 Root，透過 sing-box + 獨立 iptables 鏈僅接管 MM/Google（不影響國服/台服），支援本機端口與局域網代理，可一鍵徹底還原。',
+                          style: TextStyle(fontSize: 11.5, color: Colors.black87),
+                        ),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Chip(
+                              visualDensity: VisualDensity.compact,
+                              backgroundColor: rootAvailable
+                                  ? Colors.green.shade50
+                                  : Colors.orange.shade50,
+                              label: Text(
+                                rootAvailable
+                                    ? (rootActive ? '狀態：透明代理運行中' : 'Root 就緒 · 未啟用')
+                                    : '未偵測到 Root（請先檢測環境）',
+                                style: const TextStyle(fontSize: 11),
+                              ),
+                            ),
+                            ChoiceChip(
+                              label: const Text('僅 MM + Google',
+                                  style: TextStyle(fontSize: 11)),
+                              selected: _rootTproxyScope == 'mm_and_gms',
+                              onSelected: (v) {
+                                if (v) {
+                                  setState(
+                                      () => _rootTproxyScope = 'mm_and_gms');
+                                }
+                              },
+                            ),
+                            ChoiceChip(
+                              label: const Text('全模擬器流量',
+                                  style: TextStyle(fontSize: 11)),
+                              selected: _rootTproxyScope == 'all',
+                              onSelected: (v) {
+                                if (v) setState(() => _rootTproxyScope = 'all');
+                              },
+                            ),
+                            FilterChip(
+                              label: const Text('DNS 防污染劫持',
+                                  style: TextStyle(fontSize: 11)),
+                              selected: _rootTproxyHijackDns,
+                              onSelected: (v) =>
+                                  setState(() => _rootTproxyHijackDns = v),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: [
+                            ChoiceChip(
+                              label: const Text('上游自動',
+                                  style: TextStyle(fontSize: 11)),
+                              selected: _rootTproxyProto == 'auto',
+                              onSelected: (v) {
+                                if (v) setState(() => _rootTproxyProto = 'auto');
+                              },
+                            ),
+                            ChoiceChip(
+                              label: const Text('HTTP',
+                                  style: TextStyle(fontSize: 11)),
+                              selected: _rootTproxyProto == 'http',
+                              onSelected: (v) {
+                                if (v) setState(() => _rootTproxyProto = 'http');
+                              },
+                            ),
+                            ChoiceChip(
+                              label: const Text('SOCKS5',
+                                  style: TextStyle(fontSize: 11)),
+                              selected: _rootTproxyProto == 'socks',
+                              onSelected: (v) {
+                                if (v) {
+                                  setState(() => _rootTproxyProto = 'socks');
+                                }
+                              },
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        TextField(
+                          controller: _localSingboxCtrl,
+                          style: const TextStyle(fontSize: 11.5),
+                          decoration: const InputDecoration(
+                            labelText: '本地 sing-box 核心路徑（留空則首次自動下載並快取）',
+                            hintText: '可選：sing-box-android-amd64.tar.gz',
+                            isDense: true,
+                            border: OutlineInputBorder(),
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            FilledButton.icon(
+                              onPressed: (!d.connected || d.toolkitBusy)
+                                  ? null
+                                  : () => d.manageRootTproxy(
+                                        action: 'enable',
+                                        deviceUri: activeDevice,
+                                        proxyHostPort: _emuProxyCtrl.text,
+                                        proxyProtocol: _rootTproxyProto,
+                                        scope: _rootTproxyScope,
+                                        hijackDns: _rootTproxyHijackDns,
+                                        downloadProxyUrl:
+                                            _downloadProxyCtrl.text,
+                                        localSingboxPath:
+                                            _localSingboxCtrl.text,
+                                      ),
+                              icon: const Icon(Icons.bolt, size: 16),
+                              label: const Text('一鍵啟用透明代理'),
+                            ),
+                            OutlinedButton.icon(
+                              onPressed: (!d.connected || d.toolkitBusy)
+                                  ? null
+                                  : () => d.manageRootTproxy(
+                                        action: 'disable',
+                                        deviceUri: activeDevice,
+                                      ),
+                              icon: const Icon(Icons.power_settings_new,
+                                  size: 16),
+                              label: const Text('停用並還原'),
+                            ),
+                            TextButton(
+                              onPressed: (!d.connected || d.toolkitBusy)
+                                  ? null
+                                  : () => d.manageRootTproxy(
+                                        action: 'status',
+                                        deviceUri: activeDevice,
+                                      ),
+                              child: const Text('檢查狀態'),
+                            ),
+                          ],
+                        ),
+                        if (env?.rootTproxyDetail != null || rootRes != null) ...[
+                          const SizedBox(height: 8),
+                          Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.all(8),
+                            decoration: BoxDecoration(
+                              color: Colors.white,
+                              borderRadius: BorderRadius.circular(6),
+                              border:
+                                  Border.all(color: Colors.deepPurple.shade100),
+                            ),
+                            child: Text(
+                              rootRes != null
+                                  ? '${rootRes.message}${rootRes.matchedUids.isNotEmpty ? "\n已接管套件：${rootRes.matchedUids.join('、')}" : ""}'
+                                  : env!.rootTproxyDetail!,
+                              style: const TextStyle(fontSize: 11.5),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+
+                // Solution 2 (No-Root Universal): SocksDroid One-Click Auto Proxy
+                SizedBox(
+                  width: 440,
+                  child: Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: Colors.teal.shade50.withValues(alpha: 0.45),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: Colors.teal.shade200),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(Icons.phonelink_lock,
+                                size: 18, color: Colors.teal.shade700),
+                            const SizedBox(width: 6),
+                            const Expanded(
+                              child: Text(
+                                '方案二（免 Root 通用）：SocksDroid 一鍵全自動代理',
+                                style: TextStyle(
+                                    fontWeight: FontWeight.w600, fontSize: 13),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        const Text(
+                          '不開 Root 也能用。自動處理本機 ADB 反向隧道或非本機局域網直連、自動安裝並寫入 SocksDroid（SOCKS5 + DNS 8.8.8.8 + 分應用包名 + 開機自連），並自動啟動 VPN 隧道。',
+                          style: TextStyle(fontSize: 11.5, color: Colors.black87),
+                        ),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Chip(
+                              visualDensity: VisualDensity.compact,
+                              backgroundColor:
+                                  (socksDroidInstalled || superProxyInstalled)
+                                      ? Colors.green.shade50
+                                      : Colors.orange.shade50,
+                              label: Text(
+                                socksDroidInstalled
+                                    ? 'SocksDroid：已安裝'
+                                    : superProxyInstalled
+                                        ? 'SuperProxy：已安裝'
+                                        : 'SocksDroid：點擊自動安裝',
+                                style: const TextStyle(fontSize: 11),
+                              ),
+                            ),
+                            ChoiceChip(
+                              label: const Text('僅 MM + Google',
+                                  style: TextStyle(fontSize: 11)),
+                              selected: _vpnAppScope == 'mm_and_gms',
+                              onSelected: (v) {
+                                if (v) {
+                                  setState(() => _vpnAppScope = 'mm_and_gms');
+                                }
+                              },
+                            ),
+                            ChoiceChip(
+                              label: const Text('繞過 FGO 國服',
+                                  style: TextStyle(fontSize: 11)),
+                              selected: _vpnAppScope == 'bypass_cn',
+                              onSelected: (v) {
+                                if (v) {
+                                  setState(() => _vpnAppScope = 'bypass_cn');
+                                }
+                              },
+                            ),
+                            ChoiceChip(
+                              label: const Text('全模擬器',
+                                  style: TextStyle(fontSize: 11)),
+                              selected: _vpnAppScope == 'all',
+                              onSelected: (v) {
+                                if (v) setState(() => _vpnAppScope = 'all');
+                              },
+                            ),
+                            FilterChip(
+                              label: const Text('自動開啟 VPN',
+                                  style: TextStyle(fontSize: 11)),
+                              selected: _vpnAppAutoConnect,
+                              onSelected: (v) =>
+                                  setState(() => _vpnAppAutoConnect = v),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            FilledButton.icon(
+                              onPressed: (!d.connected || d.toolkitBusy)
+                                  ? null
+                                  : () => d.setupVpnAppProxy(
+                                        deviceUri: activeDevice,
+                                        proxyHostPort: _emuProxyCtrl.text,
+                                        downloadProxyUrl:
+                                            _downloadProxyCtrl.text,
+                                        autoInstall: true,
+                                        scope: _vpnAppScope,
+                                        autoConfigure: true,
+                                        autoConnect: _vpnAppAutoConnect,
+                                      ),
+                              icon: const Icon(Icons.rocket_launch_outlined,
+                                  size: 16),
+                              label: Text(
+                                (socksDroidInstalled || superProxyInstalled)
+                                    ? '一鍵自動配置並開啟 VPN'
+                                    : '一鍵安裝 + 自動配置並開啟',
+                              ),
+                            ),
+                          ],
+                        ),
+                        if (vpnRes != null) ...[
+                          const SizedBox(height: 8),
+                          Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.all(8),
+                            decoration: BoxDecoration(
+                              color: Colors.white,
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(color: Colors.teal.shade100),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  vpnRes.message,
+                                  style: const TextStyle(fontSize: 11.5),
+                                ),
+                                const SizedBox(height: 4),
+                                TextButton.icon(
+                                  style: TextButton.styleFrom(
+                                    visualDensity: VisualDensity.compact,
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 6),
+                                  ),
+                                  onPressed: () {
+                                    final addr =
+                                        '${vpnRes.serverAddress}:${vpnRes.reversePort}';
+                                    Clipboard.setData(
+                                        ClipboardData(text: addr));
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      SnackBar(
+                                        content: Text('已複製代理位址：$addr'),
+                                      ),
+                                    );
+                                  },
+                                  icon: const Icon(Icons.copy, size: 13),
+                                  label: Text(
+                                    '複製 ${vpnRes.serverAddress}:${vpnRes.reversePort}',
+                                    style: const TextStyle(fontSize: 11),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
     );
   }
 

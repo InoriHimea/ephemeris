@@ -2788,6 +2788,104 @@ class DaemonService extends ChangeNotifier {
   }
 
   ToolkitProxyTestModel? lastToolkitProxyTest;
+  ToolkitVpnAppProxyResultModel? lastVpnAppProxy;
+  ToolkitRootTproxyResultModel? lastRootTproxy;
+
+  Future<ToolkitVpnAppProxyResultModel?> setupVpnAppProxy({
+    String? deviceUri,
+    String? proxyHostPort,
+    String? downloadProxyUrl,
+    bool autoInstall = true,
+    String scope = 'mm_and_gms',
+    bool autoConfigure = true,
+    bool autoConnect = true,
+  }) async {
+    if (!connected) return null;
+    final dev = deviceUri ?? selectedDeviceUri ?? 'mumu12://0';
+    toolkitBusy = true;
+    lastError = null;
+    statusMessage = '正在一鍵配置方案二（ADB 反向隧道 + SocksDroid 自動寫入並連線）...';
+    notifyListeners();
+    try {
+      final raw = await _call(
+        'toolkit.setup_vpn_app_proxy',
+        {
+          'device_uri': dev,
+          if (proxyHostPort != null && proxyHostPort.trim().isNotEmpty)
+            'proxy_host_port': proxyHostPort.trim(),
+          if (downloadProxyUrl != null && downloadProxyUrl.trim().isNotEmpty)
+            'download_proxy_url': downloadProxyUrl.trim(),
+          'auto_install': autoInstall,
+          'scope': scope,
+          'auto_configure': autoConfigure,
+          'auto_connect': autoConnect,
+        },
+        timeout: const Duration(minutes: 10),
+      ) as Map<String, dynamic>;
+      lastVpnAppProxy = ToolkitVpnAppProxyResultModel.fromJson(raw);
+      statusMessage = lastVpnAppProxy!.message;
+      await refreshToolkitEnv(deviceUri: dev);
+      return lastVpnAppProxy;
+    } catch (e) {
+      lastError = '配置方案二（SocksDroid 輕量透明代理）失敗：$e';
+      return null;
+    } finally {
+      toolkitBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<ToolkitRootTproxyResultModel?> manageRootTproxy({
+    required String action,
+    String? deviceUri,
+    String? proxyHostPort,
+    String? proxyProtocol,
+    String scope = 'mm_and_gms',
+    bool hijackDns = true,
+    String? downloadProxyUrl,
+    String? localSingboxPath,
+  }) async {
+    if (!connected) return null;
+    final dev = deviceUri ?? selectedDeviceUri ?? 'mumu12://0';
+    toolkitBusy = true;
+    lastError = null;
+    statusMessage = action == 'disable'
+        ? '正在停用並還原 $dev 的 Root 透明代理...'
+        : action == 'status'
+            ? '正在檢查 $dev 的 Root 透明代理狀態...'
+            : '正在啟用 $dev 的 Root 一鍵透明代理（sing-box + iptables）...';
+    notifyListeners();
+    try {
+      final raw = await _call(
+        'toolkit.root_tproxy',
+        {
+          'device_uri': dev,
+          'action': action,
+          if (proxyHostPort != null && proxyHostPort.trim().isNotEmpty)
+            'proxy_host_port': proxyHostPort.trim(),
+          if (proxyProtocol != null && proxyProtocol.trim().isNotEmpty)
+            'proxy_protocol': proxyProtocol.trim(),
+          'scope': scope,
+          'hijack_dns': hijackDns,
+          if (downloadProxyUrl != null && downloadProxyUrl.trim().isNotEmpty)
+            'download_proxy_url': downloadProxyUrl.trim(),
+          if (localSingboxPath != null && localSingboxPath.trim().isNotEmpty)
+            'local_singbox_path': localSingboxPath.trim(),
+        },
+        timeout: const Duration(minutes: 15),
+      ) as Map<String, dynamic>;
+      lastRootTproxy = ToolkitRootTproxyResultModel.fromJson(raw);
+      statusMessage = lastRootTproxy!.message;
+      await refreshToolkitEnv(deviceUri: dev);
+      return lastRootTproxy;
+    } catch (e) {
+      lastError = 'Root 透明代理操作 ($action) 失敗：$e';
+      return null;
+    } finally {
+      toolkitBusy = false;
+      notifyListeners();
+    }
+  }
 
   Future<bool> setToolkitProxy({
     String? deviceUri,

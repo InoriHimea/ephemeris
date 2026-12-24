@@ -4,6 +4,51 @@
 
 ---
 
+## [v1.0.0-rc.62] - 2026-12-24
+
+### Added
+
+- **工具箱免宿主機 TUN 代理支援非本機 / 局域網代理位址**：方案一（MuMu Root 透明代理）與方案二（SocksDroid）現在均支援填入非本機代理（例如 `192.168.51.160:37905`）：自動驗證 TCP 連通性並跳過 `adb reverse` 改走模擬器直連，且在 `EPHEMERIS_TPROXY` 鏈頂部自動補入 `-d <代理IP>/32 -j RETURN` 防環路規則。
+
+### Fixed
+
+- **首次 `adb root` 後建立 ADB 反向隧道失敗**：`adb root` 重啟 `adbd` 後改為輪詢重連至 `uid=0` 穩定在線，並為 `adb reverse` 增加最多 4 次自動重連重試。
+- **MuMu 12 V5 多屏下 SocksDroid 未自動開啟 VPN**：有 Root 權限時改為直接啟動 `net.typeblog.socks/.SocksVpnService`（含 `BootReceiver` 兜底）並透過 `26.26.26.1` 網卡驗證隧道生效，不再受限於主屏 `uiautomator` 抓不到獨立屏視窗的問題；免 Root 路徑改以 `--display 0` 啟動再自動撥開開關。
+
+### Removed
+
+- **精簡掉實機表現不佳的宿主機進程代理（Proxifier / Netch）**：實測 Proxifier 不管 UDP 導致 MM `203`、Netch 實機易出現 `代碼 3` 且需額外安裝驅動；工具箱介面現精簡為已實機驗證穩定的 **方案一（推薦：MuMu Root 一鍵透明代理）** 與 **方案二（免 Root 通用：SocksDroid 一鍵全自動代理）**。
+
+---
+
+## [v1.0.0-rc.61] - 2026-12-24
+
+### Added
+
+- **方案二（SocksDroid）全自動一鍵配置與 VPN 開關**：
+  - 支援雙路徑自動寫入 SocksDroid 的 `Ephemeris` 設定（`127.0.0.1:<宿主機端口>`、`DNS 8.8.8.8:53`、`Connect on Boot = true` 及分應用包名）：有 Root 時直接寫入 `profile.xml` 並預授 `ACTIVATE_VPN` 權限；無 Root 時透過 `uiautomator` + `adb input`（相容 MuMu 12 多屏視窗）自動填表並嘗試撥開 VPN 開關與確認授權視窗。
+  - 工具箱方案二卡片新增 3 檔分應用模式切換：**僅 MM + Google**（預設）、**繞過 FGO 國服**（Bypass Mode 排除 `com.bilibili.fgo` / `com.bilibili.fatego`）、**全模擬器**，以及「**自動開啟開關**」核取項。
+
+### Fixed
+
+- **MuMu 12 V5 Root 權限探測與執行引號修復**：
+  - 補強 `detect_adb_root_mode`：除 `id` 與多路徑 `su`（`/system/xbin/su`、`/system/bin/su`、`/sbin/su`、`/vendor/bin/su`、`/su/bin/su`、`/debug_ramdisk/su` 及 `-c` / `0 sh -c` / `root sh -c` / 管道回退）外，自動嘗試 `adb -s <serial> root` 並重連，解決 MuMu 12 V5 已在「開發者選項 → Root 權限」開啟卻仍提示找不到 Root 的問題。
+  - 統一 `run_adb_root_shell` 為單參數單引號轉義執行，並將 Root 探測提前到建立 `adb reverse` 之前，避免 `adb root` 重啟 `adbd` 沖掉反向隧道；失敗時於提示中輸出完整探測診斷細節。
+
+---
+
+## [v1.0.0-rc.60] - 2026-12-23
+
+### Added
+
+- **工具箱免宿主機 TUN · 三種替代一鍵代理方案**（解決 Windows 全局 TUN 虛擬網卡導致的流量斷斷續續問題，同時讓 MuMu 12 內《MementoMori》等 Unity/gRPC 遊戲穩定走代理）：
+  - **方案一（宿主機進程級代理）**：新增 `toolkit.setup_host_process_proxy`，自動偵測宿主機本地代理端口並一鍵生成 **Proxifier `.ppx`** 與 **Netch 進程模式 `.txt`** 規則，僅劫持 MuMu/雷電/藍疊進程走代理、宿主機其餘流量保持直連；若本機已安裝對應軟體會自動寫入規則並拉起。
+  - **方案二（ADB 反向隧道 + 免 Root 輕量透明代理 App）**：新增 `toolkit.setup_vpn_app_proxy` 與 **SocksDroid**（`net.typeblog.socks`，~790KB 開源 APK）一鍵安裝預設，自動建立 `adb reverse` 並安裝/拉起 SocksDroid（宿主機免開 Allow LAN、免開全局 TUN）。
+  - **方案三（MuMu Root 一鍵透明代理，零 VPN 彈窗）**：新增 `toolkit.root_tproxy`（支援 `enable` / `disable` / `status`），透過 `adb reverse` + 自動下載快取的 `sing-box` Android 核心 + 獨立原子 `iptables` 鏈（`EPHEMERIS_TPROXY`）實現透明轉發，支援按 UID 僅接管 MementoMori/Google 或全模擬器流量、可選 UDP/53 DNS 防污染劫持，並支援一鍵徹底還原。
+- **工具箱環境狀態增強**：`toolkit.env_status` 新增模擬器 Root 權限、Root 透明代理運行狀態與 SocksDroid/SuperProxy 安裝狀態偵測。
+
+---
+
 ## [v1.0.0-rc.59] - 2026-12-23
 
 ### Changed

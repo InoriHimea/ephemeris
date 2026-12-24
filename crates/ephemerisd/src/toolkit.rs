@@ -9,15 +9,17 @@
 
 use crate::runtime_log::{log_info, log_warn};
 use anyhow::{Context, Result};
-use core_hal::{resolve_device_adb_serial, run_adb_command};
+use core_hal::{parse_resumed_packages, resolve_device_adb_serial, run_adb_command};
 use core_ipc::{
     RpcNotification, ToolkitActionParams, ToolkitActionResult, ToolkitAppStatusDto,
     ToolkitDeviceParams, ToolkitEnvStatusResult, ToolkitHostProxyCandidateDto,
     ToolkitInstallPackageParams, ToolkitInstallPresetParams, ToolkitInstallResult,
     ToolkitPresetDto, ToolkitProgressEvent, ToolkitProxyParams, ToolkitProxyTestResult,
-    ToolkitStageStepDto,
+    ToolkitRootTproxyParams, ToolkitRootTproxyResult, ToolkitStageStepDto,
+    ToolkitVpnAppProxyParams, ToolkitVpnAppProxyResult,
 };
 use core_ledger::now_epoch_ms;
+use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::io::Read;
@@ -27,6 +29,35 @@ use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 const ZIP_MAGIC: &[u8; 4] = b"PK\x03\x04";
+const GZIP_MAGIC: &[u8; 2] = &[0x1f, 0x8b];
+const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
+
+const SING_BOX_VERSION: &str = "1.14.11";
+const SOCKSDROID_PACKAGE: &str = "net.typeblog.socks";
+const SUPERPROXY_PACKAGE: &str = "com.scheler.superproxy";
+const SING_BOX_REMOTE_BIN: &str = "/data/local/tmp/ephemeris_singbox";
+const SING_BOX_REMOTE_CFG: &str = "/data/local/tmp/ephemeris_tproxy.json";
+const SING_BOX_REMOTE_LOG: &str = "/data/local/tmp/ephemeris_singbox.log";
+const SING_BOX_REMOTE_PID: &str = "/data/local/tmp/ephemeris_singbox.pid";
+const SING_BOX_REMOTE_STATE: &str = "/data/local/tmp/ephemeris_tproxy.state";
+const TPROXY_REMOTE_UP_SH: &str = "/data/local/tmp/ephemeris_tproxy_up.sh";
+const TPROXY_REMOTE_DOWN_SH: &str = "/data/local/tmp/ephemeris_tproxy_down.sh";
+const TPROXY_IPTABLES_CHAIN: &str = "EPHEMERIS_TPROXY";
+const TPROXY_REDIRECT_PORT: u16 = 12345;
+const TPROXY_DNS_PORT: u16 = 1053;
+
+const TPROXY_MM_GMS_PACKAGES: &[&str] = &[
+    "jp.boi.mementomori.android",
+    "com.google.android.gms",
+    "com.google.android.gsf",
+    "com.android.vending",
+    "com.qooapp.qoohelper",
+    "com.apkpure.aegon",
+];
+
+const SOCKSDROID_BYPASS_CN_PACKAGES: &[&str] = &["com.bilibili.fgo", "com.bilibili.fatego"];
+const SOCKSDROID_REMOTE_PREF_TMP: &str = "/data/local/tmp/ephemeris_socksdroid_profile.xml";
+const SOCKSDROID_REMOTE_APPLY_SH: &str = "/data/local/tmp/ephemeris_socksdroid_apply.sh";
 
 /// Emits real-time `event.toolkit_progress` notifications over the daemon broadcast channel.
 pub struct ToolkitProgressReporter<'a> {
@@ -169,6 +200,7 @@ fn preset_post_install_hint(preset_id: &str) -> &'static str {
         "qooapp" => "QooApp 已安裝就緒！請在模擬器開啟 QooApp，搜尋「MementoMori」並點安裝（會自動處理拆分包）。",
         "apkpure" => "APKPure 已安裝就緒！可在模擬器內打開搜尋並安裝 MementoMori。",
         "fdroid" => "F-Droid 已安裝就緒！可於 F-Droid 內搜尋安裝 Aurora Store 以免登入下載 Play 商店正版包。",
+        "socksdroid" => "SocksDroid 已安裝就緒！搭配上方「ADB 反向隧道」，在 SocksDroid 填入 127.0.0.1 與宿主機代理端口並開啟開關，免開宿主機 TUN 即可讓 MementoMori 穩定走代理。",
         "mementomori_xapk" => "《MementoMori》已安裝就緒！建議先點擊上方「打開語言設定」切換繁體中文並確認為 1920x1080 橫屏。",
         _ => "操作已完成！請查看模擬器畫面並依指引繼續。",
     }
@@ -248,6 +280,18 @@ const TRACKED_APPS: &[TrackedAppMeta] = &[
         category: "store",
     },
     TrackedAppMeta {
+        id: "socksdroid",
+        name: "SocksDroid（免 Root 輕量透明代理）",
+        package_name: SOCKSDROID_PACKAGE,
+        category: "proxy",
+    },
+    TrackedAppMeta {
+        id: "superproxy",
+        name: "SuperProxy（輕量透明代理）",
+        package_name: SUPERPROXY_PACKAGE,
+        category: "proxy",
+    },
+    TrackedAppMeta {
         id: "mementomori",
         name: "MementoMori（國際服）",
         package_name: "jp.boi.mementomori.android",
@@ -316,6 +360,22 @@ pub fn list_toolkit_presets() -> Vec<ToolkitPresetDto> {
             download_url: Some("https://f-droid.org/F-Droid.apk".into()),
             official_page_url: Some("https://f-droid.org".into()),
             requires_proxy_hint: false,
+        },
+        ToolkitPresetDto {
+            id: "socksdroid".into(),
+            name: "一鍵安裝 SocksDroid（免宿主機 TUN · 輕量透明代理）".into(),
+            category: "proxy".into(),
+            package_name: SOCKSDROID_PACKAGE.into(),
+            description:
+                "開源輕量 Android SOCKS5 VPN 轉發工具（~790KB）。搭配「ADB 反向隧道」填入 127.0.0.1:<端口>，無需開啟 Windows 全局 TUN，也不影響宿主機其他軟體流量，可分應用僅代理 MementoMori 與 Google Play。"
+                    .into(),
+            action_kind: "download_install".into(),
+            download_url: Some(
+                "https://github.com/bndeff/socksdroid/releases/download/1.0.4/socksdroid-1.0.4.apk"
+                    .into(),
+            ),
+            official_page_url: Some("https://github.com/bndeff/socksdroid/releases".into()),
+            requires_proxy_hint: true,
         },
         ToolkitPresetDto {
             id: "mementomori_play_store".into(),
@@ -896,6 +956,14 @@ pub async fn inspect_device_env(params: &ToolkitDeviceParams) -> Result<ToolkitE
     let detected_host_proxies = tokio::task::spawn_blocking(detect_host_proxies)
         .await
         .unwrap_or_default();
+    let allow_adb_root = active_adb_reverse_rules.is_empty();
+    let (root_mode, _root_diag) = detect_adb_root_mode_with_diag(&serial, allow_adb_root).await;
+    let root_available = root_mode.is_some();
+    let (root_tproxy_active, root_tproxy_detail) = if let Some(ref mode) = root_mode {
+        query_root_tproxy_runtime(&serial, mode).await
+    } else {
+        (false, None)
+    };
 
     Ok(ToolkitEnvStatusResult {
         device_uri: params.device_uri.clone(),
@@ -911,6 +979,9 @@ pub async fn inspect_device_env(params: &ToolkitDeviceParams) -> Result<ToolkitE
         device_gateway_ip,
         detected_host_proxies,
         active_adb_reverse_rules,
+        root_available,
+        root_tproxy_active,
+        root_tproxy_detail,
         gms_ready,
         play_store_installed,
         mementomori_installed,
@@ -2188,6 +2259,14 @@ pub async fn run_device_action(params: &ToolkitActionParams) -> Result<ToolkitAc
             launch_package_by_monkey(&serial, "com.apkpure.aegon").await?;
             "已啟動 APKPure (com.apkpure.aegon)".to_owned()
         }
+        "launch_socksdroid" => {
+            launch_package_by_monkey(&serial, SOCKSDROID_PACKAGE).await?;
+            "已啟動 SocksDroid (net.typeblog.socks)".to_owned()
+        }
+        "launch_superproxy" => {
+            launch_package_by_monkey(&serial, SUPERPROXY_PACKAGE).await?;
+            "已啟動 SuperProxy (com.scheler.superproxy)".to_owned()
+        }
         "open_locale_settings" => {
             run_adb_command(
                 None,
@@ -2236,6 +2315,2099 @@ pub async fn run_device_action(params: &ToolkitActionParams) -> Result<ToolkitAc
         adb_serial: serial,
         action: params.action.clone(),
         message,
+    })
+}
+
+// ============================================================================
+// Non-TUN Alternative Proxy Solutions (Solutions 1 / 2 / 3)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AdbRootMode {
+    /// `adb shell id` already reports `uid=0` (directly or after `adb -s <serial> root`).
+    DirectRoot,
+    /// `<su_bin> -c '<cmd>'` (single properly quoted shell command).
+    SuDashC(String),
+    /// `<su_bin> 0 sh -c '<cmd>'` (single properly quoted shell command).
+    SuZeroSh(String),
+    /// `<su_bin> root sh -c '<cmd>'` (single properly quoted shell command).
+    SuRootSh(String),
+    /// `printf '%s\n' '<cmd>' | <su_bin>` (piped stdin for custom `su` binaries that reject `-c`).
+    SuStdinPipe(String),
+}
+
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn format_adb_root_shell_cmd(mode: &AdbRootMode, shell_cmd: &str) -> String {
+    match mode {
+        AdbRootMode::DirectRoot => shell_cmd.to_owned(),
+        AdbRootMode::SuDashC(su) => format!("{su} -c {}", shell_single_quote(shell_cmd)),
+        AdbRootMode::SuZeroSh(su) => format!("{su} 0 sh -c {}", shell_single_quote(shell_cmd)),
+        AdbRootMode::SuRootSh(su) => format!("{su} root sh -c {}", shell_single_quote(shell_cmd)),
+        AdbRootMode::SuStdinPipe(su) => {
+            format!("printf '%s\\n' {} | {su}", shell_single_quote(shell_cmd))
+        }
+    }
+}
+
+async fn run_adb_root_shell(
+    serial: &str,
+    mode: &AdbRootMode,
+    shell_cmd: &str,
+    timeout: Duration,
+) -> Result<String> {
+    let wrapped = format_adb_root_shell_cmd(mode, shell_cmd);
+    run_adb_command(None, &["-s", serial, "shell", &wrapped], timeout)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+async fn detect_adb_root_mode_with_diag(
+    serial: &str,
+    allow_adb_root: bool,
+) -> (Option<AdbRootMode>, String) {
+    let timeout = Duration::from_secs(6);
+    let mut notes: Vec<String> = Vec::new();
+
+    // 1. Check if adbd shell is already running as uid=0(root).
+    if let Ok(out) = run_adb_command(None, &["-s", serial, "shell", "id"], timeout).await {
+        let trimmed = out.trim();
+        if trimmed.contains("uid=0(") {
+            return (Some(AdbRootMode::DirectRoot), "direct uid=0".into());
+        }
+        if !trimmed.is_empty() {
+            notes.push(format!("id={trimmed}"));
+        }
+    }
+
+    // 2. Discover candidate `su` binaries across standard & emulator-specific paths.
+    let find_su_cmd = "for p in su /system/xbin/su /system/bin/su /sbin/su /vendor/bin/su /su/bin/su /debug_ramdisk/su; do \
+        if command -v \"$p\" >/dev/null 2>&1 || [ -x \"$p\" ]; then echo \"$p\"; fi; \
+    done";
+    let su_out = run_adb_command(None, &["-s", serial, "shell", find_su_cmd], timeout)
+        .await
+        .unwrap_or_default();
+    let mut su_bins: Vec<String> = Vec::new();
+    for line in su_out.lines() {
+        let p = line.trim();
+        if !p.is_empty() && !su_bins.iter().any(|x| x == p) {
+            su_bins.push(p.to_owned());
+        }
+    }
+    if su_bins.is_empty() {
+        notes.push("su_bins=none".into());
+    } else {
+        notes.push(format!("su_bins=[{}]", su_bins.join(",")));
+    }
+
+    // 3. Probe each discovered `su` binary across the 4 common invocation syntaxes.
+    for su in su_bins.iter().take(4) {
+        let candidates = [
+            AdbRootMode::SuDashC(su.clone()),
+            AdbRootMode::SuZeroSh(su.clone()),
+            AdbRootMode::SuRootSh(su.clone()),
+            AdbRootMode::SuStdinPipe(su.clone()),
+        ];
+        for mode in candidates {
+            match run_adb_root_shell(serial, &mode, "id", timeout).await {
+                Ok(out) if out.contains("uid=0(") => {
+                    return (Some(mode), format!("ok via {su}"));
+                }
+                Ok(out) => {
+                    let s = out.trim();
+                    if !s.is_empty() && notes.len() < 8 {
+                        notes.push(format!("{su} -> {s}"));
+                    }
+                }
+                Err(e) => {
+                    if notes.len() < 8 {
+                        notes.push(format!("{su} err={e}"));
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. MuMu 12 V5/V6 (`开发者选项 → Root 权限 = 开`) often requires `adb -s <serial> root`
+    //    to switch adbd to uid=0 directly! Wait & poll reconnect because adbd takes 1-3s to restart.
+    if allow_adb_root {
+        match run_adb_command(None, &["-s", serial, "root"], Duration::from_secs(8)).await {
+            Ok(root_out) => {
+                let r = root_out.trim().to_owned();
+                if !r.is_empty() {
+                    notes.push(format!("adb_root={r}"));
+                }
+                let mut last_id = String::new();
+                for attempt in 0..10 {
+                    tokio::time::sleep(Duration::from_millis(if attempt == 0 { 800 } else { 600 }))
+                        .await;
+                    if serial.contains(':') {
+                        let _ = run_adb_command(None, &["connect", serial], Duration::from_secs(6))
+                            .await;
+                    }
+                    if let Ok(out) =
+                        run_adb_command(None, &["-s", serial, "shell", "id"], timeout).await
+                    {
+                        let trimmed = out.trim();
+                        if trimmed.contains("uid=0(") {
+                            return (
+                                Some(AdbRootMode::DirectRoot),
+                                format!("ok via adb root ({r})"),
+                            );
+                        }
+                        if !trimmed.is_empty() {
+                            last_id = trimmed.to_owned();
+                            // If adbd explicitly responded as non-root after restart, no need to keep polling
+                            if attempt >= 2 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !last_id.is_empty() {
+                    notes.push(format!("post_adb_root_id={last_id}"));
+                }
+            }
+            Err(e) => {
+                notes.push(format!("adb_root_err={e}"));
+            }
+        }
+    }
+
+    (None, notes.join(" ; "))
+}
+
+async fn query_root_tproxy_runtime(serial: &str, mode: &AdbRootMode) -> (bool, Option<String>) {
+    let probe = format!(
+        "PID_OK=0; \
+         if [ -f {SING_BOX_REMOTE_PID} ]; then \
+           P=$(cat {SING_BOX_REMOTE_PID} 2>/dev/null); \
+           if [ -n \"$P\" ] && kill -0 \"$P\" 2>/dev/null; then PID_OK=1; fi; \
+         fi; \
+         IPT_OK=0; \
+         if iptables -t nat -S {TPROXY_IPTABLES_CHAIN} >/dev/null 2>&1; then IPT_OK=1; fi; \
+         STATE=''; \
+         if [ -f {SING_BOX_REMOTE_STATE} ]; then STATE=$(cat {SING_BOX_REMOTE_STATE} 2>/dev/null); fi; \
+         echo \"EPH_TP_PID=$PID_OK EPH_TP_IPT=$IPT_OK STATE=$STATE\""
+    );
+    let out = run_adb_root_shell(serial, mode, &probe, Duration::from_secs(6))
+        .await
+        .unwrap_or_default();
+    parse_root_tproxy_probe(&out)
+}
+
+fn parse_root_tproxy_probe(output: &str) -> (bool, Option<String>) {
+    let pid_ok = output.contains("EPH_TP_PID=1");
+    let ipt_ok = output.contains("EPH_TP_IPT=1");
+    let state = output
+        .split("STATE=")
+        .nth(1)
+        .map(|s| s.lines().next().unwrap_or("").trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if pid_ok && ipt_ok {
+        let detail = state.unwrap_or_else(|| "運行中（iptables + sing-box 已生效）".to_owned());
+        (true, Some(detail))
+    } else if pid_ok || ipt_ok {
+        (
+            false,
+            Some("偵測到殘留狀態（建議點擊「停用並還原」後重啟）".to_owned()),
+        )
+    } else {
+        (false, None)
+    }
+}
+
+fn escape_xml_text(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn resolve_proxy_protocol(
+    requested: Option<&str>,
+    port: u16,
+    default_proto: &'static str,
+) -> &'static str {
+    match requested.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("socks" | "socks5") => "socks5",
+        Some("http" | "https") => "http",
+        _ => match port {
+            10809 | 8118 => "http",
+            10808 | 1080 | 2080 => "socks5",
+            _ => default_proto,
+        },
+    }
+}
+
+fn is_tcp_endpoint_reachable(host: &str, port: u16) -> bool {
+    use std::net::ToSocketAddrs;
+    let Ok(addrs) = (host, port).to_socket_addrs() else {
+        return false;
+    };
+    let timeout = Duration::from_secs(2);
+    for addr in addrs.take(4) {
+        if TcpStream::connect_timeout(&addr, timeout).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves a proxy address for Solutions 2 & 3 into `(server_host, port, use_adb_reverse)`.
+///
+/// - Empty / bare port (`2080`) / loopback (`127.0.0.1:2080`): uses `127.0.0.1:<port>` via `adb reverse`.
+/// - Non-loopback LAN or remote address (`192.168.51.160:37905`): verifies TCP reachability and
+///   skips `adb reverse` so the emulator connects directly to that upstream proxy.
+async fn resolve_proxy_endpoint(explicit_proxy: Option<&str>) -> Result<(String, u16, bool)> {
+    let raw = explicit_proxy.unwrap_or("").trim();
+    if !raw.is_empty() {
+        let (host_opt, port) = parse_proxy_host_or_port(raw)?;
+        if let Some(host) = host_opt.filter(|h| !is_loopback_host(h)) {
+            let host_check = host.clone();
+            let reachable =
+                tokio::task::spawn_blocking(move || is_tcp_endpoint_reachable(&host_check, port))
+                    .await
+                    .unwrap_or(false);
+            if !reachable {
+                anyhow::bail!(
+                    "無法連通非本機代理 {host}:{port}，請確認該機器代理已啟動、開啟局域網允許連線 (Allow LAN) 且防火牆已放行端口 {port}"
+                );
+            }
+            return Ok((host, port, false));
+        }
+        let listening = tokio::task::spawn_blocking(move || is_local_tcp_port_listening(port))
+            .await
+            .unwrap_or(false);
+        if !listening {
+            anyhow::bail!(
+                "宿主機 127.0.0.1:{port} 未偵測到監聽，請確認代理軟體已啟動且代理端口為 {port}"
+            );
+        }
+        return Ok(("127.0.0.1".to_owned(), port, true));
+    }
+
+    let detected = tokio::task::spawn_blocking(detect_host_proxies)
+        .await
+        .unwrap_or_default();
+    let first = detected.first().ok_or_else(|| {
+        anyhow::anyhow!(
+            "未能自動偵測到宿主機本地代理監聽端口，請先啟動代理程式，或手動填入本機端口（如 2080 / 7897）或局域網代理（如 192.168.51.160:37905）"
+        )
+    })?;
+    let port = first.port;
+    let listening = tokio::task::spawn_blocking(move || is_local_tcp_port_listening(port))
+        .await
+        .unwrap_or(false);
+    if !listening {
+        anyhow::bail!(
+            "宿主機 127.0.0.1:{port} 未偵測到監聽，請確認代理軟體已啟動且代理端口為 {port}"
+        );
+    }
+    Ok(("127.0.0.1".to_owned(), port, true))
+}
+
+pub fn normalize_socksdroid_scope(raw: Option<&str>) -> &'static str {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("all") => "all",
+        Some("bypass_cn") => "bypass_cn",
+        _ => "mm_and_gms",
+    }
+}
+
+/// Returns `(per_app, bypass_mode, app_list)` for a normalized SocksDroid scope.
+pub fn socksdroid_scope_spec(scope: &str) -> (bool, bool, Vec<&'static str>) {
+    match scope {
+        "all" => (false, false, Vec::new()),
+        "bypass_cn" => (true, true, SOCKSDROID_BYPASS_CN_PACKAGES.to_vec()),
+        _ => (true, false, TPROXY_MM_GMS_PACKAGES.to_vec()),
+    }
+}
+
+/// Renders an Android SharedPreferences `profile.xml` for `net.typeblog.socks` (`SocksDroid`)
+/// with a dedicated `"Ephemeris"` profile (`<server_host>:<host_port>`, TCP DNS `8.8.8.8:53`,
+/// `Connect on Boot = true`, and per-app package list per `scope`).
+pub fn render_socksdroid_profile_xml(server_host: &str, host_port: u16, scope: &str) -> String {
+    let (per_app, bypass_mode, pkgs) = socksdroid_scope_spec(scope);
+    let server_escaped = escape_xml_text(server_host);
+    let app_list_escaped = escape_xml_text(&pkgs.join("\n"));
+    format!(
+        "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n\
+         <map>\n\
+             <string name=\"profile\">Ephemeris</string>\n\
+             <string name=\"last_profile\">Ephemeris</string>\n\
+             <string name=\"Ephemerisserver\">{server_escaped}</string>\n\
+             <int name=\"Ephemerisport\" value=\"{host_port}\" />\n\
+             <string name=\"Ephemerisroute\">all</string>\n\
+             <string name=\"Ephemerisdns\">8.8.8.8</string>\n\
+             <int name=\"Ephemerisdns_port\" value=\"53\" />\n\
+             <boolean name=\"Ephemerisperapp\" value=\"{per_app}\" />\n\
+             <boolean name=\"Ephemerisappbypass\" value=\"{bypass_mode}\" />\n\
+             <string name=\"Ephemerisapplist\">{app_list_escaped}</string>\n\
+             <boolean name=\"Ephemerisipv6\" value=\"false\" />\n\
+             <boolean name=\"Ephemerisudp\" value=\"false\" />\n\
+             <boolean name=\"Ephemerisauto\" value=\"true\" />\n\
+         </map>\n"
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiNode {
+    pub text: String,
+    pub resource_id: String,
+    pub class_name: String,
+    pub package: String,
+    pub checked: bool,
+    pub enabled: bool,
+    pub bounds: (i32, i32, i32, i32),
+}
+
+impl UiNode {
+    pub fn center(&self) -> (i32, i32) {
+        (
+            (self.bounds.0 + self.bounds.2) / 2,
+            (self.bounds.1 + self.bounds.3) / 2,
+        )
+    }
+}
+
+fn unescape_xml_attr(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#10;", "\n")
+}
+
+fn extract_xml_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let needle = format!("{attr_name}=\"");
+    let start = tag.find(&needle)? + needle.len();
+    let rest = &tag[start..];
+    let end = rest.find('"')?;
+    Some(unescape_xml_attr(&rest[..end]))
+}
+
+fn parse_ui_bounds(raw: &str) -> Option<(i32, i32, i32, i32)> {
+    // Format: "[x1,y1][x2,y2]"
+    let trimmed = raw.trim();
+    let mid = trimmed.find("][")?;
+    let first = trimmed.strip_prefix('[')?.get(..mid - 1)?;
+    let second = trimmed.get(mid + 2..)?.strip_suffix(']')?;
+    let (x1, y1) = first.split_once(',')?;
+    let (x2, y2) = second.split_once(',')?;
+    Some((
+        x1.trim().parse().ok()?,
+        y1.trim().parse().ok()?,
+        x2.trim().parse().ok()?,
+        y2.trim().parse().ok()?,
+    ))
+}
+
+/// Parses `<node ...>` elements from Android `uiautomator dump` XML output.
+pub fn parse_uiautomator_nodes(xml: &str) -> Vec<UiNode> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(pos) = rest.find("<node ") {
+        let after = &rest[pos + 6..];
+        let Some(end) = after.find('>') else {
+            break;
+        };
+        let tag = &after[..end];
+        if let Some(bounds) = extract_xml_attr(tag, "bounds").and_then(|b| parse_ui_bounds(&b)) {
+            out.push(UiNode {
+                text: extract_xml_attr(tag, "text").unwrap_or_default(),
+                resource_id: extract_xml_attr(tag, "resource-id").unwrap_or_default(),
+                class_name: extract_xml_attr(tag, "class").unwrap_or_default(),
+                package: extract_xml_attr(tag, "package").unwrap_or_default(),
+                checked: extract_xml_attr(tag, "checked").as_deref() == Some("true"),
+                enabled: extract_xml_attr(tag, "enabled").as_deref() != Some("false"),
+                bounds,
+            });
+        }
+        rest = &after[end + 1..];
+    }
+    out
+}
+
+/// Finds the `android.widget.CheckBox` aligned with a preference row titled `title`.
+pub fn find_checkbox_for_pref_title<'a>(nodes: &'a [UiNode], title: &str) -> Option<&'a UiNode> {
+    let label = nodes.iter().find(|n| n.text == title)?;
+    let label_cy = label.center().1;
+    nodes
+        .iter()
+        .filter(|n| {
+            n.class_name == "android.widget.CheckBox" && (n.center().1 - label_cy).abs() <= 90
+        })
+        .min_by_key(|n| (n.center().1 - label_cy).abs())
+}
+
+async fn resolve_package_display_id(serial: &str, pkg: &str) -> Option<i32> {
+    let dump = run_adb_command(
+        None,
+        &["-s", serial, "shell", "dumpsys", "activity", "activities"],
+        Duration::from_secs(6),
+    )
+    .await
+    .ok()?;
+    parse_resumed_packages(&dump)
+        .into_iter()
+        .find(|(_, p)| p == pkg)
+        .map(|(id, _)| id)
+}
+
+async fn adb_input_on_display(
+    serial: &str,
+    display_id: Option<i32>,
+    input_args: &[&str],
+) -> Result<String> {
+    let mut args: Vec<String> = vec!["-s".into(), serial.into(), "shell".into(), "input".into()];
+    if let Some(d) = display_id.filter(|&id| id > 0) {
+        args.push("-d".into());
+        args.push(d.to_string());
+    }
+    for a in input_args {
+        args.push((*a).to_owned());
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_adb_command(None, &arg_refs, Duration::from_secs(8))
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+async fn dump_ui_nodes(serial: &str) -> Result<Vec<UiNode>> {
+    let out = run_adb_command(
+        None,
+        &[
+            "-s",
+            serial,
+            "shell",
+            "uiautomator dump /sdcard/ephemeris_ui.xml >/dev/null 2>&1 && cat /sdcard/ephemeris_ui.xml && rm -f /sdcard/ephemeris_ui.xml",
+        ],
+        Duration::from_secs(12),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("uiautomator dump 失敗: {e}"))?;
+    let nodes = parse_uiautomator_nodes(&out);
+    if nodes.is_empty() {
+        anyhow::bail!("uiautomator dump 未回傳任何介面節點");
+    }
+    Ok(nodes)
+}
+
+async fn configure_socksdroid_via_root(
+    serial: &str,
+    root_mode: &AdbRootMode,
+    server_host: &str,
+    host_port: u16,
+    scope: &str,
+    data_root: &Path,
+) -> Result<()> {
+    let _ = run_adb_command(
+        None,
+        &[
+            "-s",
+            serial,
+            "shell",
+            "am",
+            "force-stop",
+            SOCKSDROID_PACKAGE,
+        ],
+        Duration::from_secs(8),
+    )
+    .await;
+
+    let tmp_dir = data_root.join("toolkit").join("tproxy_tmp");
+    std::fs::create_dir_all(&tmp_dir)?;
+    let xml = render_socksdroid_profile_xml(server_host, host_port, scope);
+    let xml_local = tmp_dir.join("ephemeris_socksdroid_profile.xml");
+    std::fs::write(&xml_local, xml.as_bytes())?;
+
+    let apply_script = format!(
+        "#!/system/bin/sh\nset -e\n\
+         PKG_DIR=/data/user/0/{SOCKSDROID_PACKAGE}\n\
+         if [ ! -d \"$PKG_DIR\" ]; then PKG_DIR=/data/data/{SOCKSDROID_PACKAGE}; fi\n\
+         UID_VAL=$(stat -c %u \"$PKG_DIR\" 2>/dev/null || true)\n\
+         mkdir -p \"$PKG_DIR/shared_prefs\"\n\
+         cp {SOCKSDROID_REMOTE_PREF_TMP} \"$PKG_DIR/shared_prefs/profile.xml\"\n\
+         if [ -n \"$UID_VAL\" ]; then\n\
+           chown \"$UID_VAL:$UID_VAL\" \"$PKG_DIR/shared_prefs\" \"$PKG_DIR/shared_prefs/profile.xml\"\n\
+         fi\n\
+         chmod 660 \"$PKG_DIR/shared_prefs/profile.xml\"\n\
+         restorecon \"$PKG_DIR/shared_prefs/profile.xml\" 2>/dev/null || true\n\
+         appops set {SOCKSDROID_PACKAGE} ACTIVATE_VPN allow 2>/dev/null || true\n\
+         echo EPH_SD_PREF_OK\n"
+    );
+    let sh_local = tmp_dir.join("ephemeris_socksdroid_apply.sh");
+    std::fs::write(&sh_local, apply_script.as_bytes())?;
+
+    let xml_s = xml_local.to_string_lossy().into_owned();
+    let sh_s = sh_local.to_string_lossy().into_owned();
+    run_adb_command(
+        None,
+        &["-s", serial, "push", &xml_s, SOCKSDROID_REMOTE_PREF_TMP],
+        Duration::from_secs(10),
+    )
+    .await
+    .context("推送 SocksDroid 設定檔失敗")?;
+    run_adb_command(
+        None,
+        &["-s", serial, "push", &sh_s, SOCKSDROID_REMOTE_APPLY_SH],
+        Duration::from_secs(10),
+    )
+    .await
+    .context("推送 SocksDroid 寫入腳本失敗")?;
+
+    let out = run_adb_root_shell(
+        serial,
+        root_mode,
+        &format!("sh {SOCKSDROID_REMOTE_APPLY_SH}"),
+        Duration::from_secs(12),
+    )
+    .await?;
+    if !out.contains("EPH_SD_PREF_OK") {
+        anyhow::bail!(
+            "寫入 SocksDroid SharedPreferences 未回報成功：{}",
+            out.trim()
+        );
+    }
+    Ok(())
+}
+
+async fn ui_edit_socksdroid_pref(
+    serial: &str,
+    display_id: Option<i32>,
+    title: &str,
+    lines: &[&str],
+) -> Result<()> {
+    let mut found_node = None;
+    for attempt in 0..4 {
+        let nodes = dump_ui_nodes(serial).await?;
+        if let Some(n) = nodes.into_iter().find(|n| n.text == title) {
+            found_node = Some(n);
+            break;
+        }
+        if attempt < 3 {
+            let _ = adb_input_on_display(
+                serial,
+                display_id,
+                &["swipe", "500", "820", "500", "220", "280"],
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+    }
+    let Some(target) = found_node else {
+        anyhow::bail!("在 SocksDroid 畫面找不到 `{title}` 選項");
+    };
+    let (cx, cy) = target.center();
+    adb_input_on_display(
+        serial,
+        display_id,
+        &["tap", &cx.to_string(), &cy.to_string()],
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(450)).await;
+
+    let dlg_nodes = dump_ui_nodes(serial).await?;
+    let Some(edit_node) = dlg_nodes
+        .iter()
+        .find(|n| n.resource_id == "android:id/edit" || n.class_name == "android.widget.EditText")
+    else {
+        anyhow::bail!("點擊 `{title}` 後未彈出輸入對話框");
+    };
+    let (ex, ey) = edit_node.center();
+    let _ = adb_input_on_display(
+        serial,
+        display_id,
+        &["tap", &ex.to_string(), &ey.to_string()],
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(180)).await;
+
+    // Select all (Ctrl+A) and delete; also handle older Android builds without keycombination
+    let _ = adb_input_on_display(serial, display_id, &["keycombination", "113", "29"]).await;
+    let _ = adb_input_on_display(serial, display_id, &["keyevent", "67"]).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    if let Ok(check_nodes) = dump_ui_nodes(serial).await {
+        if let Some(ed) = check_nodes.iter().find(|n| {
+            n.resource_id == "android:id/edit" || n.class_name == "android.widget.EditText"
+        }) {
+            let leftover_chars = ed.text.chars().count();
+            if leftover_chars > 0 && leftover_chars <= 220 {
+                let _ = adb_input_on_display(serial, display_id, &["keyevent", "123"]).await;
+                let dels = vec!["67"; leftover_chars.min(80)];
+                let mut args = vec!["keyevent"];
+                args.extend(dels);
+                let _ = adb_input_on_display(serial, display_id, &args).await;
+            }
+        }
+    }
+
+    for (idx, line) in lines.iter().enumerate() {
+        if !line.is_empty() {
+            adb_input_on_display(serial, display_id, &["text", line]).await?;
+        }
+        if idx + 1 < lines.len() {
+            adb_input_on_display(serial, display_id, &["keyevent", "66"]).await?;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let ok_nodes = dump_ui_nodes(serial).await?;
+    let Some(ok_btn) = ok_nodes
+        .iter()
+        .find(|n| n.resource_id == "android:id/button1")
+    else {
+        anyhow::bail!("找不到 `{title}` 對話框的確定按鈕");
+    };
+    let (ox, oy) = ok_btn.center();
+    adb_input_on_display(
+        serial,
+        display_id,
+        &["tap", &ox.to_string(), &oy.to_string()],
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    Ok(())
+}
+
+async fn ui_set_socksdroid_checkbox(
+    serial: &str,
+    display_id: Option<i32>,
+    title: &str,
+    want_checked: bool,
+) -> Result<()> {
+    for attempt in 0..4 {
+        let nodes = dump_ui_nodes(serial).await?;
+        if let Some(cb) = find_checkbox_for_pref_title(&nodes, title) {
+            if cb.checked != want_checked {
+                let (cx, cy) = cb.center();
+                adb_input_on_display(
+                    serial,
+                    display_id,
+                    &["tap", &cx.to_string(), &cy.to_string()],
+                )
+                .await?;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            return Ok(());
+        }
+        if attempt < 3 {
+            let _ = adb_input_on_display(
+                serial,
+                display_id,
+                &["swipe", "500", "820", "500", "220", "280"],
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+    }
+    anyhow::bail!("在 SocksDroid 畫面找不到 `{title}` 勾選框")
+}
+
+async fn configure_socksdroid_via_ui(
+    serial: &str,
+    server_host: &str,
+    host_port: u16,
+    scope: &str,
+) -> Result<()> {
+    let _ = run_adb_command(
+        None,
+        &[
+            "-s",
+            serial,
+            "shell",
+            "am",
+            "start",
+            "-n",
+            "net.typeblog.socks/.MainActivity",
+        ],
+        Duration::from_secs(10),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let display_id = resolve_package_display_id(serial, SOCKSDROID_PACKAGE).await;
+
+    // If VPN switch is currently ON, toggle it OFF so preference edits apply cleanly on reconnect
+    if let Ok(nodes) = dump_ui_nodes(serial).await {
+        if let Some(sw) = nodes
+            .iter()
+            .find(|n| n.resource_id == "net.typeblog.socks:id/switch_action_button")
+        {
+            if sw.checked {
+                let (sx, sy) = sw.center();
+                let _ = adb_input_on_display(
+                    serial,
+                    display_id,
+                    &["tap", &sx.to_string(), &sy.to_string()],
+                )
+                .await;
+                tokio::time::sleep(Duration::from_millis(800)).await;
+            }
+        }
+    }
+
+    // Ensure scrolled to top for Connection settings
+    let _ = adb_input_on_display(
+        serial,
+        display_id,
+        &["swipe", "500", "220", "500", "880", "250"],
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let port_str = host_port.to_string();
+    ui_edit_socksdroid_pref(serial, display_id, "Server IP", &[server_host]).await?;
+    ui_edit_socksdroid_pref(serial, display_id, "Server Port", &[&port_str]).await?;
+
+    // Scroll to Advanced settings
+    let _ = adb_input_on_display(
+        serial,
+        display_id,
+        &["swipe", "500", "850", "500", "180", "300"],
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    let (per_app, bypass_mode, pkgs) = socksdroid_scope_spec(scope);
+    let _ = ui_set_socksdroid_checkbox(serial, display_id, "Connect on Boot", true).await;
+    ui_set_socksdroid_checkbox(serial, display_id, "Per-app Proxy", per_app).await?;
+    if per_app {
+        ui_set_socksdroid_checkbox(serial, display_id, "Bypass Mode", bypass_mode).await?;
+        ui_edit_socksdroid_pref(serial, display_id, "App List", &pkgs).await?;
+    }
+    Ok(())
+}
+
+async fn auto_toggle_socksdroid_vpn(serial: &str) -> bool {
+    let display_id = resolve_package_display_id(serial, SOCKSDROID_PACKAGE).await;
+    for _ in 0..6 {
+        if let Ok(nodes) = dump_ui_nodes(serial).await {
+            if let Some(sw) = nodes
+                .iter()
+                .find(|n| n.resource_id == "net.typeblog.socks:id/switch_action_button")
+            {
+                if sw.checked {
+                    return true;
+                }
+                if sw.enabled {
+                    let (sx, sy) = sw.center();
+                    let _ = adb_input_on_display(
+                        serial,
+                        display_id,
+                        &["tap", &sx.to_string(), &sy.to_string()],
+                    )
+                    .await;
+                    tokio::time::sleep(Duration::from_millis(950)).await;
+
+                    // Auto-confirm Android's system VPN consent dialog if shown
+                    if let Ok(consent_nodes) = dump_ui_nodes(serial).await {
+                        if let Some(ok_btn) = consent_nodes.iter().find(|n| {
+                            n.resource_id == "android:id/button1"
+                                && (n.package.contains("vpndialog") || n.package == "android")
+                        }) {
+                            let (ox, oy) = ok_btn.center();
+                            let _ = adb_input_on_display(
+                                serial,
+                                display_id,
+                                &["tap", &ox.to_string(), &oy.to_string()],
+                            )
+                            .await;
+                            tokio::time::sleep(Duration::from_millis(1000)).await;
+                        }
+                    }
+
+                    if let Ok(after_nodes) = dump_ui_nodes(serial).await {
+                        if after_nodes.iter().any(|n| {
+                            n.resource_id == "net.typeblog.socks:id/switch_action_button"
+                                && n.checked
+                        }) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    false
+}
+
+async fn establish_adb_reverse_with_retry(serial: &str, host_port: u16) -> Result<()> {
+    let tcp_spec = format!("tcp:{host_port}");
+    let mut last_err = String::new();
+    for attempt in 0..4 {
+        if attempt > 0 {
+            if serial.contains(':') {
+                let _ = run_adb_command(None, &["connect", serial], Duration::from_secs(6)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(700)).await;
+        }
+        match run_adb_command(
+            None,
+            &["-s", serial, "reverse", &tcp_spec, &tcp_spec],
+            Duration::from_secs(10),
+        )
+        .await
+        {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                last_err = e.to_string();
+            }
+        }
+    }
+    anyhow::bail!("建立 adb reverse {tcp_spec} 失敗（已重試 4 次）：{last_err}")
+}
+
+/// Builds the Android `am start-foreground-service` shell command to launch `SocksVpnService`
+/// directly with `Ephemeris` profile extras (no UI tapping or multi-display dependency).
+pub fn build_socksdroid_start_service_cmd(
+    server_host: &str,
+    host_port: u16,
+    scope: &str,
+) -> String {
+    let (per_app, bypass_mode, pkgs) = socksdroid_scope_spec(scope);
+    let mut extra = format!(
+        "-n net.typeblog.socks/.SocksVpnService \
+         --es SOCKSNAME Ephemeris \
+         --es SOCKSSERV {server_host} \
+         --ei SOCKSPORT {host_port} \
+         --es SOCKSROUTE all \
+         --es SOCKSDNS 8.8.8.8 \
+         --ei SOCKSDNSPORT 53 \
+         --ez SOCKSPERAPP {per_app} \
+         --ez SOCKSIPV6 false"
+    );
+    if per_app {
+        extra.push_str(&format!(" --ez SOCKSAPPBYPASS {bypass_mode}"));
+        if !pkgs.is_empty() {
+            extra.push_str(&format!(" --esa SOCKSAPPLIST {}", pkgs.join(",")));
+        }
+    }
+    format!("am start-foreground-service {extra} || am startservice {extra}")
+}
+
+async fn is_socksdroid_vpn_tunnel_up(serial: &str) -> bool {
+    // SocksDroid's `SocksVpnService.configure()` always assigns `26.26.26.1/24` to its tun interface.
+    run_adb_command(
+        None,
+        &[
+            "-s",
+            serial,
+            "shell",
+            "ip addr show 2>/dev/null | grep -q '26\\.26\\.26\\.1' && echo EPH_SD_TUN_UP || echo EPH_SD_TUN_DOWN",
+        ],
+        Duration::from_secs(6),
+    )
+    .await
+    .map(|o| o.contains("EPH_SD_TUN_UP"))
+    .unwrap_or(false)
+}
+
+async fn start_socksdroid_vpn_via_root(
+    serial: &str,
+    root_mode: &AdbRootMode,
+    server_host: &str,
+    host_port: u16,
+    scope: &str,
+) -> bool {
+    let start_cmd = build_socksdroid_start_service_cmd(server_host, host_port, scope);
+    let _ = run_adb_root_shell(serial, root_mode, &start_cmd, Duration::from_secs(10)).await;
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if is_socksdroid_vpn_tunnel_up(serial).await {
+            return true;
+        }
+    }
+    // Backup: trigger BootReceiver directly (starts VPN via ProfileManager.getDefault())
+    let _ = run_adb_root_shell(
+        serial,
+        root_mode,
+        "am broadcast -a android.intent.action.BOOT_COMPLETED -n net.typeblog.socks/.BootReceiver",
+        Duration::from_secs(8),
+    )
+    .await;
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if is_socksdroid_vpn_tunnel_up(serial).await {
+            return true;
+        }
+    }
+    false
+}
+
+/// Solution 2: One-click setup combining `adb reverse` + lightweight in-emulator VPN app
+/// (`SocksDroid` / `SuperProxy`), with automatic SocksDroid profile configuration (Root fast-path
+/// or non-root UI automation) and automatic VPN switch toggle.
+pub async fn setup_vpn_app_proxy_with_progress(
+    params: &ToolkitVpnAppProxyParams,
+    data_root: &Path,
+    events_tx: Option<&broadcast::Sender<RpcNotification>>,
+) -> Result<ToolkitVpnAppProxyResult> {
+    let scope = normalize_socksdroid_scope(params.scope.as_deref()).to_owned();
+    let mut reporter = ToolkitProgressReporter::new(
+        events_tx,
+        "方案二：SocksDroid 全自動透明代理",
+        &params.device_uri,
+        vec![
+            ("connect", "連接與偵測代理"),
+            ("reverse", "建立反向隧道"),
+            ("app", "檢查/安裝代理工具"),
+            ("configure", "自動寫入配置"),
+            ("launch", "啟動並開啟 VPN"),
+        ],
+    );
+
+    reporter.stage(
+        "connect",
+        0.08,
+        None,
+        format!("正在連接 {} 並核對宿主機代理端口...", params.device_uri),
+        None,
+    );
+    let serial = match resolve_device_adb_serial(&params.device_uri).await {
+        Ok(s) => s,
+        Err(e) => {
+            let msg = format!("無法解析裝置 ADB 序號: {} ({e})", params.device_uri);
+            reporter.failed(&msg);
+            anyhow::bail!(msg);
+        }
+    };
+
+    let (server_host, host_port, use_adb_reverse) =
+        match resolve_proxy_endpoint(params.proxy_host_port.as_deref()).await {
+            Ok(ep) => ep,
+            Err(e) => {
+                reporter.failed(e.to_string());
+                return Err(e);
+            }
+        };
+
+    // Probe Root BEFORE establishing `adb reverse` so an `adb root` adbd restart cannot drop the tunnel.
+    let pre_root_mode = if params.auto_configure {
+        detect_adb_root_mode_with_diag(&serial, true).await.0
+    } else {
+        None
+    };
+
+    if use_adb_reverse {
+        reporter.stage(
+            "reverse",
+            0.22,
+            None,
+            format!("正在建立 ADB 反向隧道 tcp:{host_port} -> 宿主機 127.0.0.1:{host_port}..."),
+            None,
+        );
+        if let Err(e) = establish_adb_reverse_with_retry(&serial, host_port).await {
+            let msg = e.to_string();
+            reporter.failed(&msg);
+            anyhow::bail!(msg);
+        }
+    } else {
+        reporter.stage(
+            "reverse",
+            0.22,
+            None,
+            format!("已偵測非本機代理 {server_host}:{host_port}，跳過 ADB 反向隧道改走直連..."),
+            None,
+        );
+    }
+
+    reporter.stage(
+        "app",
+        0.38,
+        None,
+        "正在檢查模擬器是否已安裝 SocksDroid / SuperProxy...",
+        None,
+    );
+    let pkgs_raw = run_adb_command(
+        None,
+        &["-s", &serial, "shell", "pm", "list", "packages"],
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap_or_default();
+    let installed = parse_installed_packages(&pkgs_raw);
+
+    let (app_pkg, app_name, installed_now) = if installed.contains(SOCKSDROID_PACKAGE) {
+        (
+            SOCKSDROID_PACKAGE.to_owned(),
+            "SocksDroid".to_owned(),
+            false,
+        )
+    } else if installed.contains(SUPERPROXY_PACKAGE) {
+        (
+            SUPERPROXY_PACKAGE.to_owned(),
+            "SuperProxy".to_owned(),
+            false,
+        )
+    } else if params.auto_install {
+        let dl_proxy = params
+            .download_proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| Some(format!("socks5h://{server_host}:{host_port}")));
+        reporter.stage(
+            "app",
+            0.46,
+            None,
+            "模擬器尚未安裝輕量代理 App，正在自動下載並安裝開源 SocksDroid (~790KB)...",
+            None,
+        );
+        install_preset_with_progress(
+            &ToolkitInstallPresetParams {
+                device_uri: params.device_uri.clone(),
+                preset_id: "socksdroid".into(),
+                proxy_url: dl_proxy,
+                auto_launch: false,
+            },
+            data_root,
+            events_tx,
+        )
+        .await
+        .context("自動安裝 SocksDroid 失敗（可先於瀏覽器下載 APK 後在下方本地安裝器裝入）")?;
+        (SOCKSDROID_PACKAGE.to_owned(), "SocksDroid".to_owned(), true)
+    } else {
+        let msg = "模擬器尚未安裝 SocksDroid 或 SuperProxy；請勾選自動安裝，或點擊下方預設先安裝 SocksDroid。";
+        reporter.failed(msg);
+        anyhow::bail!(msg);
+    };
+
+    let mut configured = false;
+    let mut config_method = "manual".to_owned();
+    let mut config_note = String::new();
+
+    if app_pkg == SOCKSDROID_PACKAGE && params.auto_configure {
+        if let Some(ref mode) = pre_root_mode {
+            reporter.stage(
+                "configure",
+                0.68,
+                None,
+                format!("偵測到模擬器 Root 權限，正在直接寫入 SocksDroid 配置（{server_host}:{host_port}）..."),
+                None,
+            );
+            match configure_socksdroid_via_root(
+                &serial,
+                mode,
+                &server_host,
+                host_port,
+                &scope,
+                data_root,
+            )
+            .await
+            {
+                Ok(()) => {
+                    configured = true;
+                    config_method = "root_prefs".to_owned();
+                }
+                Err(e) => {
+                    log_warn(
+                        "toolkit",
+                        format!("Root 寫入 SocksDroid 失敗，回退 UI 自動填表：{e}"),
+                    );
+                }
+            }
+        }
+        if !configured {
+            reporter.stage(
+                "configure",
+                0.70,
+                None,
+                format!("正在透過無障礙 UI 自動填入 SocksDroid 設定（{server_host}:{host_port} + 分應用包名）..."),
+                None,
+            );
+            match configure_socksdroid_via_ui(&serial, &server_host, host_port, &scope).await {
+                Ok(()) => {
+                    configured = true;
+                    config_method = "ui_auto".to_owned();
+                }
+                Err(e) => {
+                    log_warn("toolkit", format!("SocksDroid UI 自動填表未完成：{e}"));
+                    config_note = format!("（自動填表未完整：{e}，請手動核對 Server IP={server_host} / Port={host_port}）");
+                }
+            }
+        }
+    }
+
+    reporter.stage(
+        "launch",
+        0.88,
+        None,
+        format!("正在啟動 {app_name} 並開啟 VPN 隧道..."),
+        None,
+    );
+    let mut vpn_connected = false;
+    if app_pkg == SOCKSDROID_PACKAGE {
+        // 1. With Root: directly start `SocksVpnService` (works across all MuMu 12 multi-displays without UI tapping!)
+        if params.auto_connect {
+            if let Some(ref mode) = pre_root_mode {
+                vpn_connected =
+                    start_socksdroid_vpn_via_root(&serial, mode, &server_host, host_port, &scope)
+                        .await;
+            }
+        }
+        // Launch MainActivity so user can see the active switch (prefer display 0 when UI fallback is needed)
+        let launch_args: &[&str] = if !vpn_connected && params.auto_connect {
+            &[
+                "-s",
+                &serial,
+                "shell",
+                "am",
+                "start",
+                "--display",
+                "0",
+                "-n",
+                "net.typeblog.socks/.MainActivity",
+            ]
+        } else {
+            &[
+                "-s",
+                &serial,
+                "shell",
+                "am",
+                "start",
+                "-n",
+                "net.typeblog.socks/.MainActivity",
+            ]
+        };
+        let _ = run_adb_command(None, launch_args, Duration::from_secs(10)).await;
+
+        // 2. Fallback (non-root or first-ever VPN consent dialog): toggle UI switch & verify tun0
+        if params.auto_connect && !vpn_connected {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            vpn_connected = auto_toggle_socksdroid_vpn(&serial).await
+                || is_socksdroid_vpn_tunnel_up(&serial).await;
+        }
+    } else {
+        let _ = launch_package_by_monkey(&serial, &app_pkg).await;
+    }
+
+    let scope_label = match scope.as_str() {
+        "all" => "全模擬器流量",
+        "bypass_cn" => "全模擬器（繞過 FGO 國服）",
+        _ => "僅代理 MM + Google/市場",
+    };
+
+    let msg = if configured && vpn_connected {
+        format!(
+            "方案二已全自動配置並開啟 VPN！已透過{}寫入 {server_host}:{host_port}（DNS 8.8.8.8:53 · {scope_label} · 開機自動連線）並已啟動 VPN 隧道{}，現在可直接登入 MementoMori！",
+            if config_method == "root_prefs" {
+                " Root 快速寫入"
+            } else {
+                "免 Root 自動填表"
+            },
+            if installed_now { "（本次已自動安裝 SocksDroid）" } else { "" }
+        )
+    } else if configured {
+        format!(
+            "方案二已完成一鍵配置！已寫入 {server_host}:{host_port}（DNS 8.8.8.8:53 · {scope_label}）並拉起 {app_name}{}。請在模擬器點一下右上角開關（首次需確認一次系統 VPN 授權）即可登入 MementoMori！",
+            if installed_now { "（本次已自動安裝）" } else { "" }
+        )
+    } else {
+        format!(
+            "已設定目標代理 {server_host}:{host_port} 並拉起 {app_name}{}{}。請於 {app_name} 確認 Server IP = {server_host}、Port = {host_port} 後點開開關即可。",
+            if installed_now { "（本次已自動安裝）" } else { "" },
+            config_note
+        )
+    };
+    reporter.done(&msg);
+    log_info("toolkit", &msg);
+
+    Ok(ToolkitVpnAppProxyResult {
+        ok: true,
+        device_uri: params.device_uri.clone(),
+        adb_serial: serial,
+        app_package: app_pkg,
+        app_name,
+        installed_now,
+        reverse_port: host_port,
+        server_address: server_host,
+        configured,
+        config_method,
+        vpn_connected,
+        scope,
+        message: msg,
+    })
+}
+
+/// Maps Android `ro.product.cpu.abi` to the official `SagerNet/sing-box` Android release arch name.
+pub fn map_android_abi_to_singbox_arch(cpu_abi: &str) -> Result<&'static str> {
+    let norm = cpu_abi.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "x86_64" | "amd64" => Ok("amd64"),
+        "arm64-v8a" | "aarch64" | "arm64" => Ok("arm64"),
+        "armeabi-v7a" | "armeabi" | "arm" => Ok("arm"),
+        "x86" | "i686" | "386" => Ok("386"),
+        other => anyhow::bail!(
+            "不支援的模擬器 CPU 架構 `{other}`（支援 x86_64 / arm64-v8a / armeabi-v7a / x86）"
+        ),
+    }
+}
+
+pub fn singbox_android_download_url(arch: &str) -> String {
+    format!(
+        "https://github.com/SagerNet/sing-box/releases/download/v{SING_BOX_VERSION}/sing-box-{SING_BOX_VERSION}-android-{arch}.tar.gz"
+    )
+}
+
+/// Generates a `sing-box` v1.14-compatible transparent redirect + optional DNS hijack JSON config
+/// forwarding traffic to `<server_host>:<host_port>` (either `127.0.0.1` via `adb reverse` or a
+/// directly reachable LAN/remote proxy such as `192.168.51.160:37905`).
+pub fn render_singbox_tproxy_config(
+    server_host: &str,
+    host_port: u16,
+    protocol: &str,
+    hijack_dns: bool,
+) -> String {
+    let outbound =
+        if protocol.eq_ignore_ascii_case("socks") || protocol.eq_ignore_ascii_case("socks5") {
+            serde_json::json!({
+                "type": "socks",
+                "tag": "proxy",
+                "server": server_host,
+                "server_port": host_port,
+                "version": "5"
+            })
+        } else {
+            serde_json::json!({
+                "type": "http",
+                "tag": "proxy",
+                "server": server_host,
+                "server_port": host_port
+            })
+        };
+
+    let mut inbounds = vec![serde_json::json!({
+        "type": "redirect",
+        "tag": "redirect-in",
+        "listen": "0.0.0.0",
+        "listen_port": TPROXY_REDIRECT_PORT
+    })];
+    let mut rules = vec![serde_json::json!({
+        "action": "sniff",
+        "sniffer": ["dns", "tls", "http"],
+        "timeout": "300ms"
+    })];
+
+    let cfg = if hijack_dns {
+        inbounds.push(serde_json::json!({
+            "type": "direct",
+            "tag": "dns-in",
+            "listen": "0.0.0.0",
+            "listen_port": TPROXY_DNS_PORT,
+            "override_address": "8.8.8.8",
+            "override_port": 53
+        }));
+        rules.push(serde_json::json!({
+            "protocol": "dns",
+            "action": "hijack-dns"
+        }));
+        serde_json::json!({
+            "log": { "level": "info", "timestamp": true },
+            "dns": {
+                "servers": [
+                    {
+                        "tag": "remote-dns",
+                        "type": "tcp",
+                        "server": "8.8.8.8",
+                        "server_port": 53,
+                        "detour": "proxy"
+                    }
+                ],
+                "final": "remote-dns"
+            },
+            "inbounds": inbounds,
+            "outbounds": [
+                outbound,
+                { "type": "direct", "tag": "direct" }
+            ],
+            "route": {
+                "rules": rules,
+                "final": "proxy"
+            }
+        })
+    } else {
+        serde_json::json!({
+            "log": { "level": "info", "timestamp": true },
+            "inbounds": inbounds,
+            "outbounds": [
+                outbound,
+                { "type": "direct", "tag": "direct" }
+            ],
+            "route": {
+                "rules": rules,
+                "final": "proxy"
+            }
+        })
+    };
+
+    serde_json::to_string_pretty(&cfg).unwrap_or_else(|_| "{}".to_owned())
+}
+
+/// Parses `adb shell pm list packages -U` output (`package:<pkg> uid:<uid>`) for target packages.
+pub fn parse_android_package_uids(pm_output: &str, target_packages: &[&str]) -> Vec<(String, u32)> {
+    let target_set: HashSet<&str> = target_packages.iter().copied().collect();
+    let mut seen_uids = HashSet::new();
+    let mut out = Vec::new();
+    for line in pm_output.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("package:") else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let Some(pkg) = parts.next() else {
+            continue;
+        };
+        if !target_set.contains(pkg) {
+            continue;
+        }
+        for tok in parts {
+            if let Some(uid_raw) = tok.strip_prefix("uid:") {
+                let first_uid = uid_raw.split(',').next().unwrap_or("");
+                if let Ok(uid) = first_uid.parse::<u32>() {
+                    if uid > 0 && seen_uids.insert(uid) {
+                        out.push((pkg.to_owned(), uid));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Builds an idempotent cleanup shell script for the root transparent proxy inside Android.
+pub fn build_tproxy_down_script() -> String {
+    format!(
+        "#!/system/bin/sh\n\
+         while iptables -t nat -D OUTPUT -j {TPROXY_IPTABLES_CHAIN} 2>/dev/null; do :; done\n\
+         iptables -t nat -F {TPROXY_IPTABLES_CHAIN} 2>/dev/null || true\n\
+         iptables -t nat -X {TPROXY_IPTABLES_CHAIN} 2>/dev/null || true\n\
+         if [ -f {SING_BOX_REMOTE_PID} ]; then\n\
+           OLD_PID=$(cat {SING_BOX_REMOTE_PID} 2>/dev/null)\n\
+           if [ -n \"$OLD_PID\" ]; then kill \"$OLD_PID\" 2>/dev/null || true; fi\n\
+           rm -f {SING_BOX_REMOTE_PID}\n\
+         fi\n\
+         pkill -f '{SING_BOX_REMOTE_BIN}' 2>/dev/null || true\n\
+         rm -f {SING_BOX_REMOTE_STATE}\n\
+         echo EPH_TPROXY_STOPPED\n"
+    )
+}
+
+/// Builds an atomic startup + iptables apply shell script for the root transparent proxy inside Android.
+/// When `bypass_proxy_ip` is a valid IPv4 address (for LAN/remote upstream proxies), adds an explicit
+/// `-d <ip>/32 -j RETURN` rule at the top of the chain to prevent any possibility of routing loops.
+pub fn build_tproxy_up_script(
+    uids: &[u32],
+    scope_all: bool,
+    hijack_dns: bool,
+    bypass_proxy_ip: Option<&str>,
+) -> String {
+    let mut s = String::new();
+    s.push_str("#!/system/bin/sh\nset -e\n");
+    s.push_str(&format!(
+        "chmod 755 {SING_BOX_REMOTE_BIN}\n\
+         {SING_BOX_REMOTE_BIN} check -c {SING_BOX_REMOTE_CFG}\n\
+         while iptables -t nat -D OUTPUT -j {TPROXY_IPTABLES_CHAIN} 2>/dev/null; do :; done\n\
+         iptables -t nat -F {TPROXY_IPTABLES_CHAIN} 2>/dev/null || true\n\
+         iptables -t nat -X {TPROXY_IPTABLES_CHAIN} 2>/dev/null || true\n\
+         if [ -f {SING_BOX_REMOTE_PID} ]; then\n\
+           OLD_PID=$(cat {SING_BOX_REMOTE_PID} 2>/dev/null)\n\
+           if [ -n \"$OLD_PID\" ]; then kill \"$OLD_PID\" 2>/dev/null || true; fi\n\
+         fi\n\
+         pkill -f '{SING_BOX_REMOTE_BIN}' 2>/dev/null || true\n\
+         sleep 1\n\
+         nohup {SING_BOX_REMOTE_BIN} run -c {SING_BOX_REMOTE_CFG} </dev/null >{SING_BOX_REMOTE_LOG} 2>&1 &\n\
+         SB_PID=$!\n\
+         echo \"$SB_PID\" > {SING_BOX_REMOTE_PID}\n\
+         sleep 1\n\
+         if ! kill -0 \"$SB_PID\" 2>/dev/null; then\n\
+           echo 'EPH_SINGBOX_DIED'\n\
+           tail -n 30 {SING_BOX_REMOTE_LOG} 2>/dev/null || true\n\
+           exit 1\n\
+         fi\n\
+         iptables -t nat -N {TPROXY_IPTABLES_CHAIN}\n\
+         iptables -t nat -A {TPROXY_IPTABLES_CHAIN} -d 127.0.0.0/8 -j RETURN\n"
+    ));
+
+    if let Some(ip) = bypass_proxy_ip.and_then(|raw| raw.parse::<std::net::Ipv4Addr>().ok()) {
+        if !ip.is_loopback() {
+            s.push_str(&format!(
+                "iptables -t nat -A {TPROXY_IPTABLES_CHAIN} -d {ip}/32 -j RETURN\n"
+            ));
+        }
+    }
+
+    if hijack_dns {
+        s.push_str(&format!(
+            "iptables -t nat -A {TPROXY_IPTABLES_CHAIN} -p udp --dport 53 -j REDIRECT --to-ports {TPROXY_DNS_PORT}\n"
+        ));
+    }
+
+    for cidr in [
+        "0.0.0.0/8",
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "224.0.0.0/4",
+        "240.0.0.0/4",
+    ] {
+        s.push_str(&format!(
+            "iptables -t nat -A {TPROXY_IPTABLES_CHAIN} -d {cidr} -j RETURN\n"
+        ));
+    }
+
+    if scope_all {
+        s.push_str(&format!(
+            "iptables -t nat -A {TPROXY_IPTABLES_CHAIN} -p tcp -j REDIRECT --to-ports {TPROXY_REDIRECT_PORT}\n"
+        ));
+    } else {
+        for &uid in uids {
+            s.push_str(&format!(
+                "iptables -t nat -A {TPROXY_IPTABLES_CHAIN} -m owner --uid-owner {uid} -p tcp -j REDIRECT --to-ports {TPROXY_REDIRECT_PORT}\n"
+            ));
+        }
+    }
+
+    s.push_str(&format!(
+        "iptables -t nat -I OUTPUT 1 -j {TPROXY_IPTABLES_CHAIN}\n\
+         echo EPH_TPROXY_STARTED\n"
+    ));
+    s
+}
+
+/// Extracts the `sing-box` ELF binary from a `.tar.gz` release archive and verifies ELF magic.
+pub fn extract_singbox_binary_from_targz(archive_path: &Path, out_path: &Path) -> Result<()> {
+    let file = std::fs::File::open(archive_path)
+        .with_context(|| format!("無法讀取壓縮檔: {}", archive_path.display()))?;
+    let gz = GzDecoder::new(file);
+    let mut archive = tar::Archive::new(gz);
+
+    let tmp_out = out_path.with_extension("tmp");
+    let mut extracted = false;
+    for entry_res in archive.entries()? {
+        let mut entry = entry_res?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path = entry.path()?;
+        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if fname == "sing-box" {
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut out_file = std::fs::File::create(&tmp_out)?;
+            std::io::copy(&mut entry, &mut out_file)?;
+            extracted = true;
+            break;
+        }
+    }
+
+    if !extracted {
+        let _ = std::fs::remove_file(&tmp_out);
+        anyhow::bail!("壓縮檔中未找到 `sing-box` 執行檔");
+    }
+
+    let mut head = [0u8; 4];
+    {
+        let mut f = std::fs::File::open(&tmp_out)?;
+        f.read_exact(&mut head)
+            .context("解壓出的 sing-box 檔案過小")?;
+    }
+    if &head != ELF_MAGIC {
+        let _ = std::fs::remove_file(&tmp_out);
+        anyhow::bail!("解壓出的 sing-box 不是有效的 Android/Linux ELF 執行檔");
+    }
+
+    if out_path.exists() {
+        let _ = std::fs::remove_file(out_path);
+    }
+    std::fs::rename(&tmp_out, out_path)?;
+    Ok(())
+}
+
+async fn download_gzip_archive_to_cache(
+    url: &str,
+    proxy_url: Option<&str>,
+    downloads_dir: &Path,
+    filename_hint: &str,
+    reporter: &mut ToolkitProgressReporter<'_>,
+) -> Result<PathBuf> {
+    use std::io::Write;
+
+    std::fs::create_dir_all(downloads_dir)?;
+    let mut client_builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(900))
+        .user_agent("EphemerisToolkit/1.0");
+    if let Some(proxy_raw) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let proxy = reqwest::Proxy::all(proxy_raw)
+            .with_context(|| format!("無效的下載代理地址：{proxy_raw}"))?;
+        client_builder = client_builder.proxy(proxy);
+    }
+    let client = client_builder.build()?;
+
+    reporter.stage(
+        "binary",
+        0.30,
+        Some(0.0),
+        format!("首次啟用需下載官方 sing-box Android 核心：{url}"),
+        None,
+    );
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("下載 sing-box 失敗：{url}"))?;
+    if !resp.status().is_success() {
+        anyhow::bail!("下載 sing-box 回應 HTTP {}", resp.status().as_u16());
+    }
+    let total_len = resp.content_length();
+    let out_path = downloads_dir.join(filename_hint);
+    let part_path = downloads_dir.join(format!("{filename_hint}.part"));
+    let started = Instant::now();
+
+    let res: Result<u64> = async {
+        let file = std::fs::File::create(&part_path)?;
+        let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
+        let mut magic_buf = Vec::with_capacity(2);
+        let mut magic_checked = false;
+        let mut downloaded: u64 = 0;
+        let mut last_emit = Instant::now() - Duration::from_secs(1);
+
+        while let Some(chunk) = resp.chunk().await? {
+            if !magic_checked {
+                let take = (2 - magic_buf.len()).min(chunk.len());
+                magic_buf.extend_from_slice(&chunk[..take]);
+                if magic_buf.len() == 2 {
+                    if magic_buf.as_slice() != GZIP_MAGIC {
+                        anyhow::bail!("下載的 sing-box 檔案不是有效的 .tar.gz 壓縮檔");
+                    }
+                    magic_checked = true;
+                }
+            }
+            writer.write_all(&chunk)?;
+            downloaded += chunk.len() as u64;
+            if last_emit.elapsed() >= Duration::from_millis(250) {
+                last_emit = Instant::now();
+                let dl_mb = downloaded as f64 / (1024.0 * 1024.0);
+                let speed = dl_mb / started.elapsed().as_secs_f64().max(0.05);
+                if let Some(total) = total_len.filter(|&t| t > 0) {
+                    let frac = (downloaded as f32 / total as f32).clamp(0.0, 1.0);
+                    let total_mb = total as f64 / (1024.0 * 1024.0);
+                    reporter.stage(
+                        "binary",
+                        0.30 + frac * 0.35,
+                        Some(frac),
+                        format!(
+                            "正在下載 sing-box Android 核心：{dl_mb:.1} / {total_mb:.1} MB ({:.0}%) · {speed:.1} MB/s",
+                            frac * 100.0
+                        ),
+                        Some((downloaded, Some(total))),
+                    );
+                } else {
+                    reporter.stage(
+                        "binary",
+                        0.45,
+                        None,
+                        format!("正在下載 sing-box Android 核心：{dl_mb:.1} MB · {speed:.1} MB/s"),
+                        Some((downloaded, None)),
+                    );
+                }
+            }
+        }
+        if !magic_checked {
+            anyhow::bail!("下載的 sing-box 檔案為空或已損毀");
+        }
+        writer.flush()?;
+        Ok(downloaded)
+    }
+    .await;
+
+    match res {
+        Ok(_) => {
+            if out_path.exists() {
+                let _ = std::fs::remove_file(&out_path);
+            }
+            std::fs::rename(&part_path, &out_path)?;
+            Ok(out_path)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&part_path);
+            Err(e)
+        }
+    }
+}
+
+async fn ensure_local_singbox_binary(
+    arch: &str,
+    local_override: Option<&str>,
+    download_proxy_url: Option<&str>,
+    data_root: &Path,
+    reporter: &mut ToolkitProgressReporter<'_>,
+) -> Result<PathBuf> {
+    let bin_dir = data_root.join("toolkit").join("bin");
+    std::fs::create_dir_all(&bin_dir)?;
+    let cached_bin = bin_dir.join(format!("sing-box-{SING_BOX_VERSION}-android-{arch}"));
+
+    if let Some(local_raw) = local_override.map(str::trim).filter(|s| !s.is_empty()) {
+        let local_path = PathBuf::from(local_raw.trim_matches('"'));
+        if !local_path.is_file() {
+            anyhow::bail!("指定的本地 sing-box 檔案不存在：{}", local_path.display());
+        }
+        let mut head = [0u8; 4];
+        {
+            let mut f = std::fs::File::open(&local_path)?;
+            let _ = f.read(&mut head)?;
+        }
+        if &head == ELF_MAGIC {
+            return Ok(local_path);
+        }
+        if &head[..2] == GZIP_MAGIC {
+            extract_singbox_binary_from_targz(&local_path, &cached_bin)?;
+            return Ok(cached_bin);
+        }
+        anyhow::bail!(
+            "本地檔案既不是 ELF 執行檔也不是 .tar.gz 壓縮檔：{}",
+            local_path.display()
+        );
+    }
+
+    if cached_bin.is_file() {
+        let mut head = [0u8; 4];
+        if let Ok(mut f) = std::fs::File::open(&cached_bin) {
+            if f.read_exact(&mut head).is_ok() && &head == ELF_MAGIC {
+                reporter.stage(
+                    "binary",
+                    0.55,
+                    Some(1.0),
+                    format!("已命中本機 sing-box ({arch}) 快取，跳過下載"),
+                    None,
+                );
+                return Ok(cached_bin);
+            }
+        }
+    }
+
+    let url = singbox_android_download_url(arch);
+    let downloads_dir = data_root.join("toolkit").join("downloads");
+    let fname = format!("sing-box-{SING_BOX_VERSION}-android-{arch}.tar.gz");
+    let tgz_path =
+        download_gzip_archive_to_cache(&url, download_proxy_url, &downloads_dir, &fname, reporter)
+            .await?;
+
+    reporter.stage(
+        "binary",
+        0.66,
+        None,
+        "正在解壓 sing-box Android ELF 核心...",
+        None,
+    );
+    let cached_clone = cached_bin.clone();
+    tokio::task::spawn_blocking(move || {
+        extract_singbox_binary_from_targz(&tgz_path, &cached_clone)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("解壓執行緒異常: {e}"))??;
+
+    Ok(cached_bin)
+}
+
+/// Solution 3: Manages an atomic, zero-VPN-prompt, in-emulator Root transparent proxy
+/// (`adb reverse` + `sing-box` redirect/DNS hijack + `iptables -t nat EPHEMERIS_TPROXY`),
+/// keeping the Windows host completely off TUN mode.
+pub async fn manage_root_tproxy_with_progress(
+    params: &ToolkitRootTproxyParams,
+    data_root: &Path,
+    events_tx: Option<&broadcast::Sender<RpcNotification>>,
+) -> Result<ToolkitRootTproxyResult> {
+    let action = params.action.trim().to_ascii_lowercase();
+    if !matches!(action.as_str(), "enable" | "disable" | "status") {
+        anyhow::bail!(
+            "不支援的 Root 透明代理動作 `{}`（僅支援 enable / disable / status）",
+            params.action
+        );
+    }
+
+    let serial = resolve_device_adb_serial(&params.device_uri)
+        .await
+        .with_context(|| format!("無法解析裝置 ADB 序號: {}", params.device_uri))?;
+    let cpu_abi = run_adb_command(
+        None,
+        &["-s", &serial, "shell", "getprop", "ro.product.cpu.abi"],
+        Duration::from_secs(6),
+    )
+    .await
+    .map(|s| s.trim().to_owned())
+    .unwrap_or_else(|_| "unknown".into());
+
+    let (root_mode, root_diag) = detect_adb_root_mode_with_diag(&serial, true).await;
+    let scope = match params
+        .scope
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("all") => "all".to_owned(),
+        _ => "mm_and_gms".to_owned(),
+    };
+
+    if action == "status" {
+        let Some(ref mode) = root_mode else {
+            return Ok(ToolkitRootTproxyResult {
+                ok: true,
+                active: false,
+                root_available: false,
+                device_uri: params.device_uri.clone(),
+                adb_serial: serial,
+                cpu_abi,
+                proxy_port: None,
+                proxy_protocol: "http".into(),
+                scope,
+                hijack_dns: params.hijack_dns,
+                matched_uids: Vec::new(),
+                message: format!(
+                    "未偵測到模擬器 Root 權限（探測細節：{root_diag}）。若已在 MuMu 12「開發者選項 → Root 權限」開啟，請確認模擬器畫面是否彈出 Root 授權確認視窗並點允許，或重啟模擬器後重試。"
+                ),
+            });
+        };
+        let (active, detail) = query_root_tproxy_runtime(&serial, mode).await;
+        return Ok(ToolkitRootTproxyResult {
+            ok: true,
+            active,
+            root_available: true,
+            device_uri: params.device_uri.clone(),
+            adb_serial: serial,
+            cpu_abi,
+            proxy_port: None,
+            proxy_protocol: "http".into(),
+            scope,
+            hijack_dns: params.hijack_dns,
+            matched_uids: Vec::new(),
+            message: detail
+                .unwrap_or_else(|| format!("Root 權限已就緒（{root_diag}），目前透明代理未啟用。")),
+        });
+    }
+
+    let Some(ref mode) = root_mode else {
+        anyhow::bail!(
+            "未偵測到模擬器 Root 權限（探測細節：{root_diag}）。若已在 MuMu 12「開發者選項 → Root 權限」開啟，請查看模擬器畫面是否彈出 Root 授權確認視窗並點允許，或重啟模擬器後重試；也可直接使用已驗證可行的方案二（SocksDroid 一鍵自動配置）。"
+        );
+    };
+
+    let tmp_dir = data_root.join("toolkit").join("tproxy_tmp");
+    std::fs::create_dir_all(&tmp_dir)?;
+
+    if action == "disable" {
+        let down_local = tmp_dir.join("ephemeris_tproxy_down.sh");
+        std::fs::write(&down_local, build_tproxy_down_script().as_bytes())?;
+        let down_str = down_local.to_string_lossy().into_owned();
+        run_adb_command(
+            None,
+            &["-s", &serial, "push", &down_str, TPROXY_REMOTE_DOWN_SH],
+            Duration::from_secs(10),
+        )
+        .await
+        .context("推送還原腳本至模擬器失敗")?;
+        let _ = run_adb_root_shell(
+            &serial,
+            mode,
+            &format!("sh {TPROXY_REMOTE_DOWN_SH}"),
+            Duration::from_secs(15),
+        )
+        .await?;
+
+        let msg = format!(
+            "已徹底停用並還原 {serial} 的 Root 透明代理（已移除 iptables {TPROXY_IPTABLES_CHAIN} 鏈並停止 sing-box 核心）。"
+        );
+        log_info("toolkit", &msg);
+        return Ok(ToolkitRootTproxyResult {
+            ok: true,
+            active: false,
+            root_available: true,
+            device_uri: params.device_uri.clone(),
+            adb_serial: serial,
+            cpu_abi,
+            proxy_port: None,
+            proxy_protocol: "http".into(),
+            scope,
+            hijack_dns: params.hijack_dns,
+            matched_uids: Vec::new(),
+            message: msg,
+        });
+    }
+
+    // `enable` flow with live staged progress
+    let mut reporter = ToolkitProgressReporter::new(
+        events_tx,
+        "方案一：MuMu Root 一鍵透明代理",
+        &params.device_uri,
+        vec![
+            ("connect", "核對 Root 與代理"),
+            ("reverse", "建立反向隧道"),
+            ("binary", "準備 sing-box 核心"),
+            ("push", "推送核心與設定"),
+            ("apply", "啟動核心並寫入 iptables"),
+        ],
+    );
+
+    reporter.stage(
+        "connect",
+        0.08,
+        None,
+        format!("已確認 {serial} 具備 Root 權限（架構 {cpu_abi}），正在偵測宿主機代理端口..."),
+        None,
+    );
+    let arch = match map_android_abi_to_singbox_arch(&cpu_abi) {
+        Ok(a) => a,
+        Err(e) => {
+            reporter.failed(e.to_string());
+            return Err(e);
+        }
+    };
+    let (server_host, host_port, use_adb_reverse) =
+        match resolve_proxy_endpoint(params.proxy_host_port.as_deref()).await {
+            Ok(ep) => ep,
+            Err(e) => {
+                reporter.failed(e.to_string());
+                return Err(e);
+            }
+        };
+    // Default to `http` for sing-box (works on Clash Mixed/HTTP, v2rayN 10809, Privoxy); auto-picks `socks5` for 10808/1080/2080.
+    let proxy_protocol =
+        resolve_proxy_protocol(params.proxy_protocol.as_deref(), host_port, "http").to_owned();
+
+    if use_adb_reverse {
+        reporter.stage(
+            "reverse",
+            0.18,
+            None,
+            format!("正在建立 ADB 反向隧道 tcp:{host_port} -> 宿主機 127.0.0.1:{host_port}..."),
+            None,
+        );
+        if let Err(e) = establish_adb_reverse_with_retry(&serial, host_port).await {
+            let msg = e.to_string();
+            reporter.failed(&msg);
+            anyhow::bail!(msg);
+        }
+    } else {
+        reporter.stage(
+            "reverse",
+            0.18,
+            None,
+            format!("已偵測非本機代理 {server_host}:{host_port}，跳過 ADB 反向隧道改走直連..."),
+            None,
+        );
+    }
+
+    let dl_proxy = params
+        .download_proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            let scheme = if proxy_protocol == "socks5" {
+                "socks5h"
+            } else {
+                "http"
+            };
+            Some(format!("{scheme}://{server_host}:{host_port}"))
+        });
+
+    let local_bin = match ensure_local_singbox_binary(
+        arch,
+        params.local_singbox_path.as_deref(),
+        dl_proxy.as_deref(),
+        data_root,
+        &mut reporter,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            reporter.failed(e.to_string());
+            return Err(e);
+        }
+    };
+
+    reporter.stage(
+        "push",
+        0.72,
+        None,
+        "正在同步 sing-box 核心與設定檔至模擬器 /data/local/tmp/...",
+        None,
+    );
+
+    let local_size = std::fs::metadata(&local_bin).map(|m| m.len()).unwrap_or(0);
+    let remote_size = run_adb_command(
+        None,
+        &[
+            "-s",
+            &serial,
+            "shell",
+            &format!("wc -c < {SING_BOX_REMOTE_BIN} 2>/dev/null || echo 0"),
+        ],
+        Duration::from_secs(6),
+    )
+    .await
+    .ok()
+    .and_then(|s| s.trim().parse::<u64>().ok())
+    .unwrap_or(0);
+
+    if remote_size != local_size || local_size == 0 {
+        let local_bin_str = local_bin.to_string_lossy().into_owned();
+        if let Err(e) = run_adb_command(
+            None,
+            &["-s", &serial, "push", &local_bin_str, SING_BOX_REMOTE_BIN],
+            Duration::from_secs(90),
+        )
+        .await
+        {
+            let msg = format!("推送 sing-box 至模擬器失敗：{e}");
+            reporter.failed(&msg);
+            anyhow::bail!(msg);
+        }
+    }
+
+    let scope_all = scope == "all";
+    let mut matched_pairs: Vec<(String, u32)> = Vec::new();
+    if !scope_all {
+        let pm_u = run_adb_command(
+            None,
+            &["-s", &serial, "shell", "pm", "list", "packages", "-U"],
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_or_default();
+        matched_pairs = parse_android_package_uids(&pm_u, TPROXY_MM_GMS_PACKAGES);
+        if matched_pairs.is_empty() {
+            let msg = "未在模擬器內找到 MementoMori / GMS 套件 UID（尚未安裝遊戲與谷歌框架？），請先安裝遊戲或將範圍切換為「整個模擬器全部 App」。";
+            reporter.failed(msg);
+            anyhow::bail!(msg);
+        }
+    }
+
+    let uids: Vec<u32> = matched_pairs.iter().map(|(_, u)| *u).collect();
+    let matched_uid_labels: Vec<String> = matched_pairs
+        .iter()
+        .map(|(pkg, uid)| format!("{pkg} (uid={uid})"))
+        .collect();
+
+    let cfg_json =
+        render_singbox_tproxy_config(&server_host, host_port, &proxy_protocol, params.hijack_dns);
+    let up_sh = build_tproxy_up_script(
+        &uids,
+        scope_all,
+        params.hijack_dns,
+        (!use_adb_reverse).then_some(server_host.as_str()),
+    );
+    let down_sh = build_tproxy_down_script();
+    let state_line = format!(
+        "{server_host}:{host_port} ({proxy_protocol}) · {} · DNS劫持{}",
+        if scope_all {
+            "全模擬器流量".to_owned()
+        } else {
+            format!("僅 MM/GMS ({} 個套件)", matched_pairs.len())
+        },
+        if params.hijack_dns { "開" } else { "關" }
+    );
+
+    let cfg_local = tmp_dir.join("ephemeris_tproxy.json");
+    let up_local = tmp_dir.join("ephemeris_tproxy_up.sh");
+    let down_local = tmp_dir.join("ephemeris_tproxy_down.sh");
+    let state_local = tmp_dir.join("ephemeris_tproxy.state");
+    std::fs::write(&cfg_local, cfg_json.as_bytes())?;
+    std::fs::write(&up_local, up_sh.as_bytes())?;
+    std::fs::write(&down_local, down_sh.as_bytes())?;
+    std::fs::write(&state_local, state_line.as_bytes())?;
+
+    for (local, remote) in [
+        (&cfg_local, SING_BOX_REMOTE_CFG),
+        (&up_local, TPROXY_REMOTE_UP_SH),
+        (&down_local, TPROXY_REMOTE_DOWN_SH),
+        (&state_local, SING_BOX_REMOTE_STATE),
+    ] {
+        let local_s = local.to_string_lossy().into_owned();
+        if let Err(e) = run_adb_command(
+            None,
+            &["-s", &serial, "push", &local_s, remote],
+            Duration::from_secs(15),
+        )
+        .await
+        {
+            let msg = format!("推送 {remote} 失敗：{e}");
+            reporter.failed(&msg);
+            anyhow::bail!(msg);
+        }
+    }
+
+    reporter.stage(
+        "apply",
+        0.88,
+        None,
+        "正在以 Root 啟動 sing-box 並寫入原子 iptables 透明轉發規則...",
+        None,
+    );
+    let apply_out = match run_adb_root_shell(
+        &serial,
+        mode,
+        &format!("sh {TPROXY_REMOTE_UP_SH}"),
+        Duration::from_secs(20),
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(e) => {
+            let msg = format!("啟動 Root 透明代理失敗：{e}");
+            reporter.failed(&msg);
+            anyhow::bail!(msg);
+        }
+    };
+    if !apply_out.contains("EPH_TPROXY_STARTED") {
+        let msg = format!("Root 透明代理未回報成功訊號，輸出：{}", apply_out.trim());
+        reporter.failed(&msg);
+        anyhow::bail!(msg);
+    }
+
+    let (active, detail) = query_root_tproxy_runtime(&serial, mode).await;
+    if !active {
+        let msg = format!(
+            "啟動腳本已執行但驗證未通過（{}）",
+            detail.unwrap_or_else(|| "進程或規則未生效".into())
+        );
+        reporter.failed(&msg);
+        anyhow::bail!(msg);
+    }
+
+    let msg = format!(
+        "Root 透明代理已生效！{state_line}。宿主機無需開 TUN、模擬器內零 VPN 彈窗，現在可直接登入 MementoMori（不需要時隨時點「停用並還原」）。"
+    );
+    reporter.done(&msg);
+    log_info("toolkit", &msg);
+
+    Ok(ToolkitRootTproxyResult {
+        ok: true,
+        active: true,
+        root_available: true,
+        device_uri: params.device_uri.clone(),
+        adb_serial: serial,
+        cpu_abi,
+        proxy_port: Some(host_port),
+        proxy_protocol,
+        scope,
+        hijack_dns: params.hijack_dns,
+        matched_uids: matched_uid_labels,
+        message: msg,
     })
 }
 
@@ -2476,5 +4648,224 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
     ProxyServer    REG_SZ    127.0.0.1:7897
 "#;
         assert_eq!(parse_windows_registry_proxy(reg_disabled), None);
+    }
+
+    #[test]
+    fn socksdroid_preset_and_singbox_config_helpers_work() {
+        let presets = list_toolkit_presets();
+        let sd = presets.iter().find(|p| p.id == "socksdroid").unwrap();
+        assert_eq!(sd.package_name, SOCKSDROID_PACKAGE);
+        assert!(sd
+            .download_url
+            .as_deref()
+            .unwrap()
+            .ends_with("socksdroid-1.0.4.apk"));
+
+        assert_eq!(map_android_abi_to_singbox_arch("x86_64").unwrap(), "amd64");
+        assert_eq!(
+            map_android_abi_to_singbox_arch("arm64-v8a").unwrap(),
+            "arm64"
+        );
+        assert_eq!(
+            map_android_abi_to_singbox_arch("armeabi-v7a").unwrap(),
+            "arm"
+        );
+        assert_eq!(map_android_abi_to_singbox_arch("x86").unwrap(), "386");
+        assert!(map_android_abi_to_singbox_arch("mips64").is_err());
+
+        let cfg_http: serde_json::Value = serde_json::from_str(&render_singbox_tproxy_config(
+            "127.0.0.1",
+            7897,
+            "http",
+            true,
+        ))
+        .unwrap();
+        assert_eq!(cfg_http["outbounds"][0]["type"], "http");
+        assert_eq!(cfg_http["outbounds"][0]["server"], "127.0.0.1");
+        assert_eq!(cfg_http["outbounds"][0]["server_port"], 7897);
+        assert_eq!(cfg_http["dns"]["servers"][0]["detour"], "proxy");
+        assert_eq!(cfg_http["inbounds"][0]["type"], "redirect");
+        assert_eq!(cfg_http["inbounds"][1]["type"], "direct");
+        assert_eq!(cfg_http["route"]["rules"][0]["action"], "sniff");
+        assert_eq!(cfg_http["route"]["rules"][1]["action"], "hijack-dns");
+
+        let cfg_lan: serde_json::Value = serde_json::from_str(&render_singbox_tproxy_config(
+            "192.168.51.160",
+            37905,
+            "socks5",
+            false,
+        ))
+        .unwrap();
+        assert_eq!(cfg_lan["outbounds"][0]["type"], "socks");
+        assert_eq!(cfg_lan["outbounds"][0]["server"], "192.168.51.160");
+        assert_eq!(cfg_lan["outbounds"][0]["server_port"], 37905);
+        assert_eq!(cfg_lan["outbounds"][0]["version"], "5");
+        assert!(cfg_lan.get("dns").is_none());
+    }
+
+    #[test]
+    fn parses_uids_and_orders_iptables_rules_without_loop() {
+        let pm_u = "\
+package:com.android.systemui uid:10025
+package:jp.boi.mementomori.android uid:10142
+package:com.google.android.gms uid:10099,10099
+package:com.bilibili.fgo uid:10188
+";
+        let matched = parse_android_package_uids(pm_u, TPROXY_MM_GMS_PACKAGES);
+        assert_eq!(
+            matched,
+            vec![
+                ("jp.boi.mementomori.android".to_owned(), 10142),
+                ("com.google.android.gms".to_owned(), 10099),
+            ]
+        );
+
+        let up = build_tproxy_up_script(&[10142, 10099], false, true, Some("192.168.51.160"));
+        let pos_loopback = up.find("-d 127.0.0.0/8 -j RETURN").unwrap();
+        let pos_proxy_ip = up.find("-d 192.168.51.160/32 -j RETURN").unwrap();
+        let pos_dns = up
+            .find("-p udp --dport 53 -j REDIRECT --to-ports 1053")
+            .unwrap();
+        let pos_rfc1918 = up.find("-d 10.0.0.0/8 -j RETURN").unwrap();
+        let pos_uid = up
+            .find("-m owner --uid-owner 10142 -p tcp -j REDIRECT --to-ports 12345")
+            .unwrap();
+        assert!(pos_loopback < pos_proxy_ip);
+        assert!(pos_proxy_ip < pos_dns);
+        assert!(pos_dns < pos_rfc1918);
+        assert!(pos_rfc1918 < pos_uid);
+
+        let down = build_tproxy_down_script();
+        assert!(down.contains("iptables -t nat -D OUTPUT -j EPHEMERIS_TPROXY"));
+        assert!(down.contains("iptables -t nat -X EPHEMERIS_TPROXY"));
+
+        assert_eq!(
+            parse_root_tproxy_probe("EPH_TP_PID=1 EPH_TP_IPT=1 STATE=端口 7897"),
+            (true, Some("端口 7897".to_owned()))
+        );
+        assert_eq!(
+            parse_root_tproxy_probe("EPH_TP_PID=0 EPH_TP_IPT=0 STATE="),
+            (false, None)
+        );
+    }
+
+    #[test]
+    fn extracts_singbox_elf_from_targz_and_rejects_non_elf() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+
+        let tmp = std::env::temp_dir().join(format!("eph-sb-tar-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let make_tgz = |name: &str, payload: &[u8]| -> PathBuf {
+            let tgz = tmp.join(name);
+            let f = std::fs::File::create(&tgz).unwrap();
+            let enc = GzEncoder::new(f, Compression::fast());
+            let mut tar = tar::Builder::new(enc);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            tar.append_data(
+                &mut header,
+                "sing-box-1.14.11-android-amd64/sing-box",
+                payload,
+            )
+            .unwrap();
+            tar.finish().unwrap();
+            tgz
+        };
+
+        let valid_tgz = make_tgz("valid.tar.gz", b"\x7fELFfake-singbox-binary");
+        let out_bin = tmp.join("sing-box");
+        extract_singbox_binary_from_targz(&valid_tgz, &out_bin).unwrap();
+        assert_eq!(
+            std::fs::read(&out_bin).unwrap(),
+            b"\x7fELFfake-singbox-binary"
+        );
+
+        let bad_tgz = make_tgz("bad.tar.gz", b"<html>not elf</html>");
+        let bad_out = tmp.join("sing-box-bad");
+        assert!(extract_singbox_binary_from_targz(&bad_tgz, &bad_out).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn renders_socksdroid_profile_xml_and_parses_uiautomator_nodes() {
+        let xml_mm = render_socksdroid_profile_xml("192.168.51.160", 37905, "mm_and_gms");
+        assert!(xml_mm.contains(r#"<string name="profile">Ephemeris</string>"#));
+        assert!(xml_mm.contains(r#"<string name="last_profile">Ephemeris</string>"#));
+        assert!(xml_mm.contains(r#"<string name="Ephemerisserver">192.168.51.160</string>"#));
+        assert!(xml_mm.contains(r#"<int name="Ephemerisport" value="37905" />"#));
+        assert!(xml_mm.contains(r#"<boolean name="Ephemerisperapp" value="true" />"#));
+        assert!(xml_mm.contains(r#"<boolean name="Ephemerisappbypass" value="false" />"#));
+        assert!(xml_mm.contains("jp.boi.mementomori.android"));
+        assert!(xml_mm.contains(r#"<boolean name="Ephemerisauto" value="true" />"#));
+
+        let xml_bypass = render_socksdroid_profile_xml("127.0.0.1", 7897, "bypass_cn");
+        assert!(xml_bypass.contains(r#"<boolean name="Ephemerisperapp" value="true" />"#));
+        assert!(xml_bypass.contains(r#"<boolean name="Ephemerisappbypass" value="true" />"#));
+        assert!(xml_bypass.contains("com.bilibili.fgo"));
+
+        let xml_all = render_socksdroid_profile_xml("127.0.0.1", 7897, "all");
+        assert!(xml_all.contains(r#"<boolean name="Ephemerisperapp" value="false" />"#));
+
+        let ui_dump = r#"
+<hierarchy rotation="0">
+  <node text="" resource-id="net.typeblog.socks:id/switch_action_button" class="android.widget.Switch" package="net.typeblog.socks" checked="false" enabled="true" bounds="[1750,30][1860,96]" />
+  <node text="Per-app Proxy" resource-id="android:id/title" class="android.widget.TextView" package="net.typeblog.socks" checked="false" enabled="true" bounds="[48,540][360,590]" />
+  <node text="" resource-id="android:id/checkbox" class="android.widget.CheckBox" package="net.typeblog.socks" checked="true" enabled="true" bounds="[1800,530][1872,602]" />
+  <node text="Bypass Mode" resource-id="android:id/title" class="android.widget.TextView" package="net.typeblog.socks" checked="false" enabled="true" bounds="[48,710][360,760]" />
+  <node text="" resource-id="android:id/checkbox" class="android.widget.CheckBox" package="net.typeblog.socks" checked="false" enabled="true" bounds="[1800,700][1872,772]" />
+</hierarchy>
+"#;
+        let nodes = parse_uiautomator_nodes(ui_dump);
+        assert_eq!(nodes.len(), 5);
+        assert_eq!(nodes[0].center(), (1805, 63));
+        let cb_perapp = find_checkbox_for_pref_title(&nodes, "Per-app Proxy").unwrap();
+        assert!(cb_perapp.checked);
+        assert_eq!(cb_perapp.center(), (1836, 566));
+        let cb_bypass = find_checkbox_for_pref_title(&nodes, "Bypass Mode").unwrap();
+        assert!(!cb_bypass.checked);
+        assert_eq!(cb_bypass.center(), (1836, 736));
+    }
+
+    #[test]
+    fn formats_quoted_root_shell_commands_across_all_su_variants() {
+        assert_eq!(
+            format_adb_root_shell_cmd(&AdbRootMode::DirectRoot, "sh /data/local/tmp/up.sh"),
+            "sh /data/local/tmp/up.sh"
+        );
+        assert_eq!(
+            format_adb_root_shell_cmd(
+                &AdbRootMode::SuDashC("/system/xbin/su".into()),
+                "sh /data/local/tmp/up.sh"
+            ),
+            "/system/xbin/su -c 'sh /data/local/tmp/up.sh'"
+        );
+        assert_eq!(
+            format_adb_root_shell_cmd(&AdbRootMode::SuZeroSh("su".into()), "echo 'hi'"),
+            "su 0 sh -c 'echo '\\''hi'\\'''"
+        );
+        assert_eq!(
+            format_adb_root_shell_cmd(&AdbRootMode::SuStdinPipe("su".into()), "id"),
+            "printf '%s\\n' 'id' | su"
+        );
+
+        let svc_mm = build_socksdroid_start_service_cmd("192.168.51.160", 37905, "mm_and_gms");
+        assert!(
+            svc_mm.contains("am start-foreground-service -n net.typeblog.socks/.SocksVpnService")
+        );
+        assert!(svc_mm.contains("--es SOCKSSERV 192.168.51.160"));
+        assert!(svc_mm.contains("--ei SOCKSPORT 37905"));
+        assert!(svc_mm.contains("--ez SOCKSPERAPP true"));
+        assert!(svc_mm.contains("--ez SOCKSAPPBYPASS false"));
+        assert!(svc_mm.contains("jp.boi.mementomori.android"));
+
+        let svc_all = build_socksdroid_start_service_cmd("127.0.0.1", 7897, "all");
+        assert!(svc_all.contains("--ez SOCKSPERAPP false"));
+        assert!(!svc_all.contains("--esa SOCKSAPPLIST"));
     }
 }
