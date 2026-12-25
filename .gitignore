@@ -15,6 +15,7 @@ apps/*/.flutter-plugins-dependencies
 apps/*/windows/flutter/ephemeral/
 apps/*/linux/flutter/ephemeral/
 apps/*/macos/Flutter/ephemeral/
+apps/*/pubspec.lock
 
 # Plugin Build Artifacts & Packaged Bundles
 dist/

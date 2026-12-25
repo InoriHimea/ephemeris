@@ -9,7 +9,8 @@
 //! - Language-agnostic red-dot telemetry (`inspect_mm_frame`) and screen navigation graph.
 
 use core_vision::{
-    detect_red_dot_in_rect, is_button_enabled, sample_region_color_stats, RedDotDetection,
+    detect_red_dot_in_rect, find_glyph, is_button_enabled, sample_region_color_stats, GlyphMatch,
+    GlyphTemplate, RedDotDetection,
 };
 use ephemeris_plugin_sdk::{
     ApprovedStep, EphemerisPlugin, ExecutionPlan, HostGuardedContext, HostReadContext,
@@ -21,7 +22,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 pub const GAME_ID: &str = "game-mementomori";
 pub const ANDROID_PACKAGE_ID: &str = "jp.boi.mementomori.android";
-pub const ANCHOR_PROFILE_SCHEMA_VERSION: u32 = 3;
+pub const ANCHOR_PROFILE_SCHEMA_VERSION: u32 = 4;
 
 /// Hard-blocked rectangular region that automated daily harvest must NEVER tap.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -104,6 +105,42 @@ pub const ANCHOR_CATALOG: &[MmAnchorMeta] = &[
         label_zh_tw: "主頁・好友",
         group: "lobby",
         scan_red_dot: true,
+    },
+    MmAnchorMeta {
+        key: "lobby_packs_entry",
+        label_zh_tw: "主頁・精選組合入口（僅免費導航）",
+        group: "lobby",
+        scan_red_dot: true,
+    },
+    MmAnchorMeta {
+        key: "packs_diamond_tab",
+        label_zh_tw: "精選組合・鑽石商店頁簽（僅免費導航）",
+        group: "shop",
+        scan_red_dot: true,
+    },
+    MmAnchorMeta {
+        key: "vip_daily_entry",
+        label_zh_tw: "鑽石商店・VIP每日福利入口",
+        group: "shop",
+        scan_red_dot: true,
+    },
+    MmAnchorMeta {
+        key: "vip_daily_gift_chest",
+        label_zh_tw: "VIP特權・每日免費寶箱",
+        group: "shop",
+        scan_red_dot: false,
+    },
+    MmAnchorMeta {
+        key: "vip_daily_gift_badge",
+        label_zh_tw: "VIP特權・免費寶箱可領紅點",
+        group: "shop",
+        scan_red_dot: true,
+    },
+    MmAnchorMeta {
+        key: "vip_daily_close",
+        label_zh_tw: "VIP特權・關閉",
+        group: "shop",
+        scan_red_dot: false,
     },
     MmAnchorMeta {
         key: "lobby_vip_free",
@@ -316,6 +353,18 @@ pub const ANCHOR_CATALOG: &[MmAnchorMeta] = &[
         scan_red_dot: false,
     },
     MmAnchorMeta {
+        key: "guild_raid_sweep_confirm",
+        label_zh_tw: "公會討伐・掃蕩確認框「掃蕩」",
+        group: "guild",
+        scan_red_dot: false,
+    },
+    MmAnchorMeta {
+        key: "guild_raid_next_boss",
+        label_zh_tw: "公會討伐・切換下一個頭目（右箭頭）",
+        group: "guild",
+        scan_red_dot: true,
+    },
+    MmAnchorMeta {
         key: "guild_raid_price_roi",
         label_zh_tw: "公會討伐・鑽石防誤觸檢測區",
         group: "guard",
@@ -522,6 +571,35 @@ impl MmAnchorProfile {
             "lobby_vip_free".into(),
             LogicalRect::new(15.0, 325.0, 145.0, 125.0),
         );
+        // VIP daily gift: the entry may cross the paid-pack *entry* zone through an explicit
+        // navigation permit, but the purchase buttons below/right of the chest stay forbidden.
+        // Measured from the user's 972x547 frames, mapped to 1920x1080 logical coordinates.
+        anchors.insert(
+            "lobby_packs_entry".into(),
+            LogicalRect::new(140.0, 175.0, 135.0, 135.0),
+        );
+        anchors.insert(
+            "packs_diamond_tab".into(),
+            LogicalRect::new(80.0, 625.0, 370.0, 180.0),
+        );
+        anchors.insert(
+            "vip_daily_entry".into(),
+            LogicalRect::new(730.0, 610.0, 270.0, 145.0),
+        );
+        anchors.insert(
+            "vip_daily_gift_chest".into(),
+            LogicalRect::new(1470.0, 395.0, 235.0, 160.0),
+        );
+        anchors.insert(
+            "vip_daily_gift_badge".into(),
+            // Measured on 972x547 user frame 21 (red badge centroid x~1604..1632, y~440..472):
+            // centred on the badge, excludes the grey chest frame to the right and the 750-price row below.
+            LogicalRect::new(1595.0, 428.0, 64.0, 64.0),
+        );
+        anchors.insert(
+            "vip_daily_close".into(),
+            LogicalRect::new(830.0, 920.0, 270.0, 80.0),
+        );
 
         // Common modal & navigation buttons (calibrated on 03_fast_battle / 04_gift_box / 10_missions)
         anchors.insert(
@@ -607,6 +685,14 @@ impl MmAnchorProfile {
         anchors.insert(
             "guild_raid_sweep".into(),
             LogicalRect::new(1285.0, 858.0, 230.0, 76.0),
+        );
+        anchors.insert(
+            "guild_raid_sweep_confirm".into(),
+            LogicalRect::new(1000.0, 710.0, 230.0, 68.0),
+        );
+        anchors.insert(
+            "guild_raid_next_boss".into(),
+            LogicalRect::new(1836.0, 470.0, 70.0, 140.0),
         );
         anchors.insert(
             "guild_raid_price_roi".into(),
@@ -816,7 +902,7 @@ impl MmAnchorProfile {
             },
             MmForbiddenZone {
                 id: "paid_packs_bundle".into(),
-                label: "左上精選組合禮包（付費禁區，嚴禁誤觸）".into(),
+                label: "左上精選組合禮包（付費禁區，僅免費導航可進入）".into(),
                 rect: LogicalRect::new(140.0, 175.0, 135.0, 135.0),
             },
             MmForbiddenZone {
@@ -901,6 +987,8 @@ pub enum MmScreenState {
     TowerOfInfinity,
     BattleLeague,
     GuildRaid,
+    PacksShop,
+    VipPrivileges,
     LoginBonusModal,
     /// Event sign-in popup (e.g. 「佳節簽到獎勵」): full-screen ivory card, big dark title over the
     /// right panel, gold 「領取」 at the bottom-right (`event_signin_claim`), top-right X.
@@ -924,6 +1012,8 @@ impl MmScreenState {
             Self::TowerOfInfinity => "無窮之塔",
             Self::BattleLeague => "競技場",
             Self::GuildRaid => "公會討伐",
+            Self::PacksShop => "精選組合・鑽石商店",
+            Self::VipPrivileges => "VIP特權・每日福利",
             Self::LoginBonusModal => "登入簽到彈窗",
             Self::EventSignInModal => "活動簽到彈窗",
             Self::RewardOrNoticePopup => "獎勵/公告彈窗",
@@ -944,10 +1034,203 @@ pub struct MmAnchorProbeReport {
     pub button_enabled: bool,
 }
 
+/// One navigation tap may enter a named *entry* zone, never a purchase control. This is a
+/// capability granted by the planner's code, not by configuration: a script or an anchor profile
+/// cannot widen it to a purchase button. The zone itself stays in `forbidden_zones`, so every
+/// other action (including a drifted sweep) is still rejected by the ordinary guard.
+pub fn navigation_zone_permit(anchor_key: &str, zone_id: &str) -> bool {
+    anchor_key == "lobby_packs_entry" && zone_id == "paid_packs_bundle"
+}
+
+/// Purchase controls that exist only on the VIP-privileges page. These are deliberately NOT in the
+/// global `forbidden_zones`: their screen position overlaps the lobby's right-bottom utility bar
+/// (禮物箱 / 好友 / 商城), so a global zone would wrongly block the normal gift-box / friends stages.
+/// They are applied only while the VIP gated flow is on the VIP page.
+pub fn vip_privileges_forbidden_zones() -> [MmForbiddenZone; 2] {
+    [
+        MmForbiddenZone {
+            id: "vip_buy_diamonds".into(),
+            label: "VIP特權・購買鑽石（嚴禁誤觸）".into(),
+            rect: LogicalRect::new(1430.0, 210.0, 290.0, 100.0),
+        },
+        MmForbiddenZone {
+            id: "vip_paid_gift_pack".into(),
+            label: "VIP特權・750鑽優惠商品購買（嚴禁誤觸）".into(),
+            rect: LogicalRect::new(1400.0, 700.0, 370.0, 180.0),
+        },
+    ]
+}
+
+/// True when `point` falls inside a VIP-page purchase control. Used by the VIP gated flow.
+pub fn point_in_vip_purchase_zone(point: LogicalPoint) -> Option<MmForbiddenZone> {
+    vip_privileges_forbidden_zones()
+        .into_iter()
+        .find(|z| z.contains(point))
+}
+
+pub fn mm_scene_template(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    key: &str,
+    search: LogicalRect,
+) -> Option<GlyphMatch> {
+    let (bytes, min_score): (&[u8], f32) = match key {
+        "packs_title" => (include_bytes!("../assets/mm_scene/packs_title.png"), 0.70),
+        "vip_entry" => (include_bytes!("../assets/mm_scene/vip_entry.png"), 0.70),
+        "vip_title" => (include_bytes!("../assets/mm_scene/vip_title.png"), 0.70),
+        "vip_daily_title" => (
+            include_bytes!("../assets/mm_scene/vip_daily_title.png"),
+            0.70,
+        ),
+        "guild_hub_title" => (
+            include_bytes!("../assets/mm_scene/guild_hub_title.png"),
+            0.70,
+        ),
+        "guild_raid_title" => (
+            include_bytes!("../assets/mm_scene/guild_raid_title.png"),
+            0.70,
+        ),
+        _ => return None,
+    };
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut decoded = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut decoded).ok()?;
+    let bytes = &decoded[..info.buffer_size()];
+    let pixels = match info.color_type {
+        png::ColorType::Rgba => bytes.to_vec(),
+        png::ColorType::Rgb => bytes
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect(),
+        _ => return None,
+    };
+    let template = GlyphTemplate::from_rgba(&pixels, info.width, info.height)?;
+    find_glyph(rgba, width, height, &template, search, min_score)
+}
+
+/// The two pages of the guild raid flow, identified by their title labels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuildPage {
+    /// 公會資訊 (the raid card lives here).
+    Hub,
+    /// 公會討伐戰 (boss page with 掃蕩 / 挑戰).
+    Raid,
+}
+
+/// Which guild page a frame shows. `None` for loading pages, dialogs and anything else.
+pub fn guild_page(rgba: &[u8], width: u32, height: u32) -> Option<GuildPage> {
+    let title = |key: &str, window: LogicalRect| {
+        mm_scene_template(rgba, width, height, key, window).is_some()
+    };
+    if title(
+        "guild_raid_title",
+        LogicalRect::new(115.0, 0.0, 265.0, 75.0),
+    ) {
+        Some(GuildPage::Raid)
+    } else if title("guild_hub_title", LogicalRect::new(250.0, 0.0, 230.0, 75.0)) {
+        Some(GuildPage::Hub)
+    } else {
+        None
+    }
+}
+
+/// Whether the raid 掃蕩 button centred on `center` is lit. A spent (or never-challenged) button
+/// keeps the same label, so the label template matches it just as well (0.948 vs 0.951 measured);
+/// only its brightness differs (mean luma 88 greyed vs 155 lit).
+pub fn raid_sweep_button_lit(rgba: &[u8], width: u32, height: u32, center: LogicalPoint) -> bool {
+    let rect = LogicalRect::new(center.x - 110.0, center.y - 33.0, 220.0, 66.0);
+    sample_region_color_stats(rgba, width, height, rect).mean_luma >= 120.0
+}
+
+/// Zone permits that hold only while the frame proves which page is showing. The raid 掃蕩 button
+/// sits at the screen position of the lobby's shop icon (`paid_shop_button`); on the verified raid
+/// page that position is the sweep button, anywhere else it stays forbidden.
+pub fn scene_zone_permit(anchor_key: &str, zone_id: &str, page: Option<GuildPage>) -> bool {
+    anchor_key == "guild_raid_sweep"
+        && zone_id == "paid_shop_button"
+        && page == Some(GuildPage::Raid)
+}
+
+/// Page identity needed by the free VIP daily-gift action. The shop tab's badge only leads to
+/// the VIP entry, never to the chest itself; the chest needs the page title and its own badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VipDailyGiftVisualState {
+    pub packs_title: bool,
+    pub vip_entry: bool,
+    pub vip_title: bool,
+    pub daily_title: bool,
+}
+
+impl VipDailyGiftVisualState {
+    pub fn screen(self) -> MmScreenState {
+        if self.packs_title && self.vip_entry {
+            MmScreenState::PacksShop
+        } else if self.vip_title && self.daily_title {
+            MmScreenState::VipPrivileges
+        } else {
+            MmScreenState::Unknown
+        }
+    }
+}
+
+pub fn vip_daily_gift_visual_state(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> VipDailyGiftVisualState {
+    let packs_title = mm_scene_template(
+        rgba,
+        width,
+        height,
+        "packs_title",
+        LogicalRect::new(40.0, 0.0, 420.0, 85.0),
+    )
+    .is_some();
+    let vip_entry = mm_scene_template(
+        rgba,
+        width,
+        height,
+        "vip_entry",
+        LogicalRect::new(680.0, 565.0, 340.0, 215.0),
+    )
+    .is_some();
+    let vip_title = mm_scene_template(
+        rgba,
+        width,
+        height,
+        "vip_title",
+        LogicalRect::new(740.0, 10.0, 480.0, 100.0),
+    )
+    .is_some();
+    let daily_title = mm_scene_template(
+        rgba,
+        width,
+        height,
+        "vip_daily_title",
+        LogicalRect::new(1400.0, 300.0, 350.0, 100.0),
+    )
+    .is_some();
+    VipDailyGiftVisualState {
+        packs_title,
+        vip_entry,
+        vip_title,
+        daily_title,
+    }
+}
+
 /// Full read-only visual diagnostic report for one `1920x1080` MementoMori frame.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MmFrameDiagnostic {
     pub screen_state: MmScreenState,
+    pub packs_title_matched: bool,
+    pub vip_entry_matched: bool,
+    pub vip_title_matched: bool,
+    pub vip_daily_title_matched: bool,
     pub screen_label_zh_tw: String,
     pub bottom_nav_visible: bool,
     pub modal_backdrop_dark: bool,
@@ -977,6 +1260,7 @@ pub fn anchor_visible_on_screen(key: &str, screen: MmScreenState) -> bool {
                     | "lobby_monthly_signin"
                     | "lobby_event_signin"
                     | "lobby_world_reward"
+                    | "lobby_packs_entry"
             )
         }
         S::Adventure => {
@@ -991,11 +1275,22 @@ pub fn anchor_visible_on_screen(key: &str, screen: MmScreenState) -> bool {
             )
         }
         S::TrialsHub => nav || key.starts_with("trials_"),
+        S::PacksShop => {
+            nav || matches!(key, "packs_diamond_tab" | "vip_daily_entry" | "back_button")
+        }
+        S::VipPrivileges => matches!(
+            key,
+            "vip_daily_gift_chest" | "vip_daily_gift_badge" | "vip_daily_close"
+        ),
         S::GuildHub => nav || matches!(key, "guild_checkin" | "guild_raid_entry"),
         S::GuildRaid => {
             nav || matches!(
                 key,
-                "guild_raid_sweep" | "guild_raid_price_roi" | "back_button"
+                "guild_raid_sweep"
+                    | "guild_raid_sweep_confirm"
+                    | "guild_raid_next_boss"
+                    | "guild_raid_price_roi"
+                    | "back_button"
             )
         }
         S::FountainOfPrayers => {
@@ -1031,6 +1326,7 @@ fn zone_visible_on_screen(id: &str, screen: MmScreenState) -> bool {
             screen == MmScreenState::Lobby
         }
         "diamond_topup_subpage" => screen != MmScreenState::Lobby,
+        "vip_buy_diamonds" | "vip_paid_gift_pack" => screen == MmScreenState::VipPrivileges,
         "stage_buy_attempts" => screen == MmScreenState::Adventure,
         _ => true,
     }
@@ -1058,7 +1354,9 @@ impl MmFrameDiagnostic {
             .retain(|k| anchor_visible_on_screen(k, screen));
         // The forbidden zones guard the hub pages; over a popup they would only point at whatever
         // the popup is covering.
-        if self.bottom_nav_visible && !self.modal_backdrop_dark {
+        if self.bottom_nav_visible && !self.modal_backdrop_dark
+            || self.screen_state == MmScreenState::VipPrivileges
+        {
             self.overlays.extend(
                 zones
                     .into_iter()
@@ -1425,133 +1723,138 @@ pub fn inspect_mm_frame(
         && nav_strip.luma_std >= 14.0
         && (22.0..115.0).contains(&nav_strip.mean_luma);
 
-    let screen_state = if full_ivory_modal {
-        // Monthly / Daily Login Bonus popup has NO top-right X button and instead places two
-        // bottom-center buttons (`取消` left, gold `領取` right) separated by a bright ivory gap.
-        let cancel_rect = profile
-            .anchors
-            .get("login_bonus_cancel")
-            .copied()
-            .unwrap_or_else(|| LogicalRect::new(678.0, 922.0, 260.0, 76.0));
-        let claim_rect = profile
-            .anchors
-            .get("login_bonus_claim")
-            .copied()
-            .unwrap_or_else(|| LogicalRect::new(992.0, 922.0, 260.0, 76.0));
-        let above_btns = sample_region_color_stats(
-            rgba,
-            width,
-            height,
-            LogicalRect::new(680.0, 895.0, 570.0, 22.0),
-        );
-        let between_btns = sample_region_color_stats(
-            rgba,
-            width,
-            height,
-            LogicalRect::new(944.0, 926.0, 40.0, 70.0),
-        );
-        let cancel_btn = sample_region_color_stats(rgba, width, height, cancel_rect);
-        let claim_btn = sample_region_color_stats(rgba, width, height, claim_rect);
-        let claim_gold = is_login_bonus_claim_active(rgba, width, height, claim_rect);
-        let has_ivory_btn_frame = above_btns.mean_luma >= 220.0 && between_btns.mean_luma >= 215.0;
-        let is_login_bonus = has_ivory_btn_frame
-            && ((claim_gold && cancel_btn.mean_luma <= between_btns.mean_luma - 20.0)
-                || (cancel_btn.mean_luma <= between_btns.mean_luma - 25.0
-                    && claim_btn.mean_luma <= between_btns.mean_luma - 25.0
-                    && cancel_btn.mean_luma <= 215.0
-                    && claim_btn.mean_luma <= 215.0));
+    let vip_state = vip_daily_gift_visual_state(rgba, width, height);
+    let screen_state = match vip_state.screen() {
+        vip @ (MmScreenState::PacksShop | MmScreenState::VipPrivileges) => vip,
+        _ if full_ivory_modal => {
+            // bottom-center buttons (`取消` left, gold `領取` right) separated by a bright ivory gap.
+            let cancel_rect = profile
+                .anchors
+                .get("login_bonus_cancel")
+                .copied()
+                .unwrap_or_else(|| LogicalRect::new(678.0, 922.0, 260.0, 76.0));
+            let claim_rect = profile
+                .anchors
+                .get("login_bonus_claim")
+                .copied()
+                .unwrap_or_else(|| LogicalRect::new(992.0, 922.0, 260.0, 76.0));
+            let above_btns = sample_region_color_stats(
+                rgba,
+                width,
+                height,
+                LogicalRect::new(680.0, 895.0, 570.0, 22.0),
+            );
+            let between_btns = sample_region_color_stats(
+                rgba,
+                width,
+                height,
+                LogicalRect::new(944.0, 926.0, 40.0, 70.0),
+            );
+            let cancel_btn = sample_region_color_stats(rgba, width, height, cancel_rect);
+            let claim_btn = sample_region_color_stats(rgba, width, height, claim_rect);
+            let claim_gold = is_login_bonus_claim_active(rgba, width, height, claim_rect);
+            let has_ivory_btn_frame =
+                above_btns.mean_luma >= 220.0 && between_btns.mean_luma >= 215.0;
+            let is_login_bonus = has_ivory_btn_frame
+                && ((claim_gold && cancel_btn.mean_luma <= between_btns.mean_luma - 20.0)
+                    || (cancel_btn.mean_luma <= between_btns.mean_luma - 25.0
+                        && claim_btn.mean_luma <= between_btns.mean_luma - 25.0
+                        && cancel_btn.mean_luma <= 215.0
+                        && claim_btn.mean_luma <= 215.0));
 
-        if is_login_bonus {
-            MmScreenState::LoginBonusModal
-        } else if is_event_signin_popup(rgba, width, height) {
-            MmScreenState::EventSignInModal
-        } else {
-            // Distinguish Missions (left watercolor art panel x=140..660 has richer color & lower luma
-            // than Gift Box's uniform bright list rows) vs Gift Box.
-            let left_art = sample_region_color_stats(
-                rgba,
-                width,
-                height,
-                LogicalRect::new(140.0, 240.0, 500.0, 520.0),
-            );
-            let close_x_area = sample_region_color_stats(
-                rgba,
-                width,
-                height,
-                LogicalRect::new(1765.0, 52.0, 70.0, 70.0),
-            );
-            if left_art.mean_saturation >= 0.16 && close_x_area.mean_luma >= 210.0 {
-                MmScreenState::MissionsModal
+            if is_login_bonus {
+                MmScreenState::LoginBonusModal
+            } else if is_event_signin_popup(rgba, width, height) {
+                MmScreenState::EventSignInModal
             } else {
-                MmScreenState::GiftBoxModal
+                // Distinguish Missions (left watercolor art panel x=140..660 has richer color & lower luma
+                // than Gift Box's uniform bright list rows) vs Gift Box.
+                let left_art = sample_region_color_stats(
+                    rgba,
+                    width,
+                    height,
+                    LogicalRect::new(140.0, 240.0, 500.0, 520.0),
+                );
+                let close_x_area = sample_region_color_stats(
+                    rgba,
+                    width,
+                    height,
+                    LogicalRect::new(1765.0, 52.0, 70.0, 70.0),
+                );
+                if left_art.mean_saturation >= 0.16 && close_x_area.mean_luma >= 210.0 {
+                    MmScreenState::MissionsModal
+                } else {
+                    MmScreenState::GiftBoxModal
+                }
             }
         }
-    } else if center_dimmed_modal {
-        MmScreenState::RewardOrNoticePopup
-    } else if bottom_nav_visible {
-        // Calibrated warm-glow detection on the 4 main hub bottom-nav slots.
-        // On real MuMu 12 frames: active Lobby=0.31, Adventure=0.44, Trials=0.58, Guild=0.34;
-        // inactive slots stay <=0.07 (Lobby/Adv/Guild) or <=0.21 (Trials).
-        let lobby_glow = profile
-            .anchors
-            .get("nav_lobby")
-            .map(|r| nav_slot_warm_glow_ratio(rgba, width, height, *r))
-            .unwrap_or(0.0);
-        let adv_glow = profile
-            .anchors
-            .get("nav_adventure")
-            .map(|r| nav_slot_warm_glow_ratio(rgba, width, height, *r))
-            .unwrap_or(0.0);
-        let trials_glow = profile
-            .anchors
-            .get("nav_trials")
-            .map(|r| nav_slot_warm_glow_ratio(rgba, width, height, *r))
-            .unwrap_or(0.0);
-        let guild_glow = profile
-            .anchors
-            .get("nav_guild")
-            .map(|r| nav_slot_warm_glow_ratio(rgba, width, height, *r))
-            .unwrap_or(0.0);
+        _ if center_dimmed_modal => MmScreenState::RewardOrNoticePopup,
+        _ if bottom_nav_visible => {
+            // Calibrated warm-glow detection on the 4 main hub bottom-nav slots.
+            // On real MuMu 12 frames: active Lobby=0.31, Adventure=0.44, Trials=0.58, Guild=0.34;
+            // inactive slots stay <=0.07 (Lobby/Adv/Guild) or <=0.21 (Trials).
+            let lobby_glow = profile
+                .anchors
+                .get("nav_lobby")
+                .map(|r| nav_slot_warm_glow_ratio(rgba, width, height, *r))
+                .unwrap_or(0.0);
+            let adv_glow = profile
+                .anchors
+                .get("nav_adventure")
+                .map(|r| nav_slot_warm_glow_ratio(rgba, width, height, *r))
+                .unwrap_or(0.0);
+            let trials_glow = profile
+                .anchors
+                .get("nav_trials")
+                .map(|r| nav_slot_warm_glow_ratio(rgba, width, height, *r))
+                .unwrap_or(0.0);
+            let guild_glow = profile
+                .anchors
+                .get("nav_guild")
+                .map(|r| nav_slot_warm_glow_ratio(rgba, width, height, *r))
+                .unwrap_or(0.0);
 
-        // Excess glow above each slot's calibrated resting baseline
-        let candidates = [
-            (lobby_glow - 0.14, MmScreenState::Lobby),
-            (adv_glow - 0.18, MmScreenState::Adventure),
-            (trials_glow - 0.30, MmScreenState::TrialsHub),
-            (guild_glow - 0.14, MmScreenState::GuildHub),
-        ];
-        let best = candidates
-            .iter()
-            .copied()
-            .max_by(|a, b| a.0.total_cmp(&b.0))
-            .unwrap_or((-1.0, MmScreenState::Lobby));
+            // Excess glow above each slot's calibrated resting baseline
+            let candidates = [
+                (lobby_glow - 0.14, MmScreenState::Lobby),
+                (adv_glow - 0.18, MmScreenState::Adventure),
+                (trials_glow - 0.30, MmScreenState::TrialsHub),
+                (guild_glow - 0.14, MmScreenState::GuildHub),
+            ];
+            let best = candidates
+                .iter()
+                .copied()
+                .max_by(|a, b| a.0.total_cmp(&b.0))
+                .unwrap_or((-1.0, MmScreenState::Lobby));
 
-        if best.0 > 0.04 {
-            best.1
-        } else {
-            // Sub-screens with bottom nav visible (Friends / Guild Raid / Fountain of Prayers)
-            let left_half = sample_region_color_stats(
-                rgba,
-                width,
-                height,
-                LogicalRect::new(40.0, 220.0, 560.0, 580.0),
-            );
-            // A page that has not rendered yet is blank cream under the title bar: centre panel
-            // luma >= 240 with almost no variation (measured 253 / std 3.2). Real sub-screens such
-            // as the friends list sit at luma 191-194 / std 32-38. It is a transition, not a page.
-            let blank_loading_page = center_panel.mean_luma >= 240.0 && center_panel.luma_std < 8.0;
-            if blank_loading_page {
-                MmScreenState::Unknown
-            } else if left_margin.mean_luma >= 225.0 && right_margin.mean_luma >= 225.0 {
-                MmScreenState::FriendsModal
-            } else if left_half.mean_b >= left_half.mean_r - 2.0 && left_half.mean_luma >= 145.0 {
-                MmScreenState::FountainOfPrayers
+            if best.0 > 0.04 {
+                best.1
             } else {
-                MmScreenState::GuildRaid
+                // Sub-screens with bottom nav visible (Friends / Guild Raid / Fountain of Prayers)
+                let left_half = sample_region_color_stats(
+                    rgba,
+                    width,
+                    height,
+                    LogicalRect::new(40.0, 220.0, 560.0, 580.0),
+                );
+                // A page that has not rendered yet is blank cream under the title bar: centre panel
+                // luma >= 240 with almost no variation (measured 253 / std 3.2). Real sub-screens such
+                // as the friends list sit at luma 191-194 / std 32-38. It is a transition, not a page.
+                let blank_loading_page =
+                    center_panel.mean_luma >= 240.0 && center_panel.luma_std < 8.0;
+                if blank_loading_page {
+                    MmScreenState::Unknown
+                } else if left_margin.mean_luma >= 225.0 && right_margin.mean_luma >= 225.0 {
+                    MmScreenState::FriendsModal
+                } else if left_half.mean_b >= left_half.mean_r - 2.0 && left_half.mean_luma >= 145.0
+                {
+                    MmScreenState::FountainOfPrayers
+                } else {
+                    MmScreenState::GuildRaid
+                }
             }
         }
-    } else {
-        MmScreenState::Unknown
+        _ => MmScreenState::Unknown,
     };
 
     let mut anchor_probes = Vec::new();
@@ -1612,6 +1915,10 @@ pub fn inspect_mm_frame(
 
     MmFrameDiagnostic {
         screen_state,
+        packs_title_matched: vip_state.packs_title,
+        vip_entry_matched: vip_state.vip_entry,
+        vip_title_matched: vip_state.vip_title,
+        vip_daily_title_matched: vip_state.daily_title,
         screen_label_zh_tw: screen_state.as_zh_tw_label().to_owned(),
         bottom_nav_visible,
         modal_backdrop_dark,
@@ -1692,6 +1999,164 @@ impl EphemerisPlugin for GameMementoMoriPlugin {
 mod tests {
     use super::*;
 
+    fn paste_fixture(frame: &mut [u8], png: &[u8], x: u32, y: u32) {
+        let (crop, w, h) = decode_fixture(png);
+        for row in 0..h {
+            let src = (row * w * 4) as usize;
+            let dst = (((y + row) * 1920 + x) * 4) as usize;
+            frame[dst..dst + (w * 4) as usize].copy_from_slice(&crop[src..src + (w * 4) as usize]);
+        }
+    }
+
+    fn guild_frame(pieces: &[(&[u8], u32, u32)]) -> Vec<u8> {
+        let mut frame = [120u8, 110, 100, 255].repeat(1920 * 1080);
+        for (png, x, y) in pieces {
+            paste_fixture(&mut frame, png, *x, *y);
+        }
+        frame
+    }
+
+    #[test]
+    fn guild_pages_are_identified_by_their_titles() {
+        let hub = guild_frame(&[(
+            include_bytes!("../assets/mm_scene/guild_hub_title.png"),
+            265,
+            10,
+        )]);
+        let raid = guild_frame(&[(
+            include_bytes!("../assets/mm_scene/guild_raid_title.png"),
+            132,
+            12,
+        )]);
+        let blank = guild_frame(&[]);
+        assert_eq!(guild_page(&hub, 1920, 1080), Some(GuildPage::Hub));
+        assert_eq!(guild_page(&raid, 1920, 1080), Some(GuildPage::Raid));
+        assert_eq!(guild_page(&blank, 1920, 1080), None);
+    }
+
+    #[test]
+    fn a_greyed_raid_sweep_button_is_not_lit() {
+        let lit = guild_frame(&[(
+            include_bytes!("../tests/fixtures/guild_raid/sweep_lit.png"),
+            1258,
+            856,
+        )]);
+        let spent = guild_frame(&[(
+            include_bytes!("../tests/fixtures/guild_raid/sweep_spent.png"),
+            1258,
+            856,
+        )]);
+        let center = LogicalPoint::new(1389.0, 895.0);
+        assert!(raid_sweep_button_lit(&lit, 1920, 1080, center));
+        assert!(!raid_sweep_button_lit(&spent, 1920, 1080, center));
+    }
+
+    #[test]
+    fn the_shop_zone_is_permitted_only_to_the_sweep_on_the_verified_raid_page() {
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        let sweep = LogicalPoint::new(1388.0, 897.0);
+        let zone = profile
+            .point_in_forbidden_zone(sweep)
+            .expect("the raid sweep label sits inside the lobby shop zone");
+        assert_eq!(zone.id, "paid_shop_button");
+        let raid = Some(GuildPage::Raid);
+        assert!(scene_zone_permit("guild_raid_sweep", &zone.id, raid));
+        assert!(!scene_zone_permit(
+            "guild_raid_sweep",
+            &zone.id,
+            Some(GuildPage::Hub)
+        ));
+        assert!(!scene_zone_permit("guild_raid_sweep", &zone.id, None));
+        assert!(!scene_zone_permit("lobby_gift_box", &zone.id, raid));
+        assert!(!scene_zone_permit(
+            "guild_raid_sweep",
+            "diamond_topup",
+            raid
+        ));
+    }
+
+    fn decode_fixture(bytes: &[u8]) -> (Vec<u8>, u32, u32) {
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = decoder.read_info().expect("fixture PNG header");
+        let mut decoded = vec![0; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut decoded).expect("fixture PNG pixels");
+        let bytes = &decoded[..info.buffer_size()];
+        let pixels = match info.color_type {
+            png::ColorType::Rgba => bytes.to_vec(),
+            png::ColorType::Rgb => bytes
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect(),
+            _ => panic!("unsupported fixture color type"),
+        };
+        (pixels, info.width, info.height)
+    }
+
+    #[test]
+    fn real_vip_frames_identify_pages_and_the_claimable_badge() {
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        for (bytes, expected, claimable) in [
+            (
+                include_bytes!("../tests/fixtures/vip_daily_gift/shop.png") as &[u8],
+                MmScreenState::PacksShop,
+                false,
+            ),
+            (
+                include_bytes!("../tests/fixtures/vip_daily_gift/claimable.png") as &[u8],
+                MmScreenState::VipPrivileges,
+                true,
+            ),
+            (
+                include_bytes!("../tests/fixtures/vip_daily_gift/claimed.png") as &[u8],
+                MmScreenState::VipPrivileges,
+                false,
+            ),
+            (
+                include_bytes!("../tests/fixtures/vip_daily_gift/reward.png") as &[u8],
+                MmScreenState::Unknown,
+                false,
+            ),
+        ] {
+            let (rgba, w, h) = decode_fixture(bytes);
+            let diag = inspect_mm_frame(&rgba, w, h, &profile);
+            assert_eq!(diag.screen_state, expected);
+            assert_eq!(
+                diag.active_red_dot_keys
+                    .contains(&"vip_daily_gift_badge".to_owned()),
+                claimable
+            );
+        }
+    }
+
+    #[test]
+    fn vip_entry_template_matches_a_button_that_has_a_level_number_and_badge() {
+        // The embedded template is cropped to the `VIP` glyphs only (no level digit, no red dot).
+        // The shop fixture's button reads `VIP 2` and carries a red badge; a match here proves the
+        // level number and badge do not participate in the match, so any VIP level still resolves.
+        let (rgba, w, h) =
+            decode_fixture(include_bytes!("../tests/fixtures/vip_daily_gift/shop.png"));
+        let m = mm_scene_template(
+            &rgba,
+            w,
+            h,
+            "vip_entry",
+            LogicalRect::new(740.0, 620.0, 200.0, 120.0),
+        );
+        assert!(
+            m.is_some(),
+            "VIP glyph template must match the VIP-entry button regardless of its level/badge"
+        );
+        // The match centre lands on the VIP label (left part of the button), not on the digit.
+        let c = m.unwrap().center;
+        assert!(
+            (790.0..=900.0).contains(&c.x) && (640.0..=710.0).contains(&c.y),
+            "unexpected match centre {c:?}"
+        );
+    }
+
     #[test]
     fn default_profile_anchors_are_outside_forbidden_zones() {
         let profile = MmAnchorProfile::default_global_zh_tw();
@@ -1703,8 +2168,15 @@ mod tests {
         for (key, rect) in &profile.anchors {
             let center = LogicalPoint::new(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
             assert!(
-                profile.point_in_forbidden_zone(center).is_none(),
-                "anchor `{key}` center {center:?} overlaps a forbidden zone"
+                profile.point_in_forbidden_zone(center).is_none()
+                    || navigation_zone_permit(
+                        key,
+                        &profile
+                            .point_in_forbidden_zone(center)
+                            .expect("checked above")
+                            .id
+                    ),
+                "anchor `{key}` center {center:?} overlaps a forbidden zone without a navigation permit"
             );
         }
     }

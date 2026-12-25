@@ -1335,6 +1335,23 @@ class MmAnchorProfileModel {
   }
 }
 
+class MmStageNoticeModel {
+  final String message;
+  final String? screenshotPath;
+
+  const MmStageNoticeModel({
+    required this.message,
+    required this.screenshotPath,
+  });
+
+  factory MmStageNoticeModel.fromJson(Map<String, dynamic> j) {
+    return MmStageNoticeModel(
+      message: (j['message'] as String?) ?? '',
+      screenshotPath: j['screenshot_path'] as String?,
+    );
+  }
+}
+
 class MmStageOutcomeModel {
   final String taskId;
   final String titleZhTw;
@@ -1345,6 +1362,7 @@ class MmStageOutcomeModel {
   final int blockedDiamondGuardTaps;
   final bool? redDotSeen;
   final String detail;
+  final List<MmStageNoticeModel> notices;
 
   const MmStageOutcomeModel({
     required this.taskId,
@@ -1356,6 +1374,7 @@ class MmStageOutcomeModel {
     required this.blockedDiamondGuardTaps,
     required this.redDotSeen,
     required this.detail,
+    this.notices = const [],
   });
 
   factory MmStageOutcomeModel.fromJson(Map<String, dynamic> j) {
@@ -1370,6 +1389,10 @@ class MmStageOutcomeModel {
           (j['blocked_diamond_guard_taps'] as num?)?.toInt() ?? 0,
       redDotSeen: j['red_dot_seen'] as bool?,
       detail: (j['detail'] as String?) ?? '',
+      notices: (j['notices'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(MmStageNoticeModel.fromJson)
+          .toList(),
     );
   }
 }

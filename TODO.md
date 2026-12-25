@@ -378,6 +378,49 @@
   - [ ] 待本人确认 ROI 清爽度。
   - 框位核查（取已保存的大厅/弹窗帧跑 `mm inspect`）：底栏与右下功能栏的框位置正确；左侧 `lobby_vip_free`(15,325) 无对应图标且与 `lobby_monthly_signin` 重叠，rc.59 不再绘制（该锚点不在收菜流程内，如需自动化 VIP 免费礼包须重新标定）；弹窗画面 `bottom_nav_visible=false` 时确实不画禁区。
 
+- [ ] **MM-FLOW-09** **rc.58 实机结果：11/14 阶段，公会扫荡/远征/竞技场/任务多处未完成（2026-12-23 17:40–18:15，进行中）**
+  - 事实：rc.58（PID 28148）本轮 `mm_harvest [mode=live stages=11/14 taps=90/142 diamond_blocks=1]`，18:15:53 结束；界面侧本轮未见超时。
+  - 护栏生效一次：`執行免費高速戰鬥` 前出现钻石消费确认框（需要 ≠ 0），改点「取消」并中止本阶段——正确行为。
+  - 失败①`GuildCheckinAndRaid`：运行期禁区拦截，`執行公會討伐免費掃蕩` 偏移后 (1388.2,897.4) 落入 `paid_shop_button`，即 `guild_raid_sweep` 锚点漂到商城按钮，需重标（rc.57 是「按钮不在画面上」，同一根因两面）。
+  - 失败②`FountainOfPrayers`：`fountain_claim_all` 等 6s 未匹配（rc.57 同样跳过），随后「確認派遣」确认框未出现。疑似远征进行中/已派遣，应按状态分支而非固定点一键领取。
+  - 失败③`BattleLeagueFree`：5 场全部在 `arena_challenge_open` 未匹配（各等 6s，編組「戰鬥開始」也未匹配），约 8 分钟空转。rc.57 同阶段可点，说明竞技场页面状态已变，需按状态判定。
+  - 失败④`TowerOfInfinitySweep`：连接中断回标题画面 → 自动重登 → 复原 1 轮回到公會討伐（会话恢复链路正常）。
+  - 失败⑤`DailyMissionsClaim`：每日/每周「領取」全部未匹配；今日 14:08 那轮已领过，属「已领完」而非缺陷，报告中需与真实缺陷区分。
+  - 「其他部分」其一已确认（2026-12-23 本人 5 张实机截图）：大厅「精選組合 → 鑽石商店 → VIP 特權 → VIP2 每日福利」免费宝箱尚未自动化；入口与宝箱红点存在，领取后出现「獲得道具」奖励弹层，关闭后宝箱红点消失。
+  - 新阶段 `VipDailyGiftClaim` 验收：仅领取免费宝箱，识别奖励弹层并关闭返回原页；已领取（宝箱无红点）则跳过；缺任一必要识别不盲点。
+  - 授权/安全边界：沿用「凡带价格一律点取消」；`購買鑽石`、VIP2 優惠商品 `750` 钻、`33/130` 现金价格、其他特卖确认按钮均不点击；这条免费领取不扩大生命樹之露白名单，不需要先实现购买白名单。
+  - 素材：本人已提供 `19.png`（精選組合鑽石商店入口红点）、`20.png`（VIP2 入口红点）、`21.png`（VIP 特權页及每日福利宝箱红点）、`22.png`（獲得道具弹层）、`23.png`（领完后红点消失）；从临时附件保存到 mm_debug 证据目录，不提交图片。
+  - 当前状态：离线实现已提交分支 `fix/mm-vip-daily-gift`（commit d5f0b55 + 18629dd），PR #7 已建，CI 编译/测试验证中；素材在 `~/.ephemeris/mm_debug/vip_daily_gift_20261223/`，入库仅局部字形模板（assets/mm_scene 4 张）+ 脱敏小 fixture（tests/fixtures，约 430KB，已遮盖右上角账号钻石数），整图不入库；尚无实机验证，其余「其他部分」继续逐项确认。
+  - 实现要点：新增 `VipDailyGiftClaim` 阶段（mm-daily-routine 第 15 阶段，排在 WorldRewardClaim 后 FriendPoints 前）；game-mementomori 新增 `PacksShop`/`VipPrivileges` 场景、`vip_daily_gift_visual_state` 四地标识别、`navigation_zone_permit` 单一豁免；mm_runner 新增 `vip_step_gate` 逐步场景门禁 + `vip_close_out` 收尾模式（已领取时只跑 vip_daily_close/back_button 回大厅，不点宝箱）。
+  - 实测修正：`vip_daily_gift_badge` 原 x1640 未盖住红点，实测红点在逻辑 x1604..1632 y440..472，改为 (1595,428,64,64)；fixture 已用纯色背景+仅贴地标区域重建脱敏。
+  - CI 往返①：Clippy 报 `#[test] fn stage_keys(...)` 带参数编译错——是我插入新测试时误加属性，已删并推 18629dd。
+  - CI 往返②：E0425 运行期禁区误用 `anchor_key`（应为 `action.anchor_key`）+ 未用 import `mm_scene_template`/`tap_enters_zone`；已修正并删除冗余 `tap_enters_zone`（与 `navigation_zone_permit` 重复），推 b6b3865。注：b6b3865 用 `git add -A` 把本 TODO 一并提交（任务清单本应入库，可接受）。
+  - CI 往返③（关键根因）：一批既有 mm_runner 测试失败（dry_run/live_run/gift_box/friends 等）。根因不是这些阶段被改坏，而是我新加的 `vip_paid_gift_pack`(1400,700,370,180) 全局禁区**压住了大厅右下功能栏**——`lobby_gift_box`(1427,807)中心(1482,862)、`lobby_friends`(1743,862) 都落在其中，规划期即被拦截（`錨點 lobby_gift_box 落入禁止區 vip_paid_gift_pack`）。教训：VIP 购买按钮的屏幕位置与大厅功能栏重叠，**绝不能进全局 forbidden_zones**。
+  - 修复：把 `vip_buy_diamonds`/`vip_paid_gift_pack` 从全局禁区移除，改为场景内禁区 `vip_privileges_forbidden_zones()`，仅 VIP 流程宝箱步用 `point_in_vip_purchase_zone` 运行时校验（即使红点误判、落点在购买区也中止）。规划期全局禁区检查对 VIP 购买区不再生效——防护移到运行时 VIP 场景。新增测试 `vip_purchase_zones_do_not_leak_into_the_global_lobby_zones` 守住这条不变量。推 23bba54。
+  - CI 往返④：23bba54 后 gift_box/friends 等既有测试全部恢复通过；game-mementomori 真实素材测试（VIP 场景识别/徽章/购买区不泄漏）通过。仅剩 `dry_run_emits_full_harvest_plan_and_zero_taps` 断言阶段数 14→15 需更新，已改并推 95d97d3。
+  - CI 往返⑤：95d97d3 后两 crate 各剩 1 个失败 `vip_entry_template_ignores_the_level_number_and_its_badge`。根因：`vip_entry.png` 模板原从含 `VIP 2`+红点的帧裁出，右侧带半个 `2`，既不满足「等级无关」，测试搜索窗 (760/790,640,~120x75) 又裁掉了模板右缘。修复：用网格放大图定位 `VIP` 字母真实区间（逻辑 x794..862, y650..698）重裁为 72x48 纯 `VIP` 字形；测试改写为「模板能匹配含 `VIP 2`+红点的按钮」以证明等级/红点不参与匹配。推 d4e56a0。
+  - **CI 全绿（d4e56a0，PR #7）**：Linux Core 编译+clippy(-D warnings)+全部测试 pass（3m25s），含 VIP 场景识别、徽章可领判定、购买区不泄漏进大厅、逐步门禁、15 阶段 dry-run。Windows 出包 run 待完成。尚未实机验证、未发版。
+  - 修正：`git add -A` 误把 `apps/windows-client/pubspec.lock`（应由 flutter pub get 生成、不入库）提交；已 `git rm --cached` 并在 `.gitignore` 加 `apps/*/pubspec.lock`，推 5dc945a，重新触发 CI。
+  - **PR #7 两条 CI 全绿（HEAD 69b76fa，MERGEABLE）**：Linux Core 编译+clippy(-D warnings)+全部测试 pass（3m15s）；Windows x64 出包 pass（8m9s）。含 VIP 场景识别、徽章可领判定、购买区不泄漏进大厅、逐步门禁、15 阶段 dry-run、真实素材正反例。`feature.md` 已记 `MM-SCRIPT-01` 的导航许可/场景内禁区不变量。**尚未实机验证、未发版**——攒齐其余「其他部分」再统一实机验证发版，或按本人指令单独发这一处。
+  - 导航安全设计（本人已看到方案）：不删除/缩小禁区，仅 `lobby_packs_entry` 这一步可豁免 `paid_packs_bundle` 入口区域，其它步骤逐个检查；VIP 页现金/750 钻购买新增独立禁区，付费确认框继续取消。配置/未来 `mm_flows.json` 不能自行声明此豁免。
+  - 判定顺序：精選組合页标题 + 鑽石商店标签红点 → VIP 按钮素材（Loading 时有界等待）→ VIP 特權标题 + VIP2每日福利标题 + 宝箱角标红点 → 獲得道具弹层 → 底部關閉 → 鑽石商店页返回。未匹配/已领取均不点宝箱；错误页中止并安全回大厅。
+  - 验证要求：真实素材模板正/负例矩阵、默认计划禁区不变量、受限许可反例、已领取零宝箱点击、误场景不点击；本地只能 rustfmt/离线测试（无 MSVC），编译/完整测试走分支 PR/CI。
+  - 下一步：① 完成离线实现与检查；② 暂攒其余「其他部分」与 rc.58 待修项，再按用户指令发版；③ 发版后由本人实机验收免费领取/已领取跳过及购买禁区零越界。
+  - 原 rc.58 待修项继续保留：① 重标 `guild_raid_sweep`（并入下面其二）；② 竞技场/远征改为状态判定（可领/已派/次数用尽）；③ 任务页区分「已领完」与「找错按钮」。
+  - 「其他部分」其二（2026-12-24 本人 6 张截图）：公會討伐戰。
+    - 本人原话要点：活动时可能有 2 个头目；分「挑戰」和「掃蕩」；挑战可刷新最大伤害拿更多奖励，首次没挑战过则掃蕩为灰、必须挑战一次，选队需要透过建议取最优组合（和培养推荐功能相关）；掃蕩适合已挑战过且战力无需更新时。
+    - 素材：`~/.ephemeris/mm_debug/guild_raid_20261224/`（24 公會資訊、25 討伐页 2/2、26 編組隊伍、27 掃蕩确认框、28 扫完 0/2 + 右箭头红点、29 第二头目 索尼婭 0/2）；原生 1920/1600 讨伐页帧在 `%TEMP%/mmprobe/`。
+    - 根因（日志+截图核实）：① 点「掃蕩」后有确认框，流程没有确认步，紧接的关闭弹窗点在框外＝取消，12-22 两轮掃蕩实际未执行（此前「rc.51 已扫荡过」记录不成立）；② 进公会页停在 Loading 时就点讨伐入口被吞（两次变化比例同为 0.9389，正常约 0.63）；③ 掃蕩按钮标签 (1388,897) 落在大厅商城禁区 `paid_shop_button` x1281–1391。
+    - 一次掃蕩消耗 1 次（总伤害 7,030,517,961 + 2×2,961,181,596 = 12,952,881,153），每头目每天 2 次。
+    - 实现（commit 361e5a4，PR #7，Linux 测试与 Windows 出包全绿）：入口/掃蕩前场景门禁、掃蕩确认步、每头目最多掃 2 次、右箭头有红点才切第二头目、仅在确认是讨伐页时豁免商城禁区、置灰按亮度判定（模板分不出灰亮：0.948 对 0.951）。
+    - [ ] 待实机验收：第二头目、确认后是否有奖励弹层（现有素材没有该画面）均只有截图推断。
+    - 本人定策略（2026-12-24）：**不自动挑戰**；掃蕩不可用时在界面提示并附截图，便于认出是哪个头目。最优阵容推荐仍归 `feature.md` 的 `FEAT-MM-ROSTER`。
+  - [ ] 掃蕩不可用提示（2026-12-24，代码完成，待发版与实机验收）：分支已合入 `origin/main`（rc.60–62）。
+    - 行为：某头目一次都没扫成时，阶段结果带提示与该头目讨伐页截图（`mm_debug/mm_notice_*`）；客户端 MM 页黄色提示框显示缩略图、点击放大；CLI 一并打印。扫过一次后次数用尽不提示；运行前就已扫空的头目也会提示（分不出「次数用尽」与「未挑战」，看截图）。
+    - 证据：commit d6d0a37，PR #7 两条 CI 通过（含新增两条端到端测试）；`flutter analyze` 只有 3 条原有 deprecation info。
+    - 下一步：本人决定是否合并 PR #7 发 rc.63（rc.62 不含本 PR 的任何修复）；实机核对提示框与截图。
+  - 验收：CI 编译+测试；实机看到确认框被点、次数降到 0/2、第二头目处理、不点挑戰。
+
 - [ ] **MM-SCRIPT-01** **收菜步骤脚本化：把「做什么/点哪里」从程序核心里拆出去（2026-12-22，本人提出，设计中）**
   - 本人提问：这类流程是不是应该整理成脚本，而不是每次都更新整个程序；程序核心不应和动作的具体步骤绑定。
   - 现状事实：步骤写死在 `plugins/mm-daily-routine/src/lib.rs`（`plan_daily_harvest`，约 1000 行，按任务枚举硬编码锚点序列）+ `mm_runner.rs`（运行器里还夹着按钮→模板映射、盲点名单、容忍无变化名单、各弹窗分支）；锚点已外置（`mm_anchors.json`），但步骤、模板映射、状态判定阈值都在二进制里，所以每次改一个流程都要发版 + 等 CI（本机无 MSVC）。仓库已有声明式脚本体系（`core-engine::TaskScript`，`~/.ephemeris/scripts/*.json`，`ScriptStep` 枚举；`MmDailyHarvest` 只是一个把整套硬编码流程当黑盒调用的步骤），T6 规划里的 Wasm 插件对此属于过重方案。

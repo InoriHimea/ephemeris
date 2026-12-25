@@ -1628,6 +1628,13 @@ async fn main() -> anyhow::Result<()> {
                             st.skipped_disabled_taps,
                             st.detail
                         );
+                        for n in &st.notices {
+                            println!(
+                                "      ! {} {}",
+                                n.message,
+                                n.screenshot_path.as_deref().unwrap_or("")
+                            );
+                        }
                     }
                     if let Some(p) = &res.before_overlay_path {
                         println!("Before Overlay PNG: {p}");

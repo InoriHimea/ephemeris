@@ -213,6 +213,66 @@ class _MementoMoriPageState extends State<MementoMoriPage> {
     ctrl.dispose();
   }
 
+  /// Things the run could not do by itself, each with the screenshot that shows which one.
+  Widget _buildNotices(BuildContext context, MmDailyHarvestResultModel result) {
+    final notices = [for (final s in result.stages) ...s.notices];
+    if (notices.isEmpty) return const SizedBox.shrink();
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.all(8),
+      constraints: const BoxConstraints(maxHeight: 240),
+      decoration: BoxDecoration(
+        color: Colors.amber.shade50,
+        border: Border.all(color: Colors.amber.shade700),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: ListView(
+        shrinkWrap: true,
+        children: [
+          for (final n in notices)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              child: Row(
+                children: [
+                  Icon(Icons.warning_amber_rounded,
+                      color: Colors.amber.shade800, size: 18),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child:
+                        Text(n.message, style: const TextStyle(fontSize: 12)),
+                  ),
+                  if (n.screenshotPath != null &&
+                      File(n.screenshotPath!).existsSync()) ...[
+                    const SizedBox(width: 8),
+                    InkWell(
+                      onTap: () => _showScreenshot(context, n.screenshotPath!),
+                      child: Image.file(
+                        File(n.screenshotPath!),
+                        width: 160,
+                        height: 90,
+                        fit: BoxFit.cover,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  void _showScreenshot(BuildContext context, String path) {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => Dialog(
+        child: InteractiveViewer(
+          child: Image.file(File(path), fit: BoxFit.contain),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final d = widget.daemon;
@@ -654,6 +714,8 @@ class _MementoMoriPageState extends State<MementoMoriPage> {
                             ],
                           ),
                           const Divider(),
+                          if (harvest != null)
+                            _buildNotices(context, harvest),
                           Expanded(
                             child: harvest == null
                                 ? const Center(

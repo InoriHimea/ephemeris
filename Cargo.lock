@@ -1058,6 +1058,7 @@ version = "1.0.0-rc.62"
 dependencies = [
  "core-vision",
  "ephemeris-plugin-sdk",
+ "png",
  "serde",
  "serde_json",
 ]
