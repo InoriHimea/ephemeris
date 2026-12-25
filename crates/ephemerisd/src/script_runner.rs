@@ -1,7 +1,10 @@
 //! Persistent `~/.ephemeris/scripts/` storage, validation, and step-by-step execution engine
 //! for declarative automation task scripts (`FEAT-CORE-07`).
 
-use crate::ai_assistant::configured_ai_recovery_budget;
+use crate::ai_assistant::{
+    configured_ai_recovery_budget, consult_script_ai_action, evaluate_ai_boolean_judgment,
+    is_ai_enabled_and_ready, load_ai_config, ScriptAiVerdict,
+};
 use crate::auto_lock::run_live_auto_lock;
 use crate::fgo_planner::run_fgo_maintenance_planner;
 use crate::fgo_v2::{
@@ -14,11 +17,18 @@ use crate::live_runner::{
 };
 use crate::mm_runner::run_live_mm_daily_harvest;
 use crate::runtime_log::{log_error, log_info, log_warn};
+use crate::script_elements::{
+    capture_normalized_1080p, crop_focus_element_frame, evaluate_condition_group,
+    execute_ui_action_on_driver, forbidden_zones_for_game, open_driver_for_game,
+    resolve_runtime_element, sleep_cancelable, try_consume_atomic_budget,
+    verify_point_zero_paid_currency,
+};
 use anyhow::{Context, Result};
 use core_engine::{
     builtin_fgo_cn_scripts, validate_script, ScriptStep, TaskScript, ValidationSeverity,
+    MAX_PRIORITY_LOOP_ROUNDS,
 };
-use core_hal::open_live_driver;
+use core_hal::{open_live_driver, DeviceDriver};
 use core_ipc::{
     FgoBattleLoopPlanParams, FgoFpGachaPlanParams, FgoLotteryPlanParams, FgoPlanMaintenanceParams,
     FgoPresentBoxPlanParams, InventoryAutoLockParams, InventoryScanParams,
@@ -29,6 +39,7 @@ use core_ipc::{
 use core_ledger::LedgerStore;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU32;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::sync::watch;
 
@@ -269,6 +280,8 @@ where
     let loaded_pack = auto_discover_default_ephpack()
         .as_deref()
         .and_then(|p| LoadedFeaturePack::load_cached(p).ok());
+    let ai_recovery_budget = AtomicU32::new(configured_ai_recovery_budget(ledger.data_root()));
+    let explicit_ai_budget = AtomicU32::new(10);
 
     for (idx, step) in script.steps.iter().enumerate() {
         let step_t0 = Instant::now();
@@ -554,6 +567,68 @@ where
                 }
                 ScriptStep::Wait { ms, .. } => format!("[Dry-Run] 计划等待 {ms}ms"),
                 ScriptStep::Note { message, .. } => format!("[Dry-Run] 备注：{message}"),
+                ScriptStep::UiAction {
+                    action,
+                    element_id,
+                    dry_run: step_dry,
+                    optional,
+                    ..
+                } => preview_ui_action_dry_run(
+                    params.device_uri.as_deref(),
+                    ledger.data_root(),
+                    &script,
+                    action,
+                    element_id.as_deref(),
+                    *step_dry,
+                    *optional,
+                )
+                .await,
+                ScriptStep::IfCondition {
+                    match_mode,
+                    conditions,
+                    then_steps,
+                    else_steps,
+                    ..
+                } => preview_if_condition_dry_run(
+                    params.device_uri.as_deref(),
+                    ledger.data_root(),
+                    &script,
+                    *match_mode,
+                    conditions,
+                    then_steps.len(),
+                    else_steps.len(),
+                )
+                .await,
+                ScriptStep::PriorityLoop {
+                    max_rounds, rules, ..
+                } => preview_priority_loop_dry_run(
+                    params.device_uri.as_deref(),
+                    ledger.data_root(),
+                    &script,
+                    *max_rounds,
+                    rules,
+                )
+                .await,
+                ScriptStep::AiDecision {
+                    mode,
+                    prompt,
+                    element_id,
+                    on_unavailable,
+                    yes_steps,
+                    no_steps,
+                    ..
+                } => preview_ai_decision_dry_run(
+                    params.device_uri.as_deref(),
+                    ledger.data_root(),
+                    &script,
+                    mode,
+                    prompt,
+                    element_id.as_deref(),
+                    on_unavailable,
+                    yes_steps.len(),
+                    no_steps.len(),
+                )
+                .await,
             };
             outcomes.push(ScriptStepOutcomeDto {
                 step_index: idx,
@@ -978,6 +1053,27 @@ where
                 log_info("script", format!("[{}] {message}", script.id));
                 Ok(message.clone())
             }
+            ScriptStep::UiAction { .. }
+            | ScriptStep::IfCondition { .. }
+            | ScriptStep::PriorityLoop { .. }
+            | ScriptStep::AiDecision { .. } => {
+                let uri = params
+                    .device_uri
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .context("视觉条件/元素动作/AI动态判断步骤需要连接模拟器设备 (device_uri)")?;
+                let opened = open_driver_for_game(uri, &script.game_id).await?;
+                execute_visual_step_on_driver(
+                    opened.driver.as_ref(),
+                    ledger.data_root(),
+                    &script,
+                    step,
+                    &ai_recovery_budget,
+                    &explicit_ai_budget,
+                    cancel_rx,
+                )
+                .await
+            }
         };
 
         match step_res {
@@ -1037,6 +1133,614 @@ where
         succeeded,
         elapsed_ms: t0.elapsed().as_millis() as u64,
         steps: outcomes,
+    })
+}
+
+async fn preview_ui_action_dry_run(
+    device_uri: Option<&str>,
+    data_root: &Path,
+    script: &TaskScript,
+    action: &str,
+    element_id: Option<&str>,
+    step_dry_run: bool,
+    optional: bool,
+) -> String {
+    if action == "tap_outside_dismiss" {
+        return "[Dry-Run] 计划点击弹窗外侧安全空白 (220,260)".into();
+    }
+    let Some(eid) = element_id.filter(|s| !s.trim().is_empty()) else {
+        return "[Dry-Run] 缺少 element_id".into();
+    };
+    if let Some(uri) = device_uri.filter(|s| !s.trim().is_empty()) {
+        if let Ok(opened) = open_driver_for_game(uri, &script.game_id).await {
+            let zero_budget = AtomicU32::new(0);
+            if let Ok(res) = execute_ui_action_on_driver(
+                opened.driver.as_ref(),
+                data_root,
+                script,
+                true,
+                action,
+                Some(eid),
+                None,
+                None,
+                0,
+                0,
+                optional,
+                false,
+                false,
+                false,
+                &zero_budget,
+                None,
+            )
+            .await
+            {
+                return res;
+            }
+        }
+    }
+    match resolve_runtime_element(data_root, script, eid) {
+        Ok(elem) => format!(
+            "[Dry-Run] 计划执行 `{action}` -> 元素 `{}` ({} · 模板可用={} · step.dry_run={step_dry_run} · optional={optional})",
+            elem.name,
+            elem.id,
+            elem.template.is_some()
+        ),
+        Err(err) => format!("[Dry-Run] 元素校验提示: {err}"),
+    }
+}
+
+async fn preview_if_condition_dry_run(
+    device_uri: Option<&str>,
+    data_root: &Path,
+    script: &TaskScript,
+    match_mode: core_engine::ConditionMatchMode,
+    conditions: &[core_engine::VisualCondition],
+    then_len: usize,
+    else_len: usize,
+) -> String {
+    if let Some(uri) = device_uri.filter(|s| !s.trim().is_empty()) {
+        if let Ok(opened) = open_driver_for_game(uri, &script.game_id).await {
+            if let Ok(frame) = capture_normalized_1080p(opened.driver.as_ref()).await {
+                let preview_budget = AtomicU32::new(2);
+                if let Ok((matched, diag)) = evaluate_condition_group(
+                    data_root,
+                    script,
+                    &frame,
+                    match_mode,
+                    conditions,
+                    &preview_budget,
+                )
+                .await
+                {
+                    return format!(
+                        "[Dry-Run 实画面判定={}] {} -> 将走 {} 分支 ({} 步)",
+                        matched,
+                        diag,
+                        if matched { "THEN" } else { "ELSE" },
+                        if matched { then_len } else { else_len }
+                    );
+                }
+            }
+        }
+    }
+    format!(
+        "[Dry-Run] 条件分支 ({:?} · {} 项条件) -> THEN {} 步 / ELSE {} 步",
+        match_mode,
+        conditions.len(),
+        then_len,
+        else_len
+    )
+}
+
+async fn preview_priority_loop_dry_run(
+    device_uri: Option<&str>,
+    data_root: &Path,
+    script: &TaskScript,
+    max_rounds: u32,
+    rules: &[core_engine::PriorityRule],
+) -> String {
+    if let Some(uri) = device_uri.filter(|s| !s.trim().is_empty()) {
+        if let Ok(opened) = open_driver_for_game(uri, &script.game_id).await {
+            if let Ok(frame) = capture_normalized_1080p(opened.driver.as_ref()).await {
+                let preview_budget = AtomicU32::new(2);
+                for (ridx, rule) in rules.iter().enumerate() {
+                    if let Ok((true, diag)) = evaluate_condition_group(
+                        data_root,
+                        script,
+                        &frame,
+                        rule.match_mode,
+                        &rule.conditions,
+                        &preview_budget,
+                    )
+                    .await
+                    {
+                        return format!(
+                            "[Dry-Run 当前画面命中优先级 #{} `{}`] {} (最多 {} 轮 · break_after={})",
+                            ridx + 1,
+                            rule.label,
+                            diag,
+                            max_rounds,
+                            rule.break_after
+                        );
+                    }
+                }
+                return format!(
+                    "[Dry-Run 当前画面无规则命中，将安全退出循环] 共 {} 条优先级规则 · 上限 {} 轮",
+                    rules.len(),
+                    max_rounds
+                );
+            }
+        }
+    }
+    format!(
+        "[Dry-Run] 优先级循环块：{} 条规则 · 硬上限 {} 轮防死循环",
+        rules.len(),
+        max_rounds
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn preview_ai_decision_dry_run(
+    device_uri: Option<&str>,
+    data_root: &Path,
+    script: &TaskScript,
+    mode: &str,
+    prompt: &str,
+    element_id: Option<&str>,
+    on_unavailable: &str,
+    yes_len: usize,
+    no_len: usize,
+) -> String {
+    let ai_cfg = load_ai_config(data_root);
+    let ai_ready = is_ai_enabled_and_ready(data_root);
+    if ai_ready {
+        if let Some(uri) = device_uri.filter(|s| !s.trim().is_empty()) {
+            if let Ok(opened) = open_driver_for_game(uri, &script.game_id).await {
+                if let Ok(frame) = capture_normalized_1080p(opened.driver.as_ref()).await {
+                    let focus = crop_focus_element_frame(data_root, script, &frame, element_id);
+                    if mode == "branch" {
+                        if let Ok((matched, reason)) = evaluate_ai_boolean_judgment(
+                            data_root,
+                            &script.game_id,
+                            &frame,
+                            focus.as_ref(),
+                            prompt,
+                        )
+                        .await
+                        {
+                            return format!(
+                                "[Dry-Run AI 实画面判断={} ({})] {} -> 将走 {} 分支 ({} 步)",
+                                matched,
+                                ai_cfg.model,
+                                reason,
+                                if matched { "是(YES)" } else { "否(NO)" },
+                                if matched { yes_len } else { no_len }
+                            );
+                        }
+                    } else {
+                        let zones = forbidden_zones_for_game(data_root, &script.game_id);
+                        if let Ok(dec) = consult_script_ai_action(
+                            data_root,
+                            &script.game_id,
+                            &frame,
+                            focus.as_ref(),
+                            prompt,
+                            "Dry-Run 零触控预演",
+                            &zones,
+                        )
+                        .await
+                        {
+                            return format!(
+                                "[Dry-Run AI 决策预演 ({})] verdict={:?} · 诊断：{} · 理由：{} (零触控)",
+                                ai_cfg.model, dec.verdict, dec.diagnosis, dec.reason
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    format!(
+        "[Dry-Run] AI 动态判断节点 (mode={mode} · AI已启用={ai_ready} · 未启用降级={on_unavailable} · 提示词=\"{}\")",
+        prompt.chars().take(48).collect::<String>()
+    )
+}
+
+/// Executes a visual control-flow or `ui_action` / `ai_decision` step (including nested sub-steps) on any `DeviceDriver`.
+pub fn execute_visual_step_on_driver<'a>(
+    driver: &'a dyn DeviceDriver,
+    data_root: &'a Path,
+    script: &'a TaskScript,
+    step: &'a ScriptStep,
+    ai_recovery_budget: &'a AtomicU32,
+    explicit_ai_budget: &'a AtomicU32,
+    cancel_rx: Option<&'a watch::Receiver<bool>>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>> {
+    Box::pin(async move {
+        if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+            anyhow::bail!("收到全局急停信号，已中止视觉步骤");
+        }
+        if !step.is_enabled() {
+            return Ok("子步骤已禁用，跳过".into());
+        }
+        match step {
+            ScriptStep::UiAction {
+                dry_run,
+                action,
+                element_id,
+                search_rect,
+                min_score,
+                wait_appear_ms,
+                post_delay_ms,
+                optional,
+                require_enabled,
+                require_active_gold,
+                ai_fallback_on_fail,
+                ..
+            } => {
+                execute_ui_action_on_driver(
+                    driver,
+                    data_root,
+                    script,
+                    *dry_run,
+                    action,
+                    element_id.as_deref(),
+                    *search_rect,
+                    *min_score,
+                    *wait_appear_ms,
+                    *post_delay_ms,
+                    *optional,
+                    *require_enabled,
+                    *require_active_gold,
+                    *ai_fallback_on_fail,
+                    ai_recovery_budget,
+                    cancel_rx,
+                )
+                .await
+            }
+            ScriptStep::IfCondition {
+                match_mode,
+                conditions,
+                then_steps,
+                else_steps,
+                ..
+            } => {
+                let frame = capture_normalized_1080p(driver).await?;
+                let (matched, diag) = evaluate_condition_group(
+                    data_root,
+                    script,
+                    &frame,
+                    *match_mode,
+                    conditions,
+                    explicit_ai_budget,
+                )
+                .await?;
+                let branch = if matched { then_steps } else { else_steps };
+                let branch_name = if matched { "THEN" } else { "ELSE" };
+                if branch.is_empty() {
+                    return Ok(format!("If({diag}) -> {branch_name} (空分支无动作)"));
+                }
+                let mut logs = Vec::with_capacity(branch.len());
+                for sub in branch {
+                    let out = execute_visual_step_on_driver(
+                        driver,
+                        data_root,
+                        script,
+                        sub,
+                        ai_recovery_budget,
+                        explicit_ai_budget,
+                        cancel_rx,
+                    )
+                    .await?;
+                    logs.push(out);
+                }
+                Ok(format!("If({diag}) -> {branch_name}: {}", logs.join(" → ")))
+            }
+            ScriptStep::PriorityLoop {
+                max_rounds,
+                round_settle_ms,
+                rules,
+                ai_fallback_when_stuck,
+                ..
+            } => {
+                let cap = (*max_rounds).clamp(1, MAX_PRIORITY_LOOP_ROUNDS);
+                let mut trace = Vec::new();
+                for round in 1..=cap {
+                    if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+                        anyhow::bail!("优先级循环第 {round} 轮收到急停信号");
+                    }
+                    if round > 1 {
+                        sleep_cancelable(*round_settle_ms, cancel_rx).await;
+                    }
+                    let frame = capture_normalized_1080p(driver).await?;
+                    let mut matched_rule: Option<(usize, &core_engine::PriorityRule, String)> =
+                        None;
+                    for (ridx, rule) in rules.iter().enumerate() {
+                        let (ok, diag) = evaluate_condition_group(
+                            data_root,
+                            script,
+                            &frame,
+                            rule.match_mode,
+                            &rule.conditions,
+                            explicit_ai_budget,
+                        )
+                        .await?;
+                        if ok {
+                            matched_rule = Some((ridx, rule, diag));
+                            break;
+                        }
+                    }
+                    let Some((ridx, rule, diag)) = matched_rule else {
+                        // Optional AI recovery when no rule matched (e.g. unexpected modal blocking the loop)
+                        if *ai_fallback_when_stuck && try_consume_atomic_budget(ai_recovery_budget)
+                        {
+                            let zones = forbidden_zones_for_game(data_root, &script.game_id);
+                            if let Ok(dec) = consult_script_ai_action(
+                                data_root,
+                                &script.game_id,
+                                &frame,
+                                None,
+                                "优先级循环当前无规则命中，请判断是已全部完成可安全退出(skip)，还是被意外非付费弹窗遮挡需单步关闭(tap)",
+                                &format!("循环第 {round}/{cap} 轮未命中任何本地模板条件"),
+                                &zones,
+                            )
+                            .await
+                            {
+                                match dec.verdict {
+                                    ScriptAiVerdict::Skip => {
+                                        trace.push(format!("R{round}:AI确认完成({})->结束", dec.reason));
+                                        break;
+                                    }
+                                    ScriptAiVerdict::Wait(ms) => {
+                                        sleep_cancelable(ms, cancel_rx).await;
+                                        trace.push(format!("R{round}:AI等待{ms}ms"));
+                                        continue;
+                                    }
+                                    ScriptAiVerdict::Tap(ai_pt) => {
+                                        let allow_cancel = dec.reason.contains("取消")
+                                            || dec.reason.contains("关闭")
+                                            || dec.reason.contains("關閉");
+                                        verify_point_zero_paid_currency(
+                                            &script.game_id,
+                                            &frame,
+                                            ai_pt,
+                                            allow_cancel,
+                                        )?;
+                                        driver.tap(ai_pt, Duration::from_millis(75)).await?;
+                                        trace.push(format!(
+                                            "R{round}:AI解困点击({:.0},{:.0}·{})",
+                                            ai_pt.x, ai_pt.y, dec.reason
+                                        ));
+                                        continue;
+                                    }
+                                    ScriptAiVerdict::Abort(msg) => {
+                                        anyhow::bail!(
+                                            "AI 判断优先级循环遇到异常需安全中止：{} ({msg})",
+                                            dec.diagnosis
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        trace.push(format!("R{round}:无规则命中->结束"));
+                        break;
+                    };
+                    let mut sub_notes = Vec::new();
+                    for sub in &rule.steps {
+                        let note = execute_visual_step_on_driver(
+                            driver,
+                            data_root,
+                            script,
+                            sub,
+                            ai_recovery_budget,
+                            explicit_ai_budget,
+                            cancel_rx,
+                        )
+                        .await?;
+                        sub_notes.push(note);
+                    }
+                    let rlabel = if rule.label.is_empty() {
+                        format!("规则#{}", ridx + 1)
+                    } else {
+                        rule.label.clone()
+                    };
+                    trace.push(format!(
+                        "R{round}[{rlabel}:{diag} => {}]",
+                        sub_notes.join(", ")
+                    ));
+                    if rule.break_after {
+                        trace.push("触发break退出".into());
+                        break;
+                    }
+                }
+                Ok(format!("优先级循环完成：{}", trace.join(" | ")))
+            }
+            ScriptStep::AiDecision {
+                dry_run,
+                mode,
+                prompt,
+                element_id,
+                on_unavailable,
+                yes_steps,
+                no_steps,
+                ..
+            } => {
+                if !is_ai_enabled_and_ready(data_root) {
+                    return match on_unavailable.as_str() {
+                        "skip" => Ok("AI 辅助未启用，按策略 `skip` 安全跳过该动态节点".into()),
+                        "no_branch" => {
+                            let mut logs = Vec::new();
+                            for sub in no_steps {
+                                logs.push(
+                                    execute_visual_step_on_driver(
+                                        driver,
+                                        data_root,
+                                        script,
+                                        sub,
+                                        ai_recovery_budget,
+                                        explicit_ai_budget,
+                                        cancel_rx,
+                                    )
+                                    .await?,
+                                );
+                            }
+                            Ok(format!(
+                                "AI 辅助未启用，按策略走 NO 分支 ({} 步): {}",
+                                no_steps.len(),
+                                logs.join(" → ")
+                            ))
+                        }
+                        _ => anyhow::bail!(
+                            "AI 辅助未启用（请在「AI 辅助」页配置并开启，或将节点的未启用策略改为 skip / no_branch）"
+                        ),
+                    };
+                }
+                if !try_consume_atomic_budget(explicit_ai_budget) {
+                    anyhow::bail!("单次脚本运行的 AI 动态节点调用次数已达安全上限 (10 次)");
+                }
+
+                let frame = capture_normalized_1080p(driver).await?;
+                let focus =
+                    crop_focus_element_frame(data_root, script, &frame, element_id.as_deref());
+
+                if mode == "branch" {
+                    match evaluate_ai_boolean_judgment(
+                        data_root,
+                        &script.game_id,
+                        &frame,
+                        focus.as_ref(),
+                        prompt,
+                    )
+                    .await
+                    {
+                        Ok((matched, reason)) => {
+                            let branch = if matched { yes_steps } else { no_steps };
+                            let bname = if matched { "YES" } else { "NO" };
+                            let mut logs = Vec::with_capacity(branch.len());
+                            for sub in branch {
+                                logs.push(
+                                    execute_visual_step_on_driver(
+                                        driver,
+                                        data_root,
+                                        script,
+                                        sub,
+                                        ai_recovery_budget,
+                                        explicit_ai_budget,
+                                        cancel_rx,
+                                    )
+                                    .await?,
+                                );
+                            }
+                            Ok(format!(
+                                "AI 动态判断={bname} ({reason}) => {}",
+                                if logs.is_empty() {
+                                    "无子动作".to_owned()
+                                } else {
+                                    logs.join(" → ")
+                                }
+                            ))
+                        }
+                        Err(err) => match on_unavailable.as_str() {
+                            "skip" => Ok(format!("AI 请求失败({err})，按 skip 策略安全跳过")),
+                            "no_branch" => {
+                                let mut logs = Vec::new();
+                                for sub in no_steps {
+                                    logs.push(
+                                        execute_visual_step_on_driver(
+                                            driver,
+                                            data_root,
+                                            script,
+                                            sub,
+                                            ai_recovery_budget,
+                                            explicit_ai_budget,
+                                            cancel_rx,
+                                        )
+                                        .await?,
+                                    );
+                                }
+                                Ok(format!(
+                                    "AI 请求失败({err})，按策略降级 NO 分支: {}",
+                                    logs.join(" → ")
+                                ))
+                            }
+                            _ => Err(err),
+                        },
+                    }
+                } else {
+                    let zones = forbidden_zones_for_game(data_root, &script.game_id);
+                    let dec = match consult_script_ai_action(
+                        data_root,
+                        &script.game_id,
+                        &frame,
+                        focus.as_ref(),
+                        prompt,
+                        "执行脚本 AI 动态辅助动作节点",
+                        &zones,
+                    )
+                    .await
+                    {
+                        Ok(d) => d,
+                        Err(err) => {
+                            if on_unavailable == "skip" {
+                                return Ok(format!("AI 请求失败({err})，按 skip 策略跳过"));
+                            }
+                            return Err(err);
+                        }
+                    };
+                    match dec.verdict {
+                        ScriptAiVerdict::Skip => Ok(format!(
+                            "AI 动态节点判断跳过：{} ({})",
+                            dec.diagnosis, dec.reason
+                        )),
+                        ScriptAiVerdict::Wait(ms) => {
+                            if !*dry_run {
+                                sleep_cancelable(ms, cancel_rx).await;
+                            }
+                            Ok(format!("AI 动态节点等待 {ms}ms：{}", dec.diagnosis))
+                        }
+                        ScriptAiVerdict::Tap(pt) => {
+                            let allow_cancel = dec.reason.contains("取消")
+                                || dec.reason.contains("关闭")
+                                || dec.reason.contains("關閉");
+                            verify_point_zero_paid_currency(
+                                &script.game_id,
+                                &frame,
+                                pt,
+                                allow_cancel,
+                            )?;
+                            if *dry_run {
+                                return Ok(format!(
+                                    "[Dry-Run AI 动态节点] 建议点击 ({:.0},{:.0})：{} ({})",
+                                    pt.x, pt.y, dec.diagnosis, dec.reason
+                                ));
+                            }
+                            driver.tap(pt, Duration::from_millis(75)).await?;
+                            sleep_cancelable(850, cancel_rx).await;
+                            Ok(format!(
+                                "AI 动态节点已点击 ({:.0},{:.0})：{} ({})",
+                                pt.x, pt.y, dec.diagnosis, dec.reason
+                            ))
+                        }
+                        ScriptAiVerdict::Abort(msg) => {
+                            anyhow::bail!("AI 动态节点安全中止：{} ({msg})", dec.diagnosis)
+                        }
+                    }
+                }
+            }
+            ScriptStep::Wait { ms, .. } => {
+                let clamped = (*ms).min(core_engine::MAX_WAIT_STEP_MS);
+                sleep_cancelable(clamped, cancel_rx).await;
+                Ok(format!("等待 {clamped}ms"))
+            }
+            ScriptStep::Note { message, .. } => {
+                log_info("script", format!("[{}] {message}", script.id));
+                Ok(message.clone())
+            }
+            other => anyhow::bail!(
+                "嵌套控制流块内仅支持视觉动作/条件/等待/备注步骤，不支持嵌套重型任务 `{}`",
+                other.kind_name()
+            ),
+        }
     })
 }
 
@@ -1116,6 +1820,289 @@ mod tests {
         // Builtin cannot be deleted; custom can be deleted
         assert!(delete_script(&tmp, "fgo-cn-full-audit").is_err());
         assert!(delete_script(&tmp, "my-custom-check").unwrap());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn priority_loop_claims_gold_button_then_closes_on_grey_frame() {
+        use crate::script_elements::crop_and_save_element;
+        use core_engine::{
+            ConditionMatchMode, PriorityRule, VisualCondition, SCRIPT_SCHEMA_VERSION_V2,
+        };
+        use core_hal::{encode_rgba_to_png, MockReplayDriver, RgbaFrame};
+        use core_ipc::{ScriptCropElementParams, ScriptRectDto};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "eph-priority-loop-test-{}",
+            core_ledger::now_epoch_ms()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let paint_glyphs =
+            |buf: &mut [u8], x0: usize, y0: usize, rw: usize, rh: usize, ink: [u8; 4]| {
+                for gx in (x0 + 12..x0 + rw - 12).step_by(16) {
+                    for y in (y0 + 8)..(y0 + rh - 8) {
+                        for x in gx..(gx + 4) {
+                            let i = (y * 1920 + x) * 4;
+                            buf[i..i + 4].copy_from_slice(&ink);
+                        }
+                    }
+                }
+            };
+        let fill = |buf: &mut [u8], x0: usize, y0: usize, rw: usize, rh: usize, c: [u8; 4]| {
+            for y in y0..(y0 + rh) {
+                for x in x0..(x0 + rw) {
+                    let i = (y * 1920 + x) * 4;
+                    buf[i..i + 4].copy_from_slice(&c);
+                }
+            }
+        };
+
+        // Frame 1: Gold active Claim button at (1520, 880, 220, 72) + Top-right X button at (1772, 60, 56, 56)
+        let mut f1 = vec![42u8; 1920 * 1080 * 4];
+        fill(&mut f1, 1520, 880, 220, 72, [222, 174, 62, 255]);
+        paint_glyphs(&mut f1, 1520, 880, 220, 72, [38, 24, 10, 255]);
+        fill(&mut f1, 1772, 60, 56, 56, [75, 78, 86, 255]);
+        paint_glyphs(&mut f1, 1772, 60, 56, 56, [242, 242, 248, 255]);
+
+        // Frame 2: Greyed-out Claim button (same glyphs, cold grey fill) + Top-right X button
+        let mut f2 = f1.clone();
+        fill(&mut f2, 1520, 880, 220, 72, [96, 98, 102, 255]);
+        paint_glyphs(&mut f2, 1520, 880, 220, 72, [48, 48, 52, 255]);
+
+        let f1_path = tmp.join("f1.png");
+        encode_rgba_to_png(
+            &RgbaFrame {
+                width: 1920,
+                height: 1080,
+                data: f1.clone(),
+                timestamp_ms: 0,
+            },
+            &f1_path,
+        )
+        .unwrap();
+
+        crop_and_save_element(
+            &tmp,
+            &ScriptCropElementParams {
+                game_id: "game-mementomori".into(),
+                image_path: f1_path.to_string_lossy().into_owned(),
+                element_id: Some("claim_btn".into()),
+                name: "领取".into(),
+                kind: "button".into(),
+                rect: ScriptRectDto {
+                    x: 1520.0,
+                    y: 880.0,
+                    width: 220.0,
+                    height: 72.0,
+                },
+                pad_x: Some(30.0),
+                pad_y: Some(24.0),
+                min_score: Some(0.60),
+            },
+        )
+        .unwrap();
+        crop_and_save_element(
+            &tmp,
+            &ScriptCropElementParams {
+                game_id: "game-mementomori".into(),
+                image_path: f1_path.to_string_lossy().into_owned(),
+                element_id: Some("close_x".into()),
+                name: "关闭X".into(),
+                kind: "button".into(),
+                rect: ScriptRectDto {
+                    x: 1772.0,
+                    y: 60.0,
+                    width: 56.0,
+                    height: 56.0,
+                },
+                pad_x: Some(24.0),
+                pad_y: Some(24.0),
+                min_score: Some(0.60),
+            },
+        )
+        .unwrap();
+
+        let driver = MockReplayDriver::from_frames(
+            "mock://0",
+            "Mock MM",
+            vec![
+                RgbaFrame {
+                    width: 1920,
+                    height: 1080,
+                    data: f1,
+                    timestamp_ms: 1,
+                },
+                RgbaFrame {
+                    width: 1920,
+                    height: 1080,
+                    data: f2,
+                    timestamp_ms: 2,
+                },
+            ],
+            true,
+        )
+        .unwrap()
+        .with_advance_on_tap();
+
+        let step = ScriptStep::PriorityLoop {
+            label: "签到循环".into(),
+            enabled: true,
+            max_rounds: 5,
+            round_settle_ms: 100,
+            rules: vec![
+                PriorityRule {
+                    label: "金色领取".into(),
+                    match_mode: ConditionMatchMode::All,
+                    conditions: vec![VisualCondition::ElementPresent {
+                        element_id: "claim_btn".into(),
+                        min_score: Some(0.60),
+                        search_rect: None,
+                        require_active_gold: true,
+                        require_enabled: false,
+                        negate: false,
+                    }],
+                    steps: vec![ScriptStep::UiAction {
+                        label: "点领取".into(),
+                        enabled: true,
+                        dry_run: false,
+                        action: "tap_element".into(),
+                        element_id: Some("claim_btn".into()),
+                        search_rect: None,
+                        min_score: None,
+                        wait_appear_ms: 0,
+                        post_delay_ms: 10,
+                        optional: false,
+                        require_enabled: false,
+                        require_active_gold: true,
+                        protect_paid_currency: true,
+                        ai_fallback_on_fail: true,
+                    }],
+                    break_after: false,
+                },
+                PriorityRule {
+                    label: "点X关闭".into(),
+                    match_mode: ConditionMatchMode::All,
+                    conditions: vec![VisualCondition::ElementPresent {
+                        element_id: "close_x".into(),
+                        min_score: Some(0.60),
+                        search_rect: None,
+                        require_active_gold: false,
+                        require_enabled: false,
+                        negate: false,
+                    }],
+                    steps: vec![ScriptStep::UiAction {
+                        label: "点关闭X".into(),
+                        enabled: true,
+                        dry_run: false,
+                        action: "tap_element".into(),
+                        element_id: Some("close_x".into()),
+                        search_rect: None,
+                        min_score: None,
+                        wait_appear_ms: 0,
+                        post_delay_ms: 10,
+                        optional: false,
+                        require_enabled: false,
+                        require_active_gold: false,
+                        protect_paid_currency: true,
+                        ai_fallback_on_fail: true,
+                    }],
+                    break_after: true,
+                },
+            ],
+            ai_fallback_when_stuck: true,
+        };
+
+        let script = TaskScript {
+            schema_version: SCRIPT_SCHEMA_VERSION_V2.into(),
+            id: "test-signin".into(),
+            name: "测试签到".into(),
+            version: "1.0.0".into(),
+            game_id: "game-mementomori".into(),
+            description: String::new(),
+            builtin: false,
+            elements: vec![],
+            steps: vec![step.clone()],
+        };
+
+        let rec_budget = AtomicU32::new(0);
+        let exp_budget = AtomicU32::new(4);
+        let out = execute_visual_step_on_driver(
+            &driver,
+            &tmp,
+            &script,
+            &step,
+            &rec_budget,
+            &exp_budget,
+            None,
+        )
+        .await
+        .expect("priority loop run");
+        assert!(out.contains("R1[金色领取"), "unexpected trace: {out}");
+        assert!(out.contains("R2[点X关闭"), "unexpected trace: {out}");
+        assert!(out.contains("触发break退出"), "unexpected trace: {out}");
+
+        // Also verify `AiDecision` fallback policies (`skip` vs Fail-Closed `abort`) when AI is disabled
+        let ai_skip_step = ScriptStep::AiDecision {
+            label: "AI 节点跳过测试".into(),
+            enabled: true,
+            dry_run: true,
+            mode: "branch".into(),
+            prompt: "判断是否有剩余奖励".into(),
+            element_id: None,
+            on_unavailable: "skip".into(),
+            yes_steps: vec![ScriptStep::Note {
+                label: "yes".into(),
+                enabled: true,
+                message: "yes".into(),
+            }],
+            no_steps: vec![],
+            protect_paid_currency: true,
+        };
+        let skip_out = execute_visual_step_on_driver(
+            &driver,
+            &tmp,
+            &script,
+            &ai_skip_step,
+            &rec_budget,
+            &exp_budget,
+            None,
+        )
+        .await
+        .expect("ai skip fallback");
+        assert!(skip_out.contains("skip"));
+
+        let ai_abort_step = ScriptStep::AiDecision {
+            label: "AI 节点中止测试".into(),
+            enabled: true,
+            dry_run: true,
+            mode: "branch".into(),
+            prompt: "判断是否有剩余奖励".into(),
+            element_id: None,
+            on_unavailable: "abort".into(),
+            yes_steps: vec![ScriptStep::Note {
+                label: "yes".into(),
+                enabled: true,
+                message: "yes".into(),
+            }],
+            no_steps: vec![],
+            protect_paid_currency: true,
+        };
+        assert!(
+            execute_visual_step_on_driver(
+                &driver,
+                &tmp,
+                &script,
+                &ai_abort_step,
+                &rec_budget,
+                &exp_budget,
+                None,
+            )
+            .await
+            .is_err(),
+            "abort policy must fail-closed when AI is not configured"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

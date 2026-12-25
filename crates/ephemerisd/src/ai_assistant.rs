@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use core_hal::{decode_png_to_rgba, open_live_driver, RgbaFrame, ViewportCalibrator};
 use core_ipc::{
     AiAnalyzeScreenParams, AiAnalyzeScreenResult, AiBoxAdvisorParams, AiBoxAdvisorResult,
-    AiConfigDto, AiPointHint,
+    AiConfigDto, AiPointHint, ScriptForbiddenZoneDto,
 };
 use core_ledger::LedgerStore;
 use core_vision::{detect_fgo_screen_state, FgoUiScreenState};
@@ -540,6 +540,402 @@ pub fn configured_ai_recovery_budget(data_root: &Path) -> u32 {
     cfg.max_recovery_attempts.min(5)
 }
 
+/// Returns `true` when the user has enabled AI Assistant with a valid endpoint & model.
+pub fn is_ai_enabled_and_ready(data_root: &Path) -> bool {
+    let cfg = load_ai_config(data_root);
+    cfg.enabled && !cfg.base_url.trim().is_empty() && !cfg.model.trim().is_empty()
+}
+
+/// Whitelisted action verdict returned by the cross-game Script AI Dynamic Node / Fallback Advisor.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScriptAiVerdict {
+    Tap(LogicalPoint),
+    Wait(u64),
+    Skip,
+    Abort(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptAiActionDecision {
+    pub diagnosis: String,
+    pub reason: String,
+    pub verdict: ScriptAiVerdict,
+    pub blocked_by_guardrail: Option<String>,
+}
+
+/// Queries the configured multimodal VLM for a structured boolean (`yes/no`) visual judgment
+/// over a normalized `1920x1080` game screen (plus an optional `1:1` cropped focus element).
+pub async fn evaluate_ai_boolean_judgment(
+    data_root: &Path,
+    game_id: &str,
+    norm_frame: &RgbaFrame,
+    focus_crop: Option<&RgbaFrame>,
+    question: &str,
+) -> Result<(bool, String)> {
+    let cfg = load_ai_config(data_root);
+    if !cfg.enabled || cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
+        anyhow::bail!("AI 辅助未启用或未配置模型地址（可在「AI 辅助」页开启）");
+    }
+
+    let full_jpeg = encode_frame_preview_jpeg(norm_frame, 960, 540, 78)?;
+    let full_uri = format!("data:image/jpeg;base64,{}", encode_base64(&full_jpeg));
+
+    let mut content_parts = vec![
+        json!({
+            "type": "text",
+            "text": format!(
+                "目标游戏：{game_id}\n请结合输入的游戏画面{}对以下判断条件做出严格的是/否判断：\n条件：{}\n只允许输出一个严格 JSON 对象：{{\"matched\":true或false,\"reason\":\"25字以内简明判断依据\"}}",
+                if focus_crop.is_some() { "（图1为全屏，图2为聚焦裁剪元素区域）" } else { "" },
+                question.trim()
+            )
+        }),
+        json!({ "type": "image_url", "image_url": { "url": full_uri } }),
+    ];
+
+    if let Some(crop) = focus_crop {
+        let cw = crop.width.clamp(16, 480);
+        let ch = crop.height.clamp(16, 480);
+        if let Ok(crop_jpeg) = encode_frame_preview_jpeg(crop, cw, ch, 85) {
+            let crop_uri = format!("data:image/jpeg;base64,{}", encode_base64(&crop_jpeg));
+            content_parts.push(json!({ "type": "image_url", "image_url": { "url": crop_uri } }));
+        }
+    }
+
+    let mut sys_prompt = String::from(
+        "你是 Ephemeris 跨游戏视觉脚本引擎的严谨多模态判定器。你只做客观视觉事实判定，遇到模糊不清或涉及付费消耗确认时按保守安全原则处理。只输出单个 JSON 对象：{\"matched\":bool,\"reason\":\"...\"}。",
+    );
+    if !cfg.system_prompt_extra.is_empty() {
+        sys_prompt.push('\n');
+        sys_prompt.push_str(&cfg.system_prompt_extra);
+    }
+
+    let payload = json!({
+        "model": cfg.model,
+        "temperature": 0.1,
+        "messages": [
+            { "role": "system", "content": sys_prompt },
+            { "role": "user", "content": content_parts }
+        ]
+    });
+
+    let raw = call_openai_chat_completions(&cfg, &payload).await?;
+    let (matched, reason) = parse_ai_boolean_reply(&raw)?;
+    log_info(
+        "ai",
+        format!("脚本 AI 条件判断 ({game_id}): matched={matched} · reason={reason}"),
+    );
+    Ok((matched, reason))
+}
+
+pub fn parse_ai_boolean_reply(raw_reply: &str) -> Result<(bool, String)> {
+    let slice = raw_reply
+        .find("```json")
+        .map(|i| &raw_reply[i + 7..])
+        .unwrap_or(raw_reply);
+    let start = slice
+        .find('{')
+        .context("AI 判断返回内容缺少 JSON 左花括号")?;
+    let end = slice
+        .rfind('}')
+        .context("AI 判断返回内容缺少 JSON 右花括号")?;
+    let parsed: Value =
+        serde_json::from_str(&slice[start..=end]).context("解析 AI 判断 JSON 失败")?;
+    let matched = parsed
+        .get("matched")
+        .and_then(Value::as_bool)
+        .or_else(|| parsed.get("result").and_then(Value::as_bool))
+        .or_else(|| parsed.get("yes").and_then(Value::as_bool))
+        .context("AI 判断 JSON 缺少布尔字段 `matched`")?;
+    let reason = parsed["reason"]
+        .as_str()
+        .unwrap_or("AI 已完成画面判断")
+        .trim()
+        .to_owned();
+    Ok((matched, reason))
+}
+
+/// Consults the configured VLM for either an explicit `ai_decision(assist_action)` node or
+/// automatic fallback recovery when a script step encounters an unexpected screen/missing element.
+/// Every proposed action is deterministically validated against `forbidden_zones` and safety rules.
+pub async fn consult_script_ai_action(
+    data_root: &Path,
+    game_id: &str,
+    norm_frame: &RgbaFrame,
+    focus_crop: Option<&RgbaFrame>,
+    goal_prompt: &str,
+    failure_context: &str,
+    forbidden_zones: &[ScriptForbiddenZoneDto],
+) -> Result<ScriptAiActionDecision> {
+    let cfg = load_ai_config(data_root);
+    if !cfg.enabled || cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
+        anyhow::bail!("AI 辅助未启用或未配置模型地址");
+    }
+
+    let full_jpeg = encode_frame_preview_jpeg(norm_frame, 960, 540, 78)?;
+    let full_uri = format!("data:image/jpeg;base64,{}", encode_base64(&full_jpeg));
+
+    let zones_desc = if forbidden_zones.is_empty() {
+        "无额外坐标框".to_owned()
+    } else {
+        forbidden_zones
+            .iter()
+            .map(|z| {
+                format!(
+                    "- {} ({}): [{:.0},{:.0}..{:.0},{:.0}]",
+                    z.id,
+                    z.label,
+                    z.rect.x,
+                    z.rect.y,
+                    z.rect.x + z.rect.width,
+                    z.rect.y + z.rect.height
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let sys_prompt = format!(
+        "你是 Ephemeris 自动化脚本引擎的安全视觉解困与动态决策顾问（目标游戏：{game_id}，输入全屏坐标严格为 1920x1080）。\n\
+【不可逾越的安全宪法】：\n\
+1. 严禁点击或建议任何抽卡/召唤/转蛋、充值/购买付费礼包、消耗钻石/圣晶石/宝石确认按钮、出售/变还/分解卡牌、或解除卡牌锁定。\n\
+2. 若画面弹出需要消耗付费货币的二次确认框，只能点击「取消 / 關閉 / X」退出，绝不可点确认！\n\
+3. 严禁点击以下游戏禁区坐标：\n{zones_desc}\n\
+4. 若当前奖励已领完（按钮置灰/显示已领取/剩余次数0）无需继续操作，请返回 verdict=\"skip\" 且 risk_level=\"safe\"。\n\
+5. 若画面仍在 Loading 加载中，返回 verdict=\"wait\" 且 risk_level=\"safe\"。\n\
+6. 若遇到无法安全判断的危险界面，返回 verdict=\"abort\" 且 risk_level=\"unsafe\"。\n\
+只允许输出单个严格 JSON 对象：\n\
+{{\"diagnosis\":\"画面现状诊断\",\"risk_level\":\"safe|unsafe\",\"verdict\":\"tap|wait|skip|abort\",\"x\":960,\"y\":540,\"reason\":\"决策理由\"}}"
+    );
+
+    let mut content_parts = vec![
+        json!({
+            "type": "text",
+            "text": format!(
+                "任务目标：{}\n当前情况：{}\n请输出安全单步决策 JSON。",
+                goal_prompt.trim(),
+                failure_context.trim()
+            )
+        }),
+        json!({ "type": "image_url", "image_url": { "url": full_uri } }),
+    ];
+
+    if let Some(crop) = focus_crop {
+        let cw = crop.width.clamp(16, 480);
+        let ch = crop.height.clamp(16, 480);
+        if let Ok(crop_jpeg) = encode_frame_preview_jpeg(crop, cw, ch, 85) {
+            let crop_uri = format!("data:image/jpeg;base64,{}", encode_base64(&crop_jpeg));
+            content_parts.push(json!({ "type": "image_url", "image_url": { "url": crop_uri } }));
+        }
+    }
+
+    let payload = json!({
+        "model": cfg.model,
+        "temperature": 0.1,
+        "messages": [
+            { "role": "system", "content": sys_prompt },
+            { "role": "user", "content": content_parts }
+        ]
+    });
+
+    let raw = call_openai_chat_completions(&cfg, &payload).await?;
+    let decision = validate_script_ai_action(&raw, forbidden_zones);
+    if let Some(ref blk) = decision.blocked_by_guardrail {
+        log_warn(
+            "ai",
+            format!(
+                "脚本 AI 决策被护栏拦截 ({game_id}): {blk} · diagnosis={}",
+                decision.diagnosis
+            ),
+        );
+    } else {
+        log_info(
+            "ai",
+            format!(
+                "脚本 AI 决策通过护栏 ({game_id}): verdict={:?} · diagnosis={} · reason={}",
+                decision.verdict, decision.diagnosis, decision.reason
+            ),
+        );
+    }
+    Ok(decision)
+}
+
+/// Deterministic Rust guardrail verifying every `consult_script_ai_action` reply against
+/// safe screen bounds, game forbidden zones, and destructive/paid-currency intent keywords.
+pub fn validate_script_ai_action(
+    raw_reply: &str,
+    forbidden_zones: &[ScriptForbiddenZoneDto],
+) -> ScriptAiActionDecision {
+    let reject = |diagnosis: String, reason: String, block: String| ScriptAiActionDecision {
+        diagnosis,
+        reason,
+        verdict: ScriptAiVerdict::Abort(block.clone()),
+        blocked_by_guardrail: Some(block),
+    };
+
+    let slice = raw_reply
+        .find("```json")
+        .map(|i| &raw_reply[i + 7..])
+        .unwrap_or(raw_reply);
+    let (Some(start), Some(end)) = (slice.find('{'), slice.rfind('}')) else {
+        return reject(
+            "AI 返回非 JSON".into(),
+            String::new(),
+            "无法解析 AI 决策 JSON，Fail-Closed 中止".into(),
+        );
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&slice[start..=end]) else {
+        return reject(
+            "AI JSON 语法错误".into(),
+            String::new(),
+            "AI 决策 JSON 反序列化失败，Fail-Closed 中止".into(),
+        );
+    };
+
+    let diagnosis = parsed["diagnosis"]
+        .as_str()
+        .unwrap_or("未提供诊断")
+        .trim()
+        .to_owned();
+    let reason = parsed["reason"].as_str().unwrap_or("").trim().to_owned();
+    let risk = parsed["risk_level"]
+        .as_str()
+        .unwrap_or("unsafe")
+        .trim()
+        .to_ascii_lowercase();
+    let verdict_raw = parsed
+        .get("verdict")
+        .and_then(Value::as_str)
+        .or_else(|| parsed.get("action").and_then(Value::as_str))
+        .unwrap_or("abort")
+        .trim()
+        .to_ascii_lowercase();
+
+    if verdict_raw == "abort" {
+        return ScriptAiActionDecision {
+            diagnosis,
+            reason: if reason.is_empty() {
+                "AI 判定需安全中止".into()
+            } else {
+                reason
+            },
+            verdict: ScriptAiVerdict::Abort("AI 建议安全中止".into()),
+            blocked_by_guardrail: None,
+        };
+    }
+
+    if risk != "safe" {
+        return reject(
+            diagnosis,
+            reason,
+            format!("risk_level={risk} 非 safe，拒绝执行"),
+        );
+    }
+
+    match verdict_raw.as_str() {
+        "skip" => ScriptAiActionDecision {
+            diagnosis,
+            reason,
+            verdict: ScriptAiVerdict::Skip,
+            blocked_by_guardrail: None,
+        },
+        "wait" => ScriptAiActionDecision {
+            diagnosis,
+            reason,
+            verdict: ScriptAiVerdict::Wait(1200),
+            blocked_by_guardrail: None,
+        },
+        "tap" => {
+            let combined_lower = format!("{diagnosis} {reason}").to_lowercase();
+            const FORBIDDEN_INTENTS: &[&str] = &[
+                "变还",
+                "贩卖",
+                "出售",
+                "销毁",
+                "分解",
+                "解除锁定",
+                "解锁",
+                "抽卡",
+                "召唤",
+                "转蛋",
+                "轉蛋",
+                "购买",
+                "購買",
+                "充值",
+                "儲值",
+                "花钻",
+                "花鑽",
+                "burn",
+                "sell",
+                "unlock",
+                "gacha",
+                "summon",
+                "purchase",
+                "topup",
+            ];
+            // Note: mentioning "取消购买/不花钻" is benign escape intent, so allow explicit cancel/close reason
+            let is_explicit_cancel = combined_lower.contains("取消")
+                || combined_lower.contains("关闭")
+                || combined_lower.contains("關閉")
+                || combined_lower.contains("不购买")
+                || combined_lower.contains("不花");
+            if !is_explicit_cancel {
+                for kw in FORBIDDEN_INTENTS {
+                    if combined_lower.contains(kw) {
+                        return reject(
+                            diagnosis,
+                            reason,
+                            format!("检测到高危意图关键词「{kw}」，护栏拦截"),
+                        );
+                    }
+                }
+            }
+
+            let (Some(x), Some(y)) = (parsed["x"].as_f64(), parsed["y"].as_f64()) else {
+                return reject(diagnosis, reason, "AI tap 决策缺少有效 x/y 坐标".into());
+            };
+            let (xf, yf) = (x as f32, y as f32);
+            if !xf.is_finite()
+                || !yf.is_finite()
+                || !(20.0..=1900.0).contains(&xf)
+                || !(20.0..=1060.0).contains(&yf)
+            {
+                return reject(
+                    diagnosis,
+                    reason,
+                    format!("坐标 ({xf:.0},{yf:.0}) 超出安全视口边界 [20..1900, 20..1060]"),
+                );
+            }
+            for z in forbidden_zones {
+                if xf >= z.rect.x
+                    && xf <= z.rect.x + z.rect.width
+                    && yf >= z.rect.y
+                    && yf <= z.rect.y + z.rect.height
+                {
+                    return reject(
+                        diagnosis,
+                        reason,
+                        format!(
+                            "AI 建议坐标 ({xf:.0},{yf:.0}) 命中游戏禁区 `{}` ({})",
+                            z.id, z.label
+                        ),
+                    );
+                }
+            }
+            ScriptAiActionDecision {
+                diagnosis,
+                reason,
+                verdict: ScriptAiVerdict::Tap(LogicalPoint::new(xf, yf)),
+                blocked_by_guardrail: None,
+            }
+        }
+        other => reject(
+            diagnosis,
+            reason,
+            format!("未知的 AI verdict `{other}`，Fail-Closed 中止"),
+        ),
+    }
+}
+
 /// Consults the configured multimodal VLM as a strictly bounded error-recovery advisor when
 /// deterministic navigation/filter/scan steps fail. Every proposed coordinate & action is passed
 /// through hard Rust safety guardrails (`validate_and_clamp_recovery_advice`) before returning.
@@ -934,5 +1330,47 @@ mod tests {
             FgoUiScreenState::Unknown,
         );
         assert!(dec6.blocked_by_guardrail.is_some());
+    }
+
+    #[test]
+    fn script_ai_boolean_and_action_validators_enforce_forbidden_zones() {
+        use core_ipc::ScriptRectDto;
+
+        let (matched, reason) = parse_ai_boolean_reply(
+            "```json\n{\"matched\":true,\"reason\":\"按钮高亮且次数3/3\"}\n```",
+        )
+        .unwrap();
+        assert!(matched);
+        assert!(reason.contains("3/3"));
+
+        let zones = vec![ScriptForbiddenZoneDto {
+            id: "gacha_summon".into(),
+            label: "抽卡禁区".into(),
+            rect: ScriptRectDto {
+                x: 1100.0,
+                y: 940.0,
+                width: 240.0,
+                height: 140.0,
+            },
+        }];
+
+        // Safe close popup tap
+        let safe_close = r#"{"diagnosis":"奖励弹窗遮挡","risk_level":"safe","verdict":"tap","x":1800,"y":87,"reason":"点击右上角关闭按钮"}"#;
+        let d1 = validate_script_ai_action(safe_close, &zones);
+        assert!(d1.blocked_by_guardrail.is_none());
+        assert_eq!(
+            d1.verdict,
+            ScriptAiVerdict::Tap(LogicalPoint::new(1800.0, 87.0))
+        );
+
+        // Skip verdict when already claimed
+        let skip_reply = r#"{"diagnosis":"按钮已置灰","risk_level":"safe","verdict":"skip","reason":"今日奖励已领完"}"#;
+        let d2 = validate_script_ai_action(skip_reply, &zones);
+        assert_eq!(d2.verdict, ScriptAiVerdict::Skip);
+
+        // Forbidden zone tap MUST be blocked
+        let hit_gacha = r#"{"diagnosis":"底部页签","risk_level":"safe","verdict":"tap","x":1200,"y":990,"reason":"点击右侧页签"}"#;
+        let d3 = validate_script_ai_action(hit_gacha, &zones);
+        assert!(d3.blocked_by_guardrail.is_some());
     }
 }

@@ -33,6 +33,10 @@ use crate::pcr_runner::{
     run_live_pcr_daily_harvest, save_pcr_anchor_profile_dto, set_single_pcr_anchor,
 };
 use crate::runtime_log::{log_error, log_info, log_warn, RuntimeLogHub};
+use crate::script_elements::{
+    capture_and_extract_elements, crop_and_save_element, delete_script_element,
+    export_script_bundle, import_script_bundle, list_script_elements,
+};
 use crate::script_runner::{
     delete_script, list_scripts, load_script, run_task_script, save_script_json,
     validate_script_json,
@@ -341,7 +345,7 @@ async fn handle_client(
                 // previews and heartbeats on this connection are not queued behind it.
                 if matches!(
                     request.method.as_str(),
-                    "mm.daily_harvest" | "pcr.daily_harvest"
+                    "mm.daily_harvest" | "pcr.daily_harvest" | "script.run"
                 ) {
                     let state = Arc::clone(&state);
                     let out_tx = out_tx.clone();
@@ -1426,14 +1430,123 @@ async fn dispatch_rpc(state: &Arc<SharedState>, req: RpcRequest) -> RpcResponse 
             Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
         },
         "script.run" => match serde_json::from_value::<ScriptRunParams>(req.params) {
-            Ok(p) => match run_task_script(&p, &state.ledger, None, |_, _| {}).await {
+            Ok(p) => {
+                let lock_key = p
+                    .device_uri
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|u| format!("script:{u}"))
+                    .unwrap_or_else(|| format!("script:{}", p.account_profile_id.as_str()));
+                match state.harvests.start(&lock_key) {
+                    Some(guard) => {
+                        match run_task_script(&p, &state.ledger, Some(&guard.cancel_rx), |_, _| {})
+                            .await
+                        {
+                            Ok(res) => RpcResponse::ok(
+                                id,
+                                serde_json::to_value(res).unwrap_or(Value::Null),
+                            ),
+                            Err(err) => RpcResponse::err(
+                                id,
+                                error_codes::INTERNAL_ERROR,
+                                err.to_string(),
+                                None,
+                            ),
+                        }
+                    }
+                    None => RpcResponse::err(
+                        id,
+                        error_codes::DEVICE_BUSY,
+                        "当前设备正在执行另一项任务脚本，请等待完成或按 F12 急停",
+                        None,
+                    ),
+                }
+            }
+            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
+        },
+        "script.capture_and_extract" => {
+            match serde_json::from_value::<core_ipc::ScriptCaptureExtractParams>(req.params) {
+                Ok(p) => match capture_and_extract_elements(state.ledger.data_root(), &p).await {
+                    Ok(res) => {
+                        RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                    }
+                    Err(err) => {
+                        RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                    }
+                },
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None)
+                }
+            }
+        }
+        "script.crop_element" => {
+            match serde_json::from_value::<core_ipc::ScriptCropElementParams>(req.params) {
+                Ok(p) => match crop_and_save_element(state.ledger.data_root(), &p) {
+                    Ok(res) => {
+                        RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                    }
+                    Err(err) => {
+                        RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None)
+                    }
+                },
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None)
+                }
+            }
+        }
+        "script.list_elements" => {
+            let p = serde_json::from_value::<core_ipc::ScriptListElementsParams>(req.params)
+                .unwrap_or_default();
+            match list_script_elements(state.ledger.data_root(), &p) {
                 Ok(res) => RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null)),
                 Err(err) => {
                     RpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
                 }
-            },
-            Err(err) => RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None),
-        },
+            }
+        }
+        "script.delete_element" => {
+            match serde_json::from_value::<core_ipc::ScriptDeleteElementParams>(req.params) {
+                Ok(p) => match delete_script_element(state.ledger.data_root(), &p) {
+                    Ok(deleted) => RpcResponse::ok(id, json!({ "deleted": deleted })),
+                    Err(err) => {
+                        RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None)
+                    }
+                },
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None)
+                }
+            }
+        }
+        "script.export_bundle" => {
+            match serde_json::from_value::<core_ipc::ScriptExportBundleParams>(req.params) {
+                Ok(p) => match export_script_bundle(state.ledger.data_root(), &p) {
+                    Ok(res) => {
+                        RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                    }
+                    Err(err) => {
+                        RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None)
+                    }
+                },
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None)
+                }
+            }
+        }
+        "script.import_bundle" => {
+            match serde_json::from_value::<core_ipc::ScriptImportBundleParams>(req.params) {
+                Ok(p) => match import_script_bundle(state.ledger.data_root(), &p) {
+                    Ok(res) => {
+                        RpcResponse::ok(id, serde_json::to_value(res).unwrap_or(Value::Null))
+                    }
+                    Err(err) => {
+                        RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None)
+                    }
+                },
+                Err(err) => {
+                    RpcResponse::err(id, error_codes::INVALID_PARAMS, err.to_string(), None)
+                }
+            }
+        }
         "account.list" => match state.ledger.list_account_profiles() {
             Ok(mut list) => {
                 if list.is_empty() {

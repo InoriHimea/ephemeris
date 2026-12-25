@@ -1,6 +1,7 @@
 //! Shared ONNX Runtime inference pool, dynamic 5..8 column grid segmentation,
 //! Fail-Closed two-stage retrieval, corner ROI inspection, and inertia-free scroll deduplication.
 
+pub mod element_extractor;
 pub mod features;
 pub mod grid;
 pub mod pool;
@@ -10,6 +11,11 @@ pub mod scroll;
 pub mod template;
 pub mod ui_primitives;
 
+pub use element_extractor::{
+    analyze_region_as_element, compute_warm_gold_ratio, crop_logical_rect_rgba,
+    default_search_window_for_rect, extract_ui_elements, sanitize_logical_rect, ExtractedUiElement,
+    SuggestedUsage, UiElementKind,
+};
 pub use features::{
     compute_center_dhash64, cosine_similarity, decode_features_bin, encode_features_bin,
     extract_center_embedding_128, normalize_l2, FeatureIndex, FeatureRecord, MatchDecision,

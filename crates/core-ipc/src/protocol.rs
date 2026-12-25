@@ -1220,6 +1220,161 @@ pub struct ScriptRunResult {
     pub steps: Vec<ScriptStepOutcomeDto>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ScriptRectDto {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScriptForbiddenZoneDto {
+    pub id: String,
+    pub label: String,
+    pub rect: ScriptRectDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtractedElementCandidateDto {
+    pub candidate_id: String,
+    pub kind: String,
+    pub suggested_usage: String,
+    pub suggested_label: String,
+    pub rect: ScriptRectDto,
+    pub search_rect: ScriptRectDto,
+    pub confidence: f32,
+    pub glyph_valid: bool,
+    pub recommended_min_score: f32,
+    pub is_gold_active: bool,
+    pub button_enabled: bool,
+    pub has_red_dot: bool,
+    pub has_diamond_icon: bool,
+    pub crop_png_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forbidden_zone_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forbidden_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptCaptureExtractParams {
+    #[serde(default = "default_fgo_game_id")]
+    pub game_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_image_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScriptCaptureExtractResult {
+    pub capture_id: String,
+    pub game_id: String,
+    pub image_path: String,
+    pub transport: String,
+    pub width: u32,
+    pub height: u32,
+    pub candidates: Vec<ExtractedElementCandidateDto>,
+    pub forbidden_zones: Vec<ScriptForbiddenZoneDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScriptCropElementParams {
+    #[serde(default = "default_fgo_game_id")]
+    pub game_id: String,
+    pub image_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_id: Option<String>,
+    pub name: String,
+    pub kind: String,
+    pub rect: ScriptRectDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_x: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_y: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_score: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScriptElementAssetDto {
+    pub id: String,
+    pub name: String,
+    pub game_id: String,
+    pub kind: String,
+    pub rect: ScriptRectDto,
+    pub search_rect: ScriptRectDto,
+    pub min_score: f32,
+    pub png_path: String,
+    pub relative_png_path: String,
+    pub glyph_valid: bool,
+    pub is_gold_active: bool,
+    pub has_red_dot: bool,
+    pub has_diamond_icon: bool,
+    pub in_forbidden_zone: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forbidden_zone_id: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ScriptListElementsParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptRecentCaptureDto {
+    pub file_name: String,
+    pub game_id: String,
+    pub image_path: String,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScriptListElementsResult {
+    pub elements_dir: String,
+    pub captures_dir: String,
+    pub elements: Vec<ScriptElementAssetDto>,
+    pub recent_captures: Vec<ScriptRecentCaptureDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptDeleteElementParams {
+    #[serde(default = "default_fgo_game_id")]
+    pub game_id: String,
+    pub element_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScriptExportBundleParams {
+    pub script_json: serde_json::Value,
+    pub output_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptExportBundleResult {
+    pub output_path: String,
+    pub embedded_element_count: usize,
+    pub bytes_written: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptImportBundleParams {
+    pub input_path: String,
+    #[serde(default = "default_true")]
+    pub save_script: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScriptImportBundleResult {
+    pub script_json: serde_json::Value,
+    pub imported_element_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_summary: Option<ScriptSummaryDto>,
+}
+
 // ============================================================================
 // FEAT-CORE-03: Multi-Account Profiles Management (`account.*`)
 // ============================================================================

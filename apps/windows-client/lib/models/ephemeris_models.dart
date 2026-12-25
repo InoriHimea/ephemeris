@@ -1023,6 +1023,311 @@ class ScriptRunResultModel {
   }
 }
 
+class ScriptRectModel {
+  final double x;
+  final double y;
+  final double width;
+  final double height;
+
+  const ScriptRectModel({
+    required this.x,
+    required this.y,
+    required this.width,
+    required this.height,
+  });
+
+  factory ScriptRectModel.fromJson(Map<String, dynamic> j) {
+    return ScriptRectModel(
+      x: (j['x'] as num?)?.toDouble() ?? 0.0,
+      y: (j['y'] as num?)?.toDouble() ?? 0.0,
+      width: (j['width'] as num?)?.toDouble() ?? 32.0,
+      height: (j['height'] as num?)?.toDouble() ?? 32.0,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'x': x,
+        'y': y,
+        'width': width,
+        'height': height,
+      };
+
+  bool containsPoint(double px, double py) =>
+      px >= x && px <= x + width && py >= y && py <= y + height;
+}
+
+class ScriptForbiddenZoneModel {
+  final String id;
+  final String label;
+  final ScriptRectModel rect;
+
+  const ScriptForbiddenZoneModel({
+    required this.id,
+    required this.label,
+    required this.rect,
+  });
+
+  factory ScriptForbiddenZoneModel.fromJson(Map<String, dynamic> j) {
+    return ScriptForbiddenZoneModel(
+      id: (j['id'] as String?) ?? '',
+      label: (j['label'] as String?) ?? '',
+      rect: ScriptRectModel.fromJson(
+        (j['rect'] as Map<String, dynamic>?) ?? const {},
+      ),
+    );
+  }
+}
+
+class ExtractedElementCandidateModel {
+  final String candidateId;
+  final String kind;
+  final String suggestedUsage;
+  final String suggestedLabel;
+  final ScriptRectModel rect;
+  final ScriptRectModel searchRect;
+  final double confidence;
+  final bool glyphValid;
+  final double recommendedMinScore;
+  final bool isGoldActive;
+  final bool buttonEnabled;
+  final bool hasRedDot;
+  final bool hasDiamondIcon;
+  final String cropPngPath;
+  final String? forbiddenZoneId;
+  final String? forbiddenReason;
+
+  const ExtractedElementCandidateModel({
+    required this.candidateId,
+    required this.kind,
+    required this.suggestedUsage,
+    required this.suggestedLabel,
+    required this.rect,
+    required this.searchRect,
+    required this.confidence,
+    required this.glyphValid,
+    required this.recommendedMinScore,
+    required this.isGoldActive,
+    required this.buttonEnabled,
+    required this.hasRedDot,
+    required this.hasDiamondIcon,
+    required this.cropPngPath,
+    this.forbiddenZoneId,
+    this.forbiddenReason,
+  });
+
+  factory ExtractedElementCandidateModel.fromJson(Map<String, dynamic> j) {
+    return ExtractedElementCandidateModel(
+      candidateId: (j['candidate_id'] as String?) ?? '',
+      kind: (j['kind'] as String?) ?? 'button',
+      suggestedUsage: (j['suggested_usage'] as String?) ?? 'both',
+      suggestedLabel: (j['suggested_label'] as String?) ?? '',
+      rect: ScriptRectModel.fromJson(
+        (j['rect'] as Map<String, dynamic>?) ?? const {},
+      ),
+      searchRect: ScriptRectModel.fromJson(
+        (j['search_rect'] as Map<String, dynamic>?) ?? const {},
+      ),
+      confidence: (j['confidence'] as num?)?.toDouble() ?? 0.0,
+      glyphValid: (j['glyph_valid'] as bool?) ?? false,
+      recommendedMinScore:
+          (j['recommended_min_score'] as num?)?.toDouble() ?? 0.62,
+      isGoldActive: (j['is_gold_active'] as bool?) ?? false,
+      buttonEnabled: (j['button_enabled'] as bool?) ?? false,
+      hasRedDot: (j['has_red_dot'] as bool?) ?? false,
+      hasDiamondIcon: (j['has_diamond_icon'] as bool?) ?? false,
+      cropPngPath: (j['crop_png_path'] as String?) ?? '',
+      forbiddenZoneId: j['forbidden_zone_id'] as String?,
+      forbiddenReason: j['forbidden_reason'] as String?,
+    );
+  }
+}
+
+class ScriptCaptureExtractResultModel {
+  final String captureId;
+  final String gameId;
+  final String imagePath;
+  final String transport;
+  final int width;
+  final int height;
+  final List<ExtractedElementCandidateModel> candidates;
+  final List<ScriptForbiddenZoneModel> forbiddenZones;
+
+  const ScriptCaptureExtractResultModel({
+    required this.captureId,
+    required this.gameId,
+    required this.imagePath,
+    required this.transport,
+    required this.width,
+    required this.height,
+    required this.candidates,
+    required this.forbiddenZones,
+  });
+
+  factory ScriptCaptureExtractResultModel.fromJson(Map<String, dynamic> j) {
+    final cands = (j['candidates'] as List<dynamic>? ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map(ExtractedElementCandidateModel.fromJson)
+        .toList();
+    final zones = (j['forbidden_zones'] as List<dynamic>? ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map(ScriptForbiddenZoneModel.fromJson)
+        .toList();
+    return ScriptCaptureExtractResultModel(
+      captureId: (j['capture_id'] as String?) ?? '',
+      gameId: (j['game_id'] as String?) ?? 'game-fgo-cn',
+      imagePath: (j['image_path'] as String?) ?? '',
+      transport: (j['transport'] as String?) ?? '',
+      width: (j['width'] as num?)?.toInt() ?? 1920,
+      height: (j['height'] as num?)?.toInt() ?? 1080,
+      candidates: cands,
+      forbiddenZones: zones,
+    );
+  }
+}
+
+class ScriptElementAssetModel {
+  final String id;
+  final String name;
+  final String gameId;
+  final String kind;
+  final ScriptRectModel rect;
+  final ScriptRectModel searchRect;
+  final double minScore;
+  final String pngPath;
+  final String relativePngPath;
+  final bool glyphValid;
+  final bool isGoldActive;
+  final bool hasRedDot;
+  final bool hasDiamondIcon;
+  final bool inForbiddenZone;
+  final String? forbiddenZoneId;
+  final int updatedAtMs;
+
+  const ScriptElementAssetModel({
+    required this.id,
+    required this.name,
+    required this.gameId,
+    required this.kind,
+    required this.rect,
+    required this.searchRect,
+    required this.minScore,
+    required this.pngPath,
+    required this.relativePngPath,
+    required this.glyphValid,
+    required this.isGoldActive,
+    required this.hasRedDot,
+    required this.hasDiamondIcon,
+    required this.inForbiddenZone,
+    this.forbiddenZoneId,
+    required this.updatedAtMs,
+  });
+
+  factory ScriptElementAssetModel.fromJson(Map<String, dynamic> j) {
+    return ScriptElementAssetModel(
+      id: (j['id'] as String?) ?? '',
+      name: (j['name'] as String?) ?? '',
+      gameId: (j['game_id'] as String?) ?? 'game-fgo-cn',
+      kind: (j['kind'] as String?) ?? 'button',
+      rect: ScriptRectModel.fromJson(
+        (j['rect'] as Map<String, dynamic>?) ?? const {},
+      ),
+      searchRect: ScriptRectModel.fromJson(
+        (j['search_rect'] as Map<String, dynamic>?) ?? const {},
+      ),
+      minScore: (j['min_score'] as num?)?.toDouble() ?? 0.62,
+      pngPath: (j['png_path'] as String?) ?? '',
+      relativePngPath: (j['relative_png_path'] as String?) ?? '',
+      glyphValid: (j['glyph_valid'] as bool?) ?? false,
+      isGoldActive: (j['is_gold_active'] as bool?) ?? false,
+      hasRedDot: (j['has_red_dot'] as bool?) ?? false,
+      hasDiamondIcon: (j['has_diamond_icon'] as bool?) ?? false,
+      inForbiddenZone: (j['in_forbidden_zone'] as bool?) ?? false,
+      forbiddenZoneId: j['forbidden_zone_id'] as String?,
+      updatedAtMs: (j['updated_at_ms'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  Map<String, dynamic> toScriptElementJson() => {
+        'id': id,
+        'name': name,
+        'game_id': gameId,
+        'kind': kind,
+        'rect': rect.toJson(),
+        'search_rect': searchRect.toJson(),
+        'min_score': minScore,
+        if (relativePngPath.isNotEmpty) 'relative_png_path': relativePngPath,
+        'in_forbidden_zone': inForbiddenZone,
+        'updated_at_ms': updatedAtMs,
+      };
+}
+
+class ScriptRecentCaptureModel {
+  final String fileName;
+  final String gameId;
+  final String imagePath;
+  final int updatedAtMs;
+
+  const ScriptRecentCaptureModel({
+    required this.fileName,
+    required this.gameId,
+    required this.imagePath,
+    required this.updatedAtMs,
+  });
+
+  factory ScriptRecentCaptureModel.fromJson(Map<String, dynamic> j) {
+    return ScriptRecentCaptureModel(
+      fileName: (j['file_name'] as String?) ?? '',
+      gameId: (j['game_id'] as String?) ?? 'game-fgo-cn',
+      imagePath: (j['image_path'] as String?) ?? '',
+      updatedAtMs: (j['updated_at_ms'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class ScriptExportBundleResultModel {
+  final String outputPath;
+  final int embeddedElementCount;
+  final int bytesWritten;
+
+  const ScriptExportBundleResultModel({
+    required this.outputPath,
+    required this.embeddedElementCount,
+    required this.bytesWritten,
+  });
+
+  factory ScriptExportBundleResultModel.fromJson(Map<String, dynamic> j) {
+    return ScriptExportBundleResultModel(
+      outputPath: (j['output_path'] as String?) ?? '',
+      embeddedElementCount: (j['embedded_element_count'] as num?)?.toInt() ?? 0,
+      bytesWritten: (j['bytes_written'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class ScriptImportBundleResultModel {
+  final Map<String, dynamic> scriptJson;
+  final int importedElementCount;
+  final ScriptSummaryModel? savedSummary;
+
+  const ScriptImportBundleResultModel({
+    required this.scriptJson,
+    required this.importedElementCount,
+    this.savedSummary,
+  });
+
+  factory ScriptImportBundleResultModel.fromJson(Map<String, dynamic> j) {
+    final savedRaw = j['saved_summary'];
+    return ScriptImportBundleResultModel(
+      scriptJson:
+          (j['script_json'] as Map<String, dynamic>?) ?? <String, dynamic>{},
+      importedElementCount: (j['imported_element_count'] as num?)?.toInt() ?? 0,
+      savedSummary: savedRaw is Map<String, dynamic>
+          ? ScriptSummaryModel.fromJson(savedRaw)
+          : null,
+    );
+  }
+}
+
 // ============================================================================
 // FEAT-CORE-03 / FEAT-CORE-05 / FEAT-FGO-04..14 Models
 // ============================================================================

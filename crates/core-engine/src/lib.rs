@@ -14,7 +14,9 @@ pub use executor::{
     GuardedSessionContext, VisionProvider, FGO_CONFIRM_BUTTON_CENTER, FGO_DECIDE_BUTTON_CENTER,
 };
 pub use script::{
-    builtin_fgo_cn_scripts, validate_script, ScriptStep, ScriptValidationIssue,
-    ScriptValidationReport, TaskScript, ValidationSeverity, MAX_LOCKS_PER_STEP, MAX_SCRIPT_STEPS,
-    MAX_WAIT_STEP_MS, SCRIPT_SCHEMA_VERSION,
+    builtin_fgo_cn_scripts, validate_script, ConditionMatchMode, PriorityRule, ScriptElementAsset,
+    ScriptRect, ScriptStep, ScriptValidationIssue, ScriptValidationReport, TaskScript,
+    ValidationSeverity, VisualCondition, MAX_CONDITIONS_PER_GROUP, MAX_CONTROL_FLOW_DEPTH,
+    MAX_LOCKS_PER_STEP, MAX_PRIORITY_LOOP_ROUNDS, MAX_SCRIPT_STEPS, MAX_TOTAL_SCRIPT_NODES,
+    MAX_WAIT_STEP_MS, SCRIPT_SCHEMA_VERSION, SCRIPT_SCHEMA_VERSION_V2,
 };

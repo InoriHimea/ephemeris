@@ -4,6 +4,20 @@
 
 ---
 
+## [v1.0.0-rc.64] - 2026-12-25
+
+### Added
+
+- **三栏可视化脚本与截图自动裁剪工作台（`ephemeris.script.v2`）**：
+  - **按游戏绑定截图与自动元素裁剪**（`script.capture_and_extract` / `script.crop_element`）：自动定位对应游戏的 MuMu 12 虚拟显示屏（MementoMori / FGO 国服 / PCR 台服）截取并归一化保存 `1920×1080` PNG，自动提取裁剪 4 类候选元素（`button` 操作按钮、`title_header` 标题文字、`badge_indicator` 红点角标、`price_guard` 钻石价格护栏）并标注禁区重叠，同时支持在画布上鼠标拖拽手绘框选。
+  - **一键插入控制流与单文件分享包**：支持将裁剪元素一键插入 `If/Else` 条件分支（`if_condition`）、受控点击动作（`ui_action`）或有界优先级循环块（`priority_loop`，`max_rounds ≤ 25`）；日常编辑存本地 PNG，导出 `.ephscript.json` 分享包时自动内嵌引用元素的 Base64 PNG，导入时自动校验并解包入库。
+- **可选 AI 辅助异常判断与编辑器 AI 动态节点**：
+  - **异常自动请求 AI 判断**：当用户已在「AI 辅助」页启用多模态模型与异常恢复时，`ui_action`（元素未匹配且开启 `ai_fallback_on_fail`）与 `priority_loop`（整轮无规则命中且开启 `ai_fallback_when_stuck`）会自动请求 AI 诊断弹窗遮挡单步关闭、等待加载或已完成安全跳过（受 `max_recovery_attempts ≤ 5` 硬上限约束）。
+  - **编辑器放入 AI 动态判断节点**：支持在可视化编排器中直接插入 `ai_decision` 动态步骤（`branch` YES/NO 条件分支模式或 `assist_action` 单步辅助动作模式，可绑定裁剪元素作为高清局部聚焦图，并支持 `abort` / `no_branch` / `skip` 未启用降级策略）以及 `ai_judge` 视觉条件。
+  - **宿主机确定性安全护栏**：所有视觉动作与 AI 建议点击坐标均强制通过当前游戏禁区（含 VIP 特权页场景购买禁区）、抽卡/购买/解锁黑名单、零付费货币像素护栏校验，并接入 `F12` 全局急停。
+
+---
+
 ## [v1.0.0-rc.63] - 2026-12-25
 
 Not yet verified on a live device.

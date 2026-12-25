@@ -67,9 +67,13 @@ class DaemonService extends ChangeNotifier {
   bool autoLockBusy = false;
   String? scriptsDir;
   List<ScriptSummaryModel> taskScripts = [];
+  List<ScriptElementAssetModel> scriptElements = [];
+  List<ScriptRecentCaptureModel> scriptRecentCaptures = [];
+  ScriptCaptureExtractResultModel? lastScriptCaptureExtract;
   ScriptValidateResultModel? lastScriptValidation;
   ScriptRunResultModel? lastScriptRunResult;
   bool scriptBusy = false;
+  bool scriptCaptureBusy = false;
 
   bool autoRefreshPreview = true;
   int previewRefreshIntervalSec = 3;
@@ -380,6 +384,7 @@ class DaemonService extends ChangeNotifier {
       refreshRuntimeLogs(),
       refreshDuplicateStats(),
       refreshScripts(),
+      refreshScriptElements(),
       refreshAccounts(),
       refreshNotifyConfig(),
       refreshInstalledPlugins(),
@@ -1951,6 +1956,172 @@ class DaemonService extends ChangeNotifier {
     } finally {
       scriptBusy = false;
       notifyListeners();
+    }
+  }
+
+  Future<void> refreshScriptElements({String? gameId}) async {
+    if (!connected) return;
+    try {
+      final raw = await _call(
+        'script.list_elements',
+        {if (gameId != null && gameId.isNotEmpty) 'game_id': gameId},
+      ) as Map<String, dynamic>;
+      scriptElements = (raw['elements'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(ScriptElementAssetModel.fromJson)
+          .toList();
+      scriptRecentCaptures =
+          (raw['recent_captures'] as List<dynamic>? ?? const [])
+              .whereType<Map<String, dynamic>>()
+              .map(ScriptRecentCaptureModel.fromJson)
+              .toList();
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  Future<ScriptCaptureExtractResultModel?> captureAndExtractScriptElements({
+    required String gameId,
+    String? deviceUri,
+    String? sourceImagePath,
+  }) async {
+    if (!connected || scriptCaptureBusy) return null;
+    scriptCaptureBusy = true;
+    lastError = null;
+    statusMessage = sourceImagePath != null
+        ? '正在加载截图并自动识别候选按钮/判断元素...'
+        : '正在截取对应游戏画面并自动裁剪候选元素...';
+    notifyListeners();
+    try {
+      final raw = await _call(
+        'script.capture_and_extract',
+        {
+          'game_id': gameId,
+          if (deviceUri != null && deviceUri.isNotEmpty)
+            'device_uri': deviceUri,
+          if (sourceImagePath != null && sourceImagePath.isNotEmpty)
+            'source_image_path': sourceImagePath,
+        },
+        timeout: const Duration(seconds: 45),
+      ) as Map<String, dynamic>;
+      lastScriptCaptureExtract = ScriptCaptureExtractResultModel.fromJson(raw);
+      statusMessage =
+          '已获取 ${lastScriptCaptureExtract!.width}x${lastScriptCaptureExtract!.height} 画面，自动提取 ${lastScriptCaptureExtract!.candidates.length} 个候选元素';
+      await refreshScriptElements(gameId: gameId);
+      return lastScriptCaptureExtract;
+    } catch (e) {
+      lastError = '截取/分析游戏画面失败：$e';
+      statusMessage = '截取游戏画面失败';
+      return null;
+    } finally {
+      scriptCaptureBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<ScriptElementAssetModel?> cropAndSaveScriptElement({
+    required String gameId,
+    required String imagePath,
+    String? elementId,
+    required String name,
+    required String kind,
+    required ScriptRectModel rect,
+    double? padX,
+    double? padY,
+    double? minScore,
+  }) async {
+    if (!connected) return null;
+    lastError = null;
+    notifyListeners();
+    try {
+      final raw = await _call('script.crop_element', {
+        'game_id': gameId,
+        'image_path': imagePath,
+        if (elementId != null && elementId.trim().isNotEmpty)
+          'element_id': elementId.trim(),
+        'name': name,
+        'kind': kind,
+        'rect': rect.toJson(),
+        if (padX != null) 'pad_x': padX,
+        if (padY != null) 'pad_y': padY,
+        if (minScore != null) 'min_score': minScore,
+      }) as Map<String, dynamic>;
+      final saved = ScriptElementAssetModel.fromJson(raw);
+      statusMessage = '已裁剪保存元素素材 `${saved.name}` (${saved.id})';
+      await refreshScriptElements(gameId: gameId);
+      return saved;
+    } catch (e) {
+      lastError = '裁剪保存元素失败：$e';
+      notifyListeners();
+      return null;
+    }
+  }
+
+  Future<bool> deleteScriptElement({
+    required String gameId,
+    required String elementId,
+  }) async {
+    if (!connected) return false;
+    try {
+      await _call('script.delete_element', {
+        'game_id': gameId,
+        'element_id': elementId,
+      });
+      statusMessage = '已删除元素素材 `$elementId`';
+      await refreshScriptElements(gameId: gameId);
+      return true;
+    } catch (e) {
+      lastError = '删除元素素材失败：$e';
+      notifyListeners();
+      return false;
+    }
+  }
+
+  Future<ScriptExportBundleResultModel?> exportScriptBundle({
+    required Map<String, dynamic> scriptJson,
+    required String outputPath,
+  }) async {
+    if (!connected) return null;
+    lastError = null;
+    notifyListeners();
+    try {
+      final raw = await _call('script.export_bundle', {
+        'script_json': scriptJson,
+        'output_path': outputPath,
+      }) as Map<String, dynamic>;
+      final res = ScriptExportBundleResultModel.fromJson(raw);
+      statusMessage =
+          '已导出单文件分享包（内嵌 ${res.embeddedElementCount} 个裁剪小图）-> ${res.outputPath}';
+      notifyListeners();
+      return res;
+    } catch (e) {
+      lastError = '导出脚本分享包失败：$e';
+      notifyListeners();
+      return null;
+    }
+  }
+
+  Future<ScriptImportBundleResultModel?> importScriptBundle({
+    required String inputPath,
+    bool saveScript = true,
+  }) async {
+    if (!connected) return null;
+    lastError = null;
+    notifyListeners();
+    try {
+      final raw = await _call('script.import_bundle', {
+        'input_path': inputPath,
+        'save_script': saveScript,
+      }) as Map<String, dynamic>;
+      final res = ScriptImportBundleResultModel.fromJson(raw);
+      statusMessage =
+          '已导入脚本包（解包 ${res.importedElementCount} 个元素小图入库）';
+      await refreshScripts();
+      await refreshScriptElements();
+      return res;
+    } catch (e) {
+      lastError = '导入脚本分享包失败：$e';
+      notifyListeners();
+      return null;
     }
   }
 
