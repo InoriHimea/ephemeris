@@ -4,6 +4,21 @@
 
 ---
 
+## [v1.0.0-rc.63] - 2026-12-25
+
+Not yet verified on a live device.
+
+### Added
+
+- **MementoMori VIP daily gift**: a new `VipDailyGiftClaim` stage claims the free VIP chest (精選組合 → 鑽石商店 → VIP 特權 → VIP2 每日福利). The chest is tapped only when its claimable badge is present, each step verifies the page before tapping, and every purchase control stays a forbidden zone. When the gift is already claimed the stage returns to the lobby without touching the chest.
+- **Unsweepable raid bosses are reported**: when a guild raid boss could not be swept at all, the MementoMori page shows a notice with a thumbnail of that raid page (click to enlarge), and `ephemeris-cli` prints the same message and screenshot path. The notice cannot tell a spent boss from one that was never challenged. 挑戰 is never tapped.
+
+### Fixed
+
+- **Guild raid sweep never ran**: 掃蕩 opens a confirmation dialog the plan did not press, so the following popup-dismiss tap cancelled it. The stage now confirms each sweep, sweeps each boss up to twice, moves to the second boss only when the arrow carries a red dot, treats a greyed 掃蕩 as absent, and waits for the guild pages to finish loading before tapping. The sweep tap is exempt from the lobby shop forbidden zone only on a verified raid page.
+
+---
+
 ## [v1.0.0-rc.62] - 2026-12-24
 
 ### Added
