@@ -4492,9 +4492,11 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("點擊無效"), "{err}");
-        // Far fewer than the full 70-tap plan: two failed stages, then abort.
+        // Far fewer than the full 70-tap plan: two failed stages, then abort. The first two stages
+        // are on the adventure page; the page gate refuses their map taps on this lobby frame, so
+        // each stage spends only its nav tap (before the gate, 3 taps each went to the lobby).
         let taps = driver.recorded_inputs().len();
-        assert!((4..=16).contains(&taps), "unexpected tap count {taps}");
+        assert!((2..=16).contains(&taps), "unexpected tap count {taps}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
