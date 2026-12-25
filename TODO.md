@@ -438,7 +438,7 @@
     - 「獲得道具」遮罩层按现有公式判为可导航画面（左右边 luma≈57、dark≈0.23，底栏 luma≈81），点击被遮罩吞掉。
     - 公會阶段门禁失败：不写 WARN、不存截图，原因未知（需下次实机证据）。
   - 本轮修复范围：上述前四项 + 门禁失败补日志与截图。
-  - 进展（2026-12-25，分支 `fix/mm-rc63-live`，未编译，待 CI）：
+  - 进展（2026-12-25，分支 `fix/mm-rc63-live`，PR #8）：
     - 新素材 4 张（`assets/mm_scene/`）：`reward_title`（獲得道具标题）、`signin_claimable`（「可領取」标签）、`lobby_event_signin_label`、`lobby_world_reward_label`；本地 numpy 复现 `find_glyph` 在约 124 帧上命中/误报分数见代码注释。
     - 活動簽到优先级改为「領取 → 可領取 → X」：选中日已领完时选中标有「可領取」的日子再领；领取与选卡分别限次（3/3）；复原路径只领/关，不选卡（轮数少）。`EventSignInClaim` 阶段改走同一块，不再按固定两次领取。
     - 大厅 `lobby_event_signin`/`lobby_world_reward` 按文字定位点击；大厅上找不到 → 本阶段 COMPLETED_EMPTY 并存截图，不点固定坐标；不在大厅 → 门禁失败。
@@ -446,6 +446,8 @@
     - 遮罩层：「獲得道具」判为 `RewardOrNoticePopup`（遮罩）；前置清理/复原只点空白处 `reward_dismiss_tap`；阶段内任一步前发现遮罩先点空白处关闭。
     - 门禁失败（VIP/公會/冒险/大厅入口）统一写 WARN + `mm_gate_{ts}_s{idx}_{key}.png`。
     - 待实机验证：`reward_dismiss_tap`(830,922,260,76) 在遮罩下是否算空白（22.png 底部中央是被遮住的页面按钮，遮罩应吞掉该点击）；第二行日子卡片不在「可領取」搜索区内（只覆盖 y 350–460）。
+    - CI（2026-12-26，head `01e6bf6`）：Linux Core（fmt/clippy `-D warnings`/测试 96+16 全过）与 Windows x64 Build 均 success；首轮 `1b4f13a` 仅旧测试 `verified_live_run_aborts_after_two_consecutive_failed_stages` 失败（冒险页门禁拒点后点击数 6→2，属预期），已改预期为 2..=16。
+    - 未做：①（缺截图）、②（待设计审阅）；PR #8 未合并、未发版（发版须本人要求）。
   - 下一步：PR 过 CI；①需要本人提供「追加更新」弹窗截图；②红点探索先给本人过目设计，再实现；③现有护栏覆盖情况已向本人说明，待确认是否有新的「钻石+金额」画面样式。
 
 - [ ] **MM-SCRIPT-01** **收菜步骤脚本化：把「做什么/点哪里」从程序核心里拆出去（2026-12-22，本人提出，设计中）**
