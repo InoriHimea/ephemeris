@@ -37,10 +37,14 @@ use ephemeris_plugin_sdk::{LogicalPoint, LogicalRect, SessionId, LOGICAL_HEIGHT,
 use game_mementomori::{
     event_signin_claimable_card, guild_page, inspect_mm_frame, is_gold_button_active,
     is_login_bonus_claim_active, locate_lobby_icon, navigation_zone_permit,
-    point_in_vip_purchase_zone, raid_sweep_button_lit, reward_overlay_shown, scene_zone_permit,
-    GuildPage, MmAnchorProfile, MmFrameDiagnostic, MmScreenState, GAME_ID,
+    point_in_vip_purchase_zone, raid_sweep_button_lit, reward_overlay_shown,
+    scan_for_red_dot_candidates, scene_zone_permit, GuildPage, MmAnchorProfile, MmFrameDiagnostic,
+    MmScreenState, RedDotCandidate, GAME_ID, RED_DOT_EXPLORE_SKIP_KEYS,
 };
-use mm_daily_routine::{plan_daily_harvest, MmDailyConfig, MmDailyTaskId, MmTapAction, PLUGIN_ID};
+use mm_daily_routine::{
+    plan_daily_harvest, MmDailyConfig, MmDailyTaskId, MmTapAction, PLUGIN_ID,
+    RED_DOT_EXPLORE_PLACEHOLDER,
+};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -66,6 +70,290 @@ const MM_PREFLIGHT_CLEAN_STREAK: u32 = 2;
 const MM_PREFLIGHT_RECHECK_MS: u64 = if cfg!(test) { 20 } else { 1_500 };
 /// Most rounds the verified recovery spends bringing the game back from a failed stage.
 const MM_RECOVERY_MAX_ROUNDS: usize = 4;
+
+/// Entries the red-dot exploration may visit per run, and taps it may spend per entry. Exploration
+/// is best-effort: over budget it stops with a note, never a failure (see the runner block).
+const MAX_EXPLORE_ENTRIES: usize = 8;
+const MAX_EXPLORE_TAPS_PER_ENTRY: usize = 6;
+/// Claim/label templates the explorer looks for on an entered page (content band only: away from
+/// the top bar and the bottom nav), in the order the runner tries them. 挑戰-style buttons are
+/// deliberately absent: a battle start is not an exploration action.
+const EXPLORE_BUTTON_TEMPLATES: &[(&str, f32, f32)] = &[
+    ("claim_all", 150.0, 80.0),
+    ("claim_row", 150.0, 260.0),
+    ("claim_gift_all", 150.0, 80.0),
+    ("claim_fountain", 150.0, 80.0),
+    ("sweep", 170.0, 80.0),
+];
+/// The page-content band an entered page is scanned across for claim buttons.
+const EXPLORE_CONTENT_BAND: LogicalRect = LogicalRect::new(60.0, 170.0, 1800.0, 760.0);
+
+/// One claim/sweep button found on an explored page, by template on the current frame.
+struct ExploreButton {
+    point: LogicalPoint,
+    label_key: &'static str,
+}
+
+fn explore_buttons_on(frame: &RgbaFrame) -> Vec<ExploreButton> {
+    let mut found = Vec::new();
+    for (key, pad_x, pad_y) in EXPLORE_BUTTON_TEMPLATES {
+        let window = search_window(EXPLORE_CONTENT_BAND, *pad_x, *pad_y);
+        for m in locate_template_all(frame, key, window) {
+            // Skip a hit that duplicates one already found by an earlier (higher-priority)
+            // template — the same button matched under two labels.
+            if found.iter().any(|b: &ExploreButton| {
+                (b.point.x - m.center.x).abs() < 40.0 && (b.point.y - m.center.y).abs() < 24.0
+            }) {
+                continue;
+            }
+            found.push(ExploreButton {
+                point: m.center,
+                label_key: key,
+            });
+        }
+    }
+    found
+}
+
+/// [`locate_template`] for every match inside `search`, best score first (the single-match variant
+/// returns the best one; exploration wants the whole claimable list).
+fn locate_template_all(
+    frame: &RgbaFrame,
+    key: &str,
+    search: LogicalRect,
+) -> Vec<core_vision::GlyphMatch> {
+    let Some(t) = mm_template(key) else {
+        return Vec::new();
+    };
+    core_vision::find_glyph_all(
+        &frame.data,
+        frame.width,
+        frame.height,
+        &t.template,
+        search,
+        t.min_score,
+        24.0,
+    )
+}
+
+/// What one [`explore_red_dots`] pass did. The stage loop folds these into its counters and
+/// notes; a failed exploration is only ever a note, never a stage failure.
+struct ExploreOutcome {
+    taps: usize,
+    diamond_blocks: usize,
+    claimed_any: bool,
+    notes: Vec<String>,
+    notices: Vec<MmStageNoticeDto>,
+    final_frame: Option<RgbaFrame>,
+}
+
+/// Walks the red-dot entries the current lobby (or hub) frame shows, one by one:
+///
+/// 1. scan the known red-dot areas (`scan_for_red_dot_candidates`);
+/// 2. skip entries owned by a dedicated stage (禮物箱/好友/任務/簽到/世界獎勵/精選組合/冒險) —
+///    unknown entries (`anchor_key == None`) are the point of the stage and are entered too;
+/// 3. inside a page, locate 「領取」/「掃蕩」 buttons by template on the content band; a button
+///    whose rect shows a diamond icon is NOT tapped — the page is closed instead and the block is
+///    counted in `diamond_blocks`;
+/// 4. a real claim goes through `tap_guarded_point` (forbidden zones still enforced), then
+///    `clear_blocking_modals_before_hub` handles the reward overlay the claim may leave;
+/// 5. after every entry the game is brought back to a navigable screen
+///    (`return_to_lobby_verified`), with a per-entry evidence screenshot `mm_explore_*`.
+///
+/// Every tap budget (`MAX_EXPLORE_TAPS_PER_ENTRY` per entry, `MAX_EXPLORE_ENTRIES` per run) ends
+/// that entry or the whole pass with a note. Errors returned here mean cancellation or a capture
+/// failure the caller cannot hide.
+#[allow(clippy::too_many_arguments)]
+async fn explore_red_dots(
+    driver: &dyn DeviceDriver,
+    profile: &MmAnchorProfile,
+    cfg: &MmDailyConfig,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+    debug_dir: &Path,
+    ts: i64,
+    stage_idx: usize,
+    reference: Option<&RgbaFrame>,
+    tap_seq: &mut usize,
+    total_executed_taps: &mut usize,
+) -> Result<ExploreOutcome> {
+    let mut out = ExploreOutcome {
+        taps: 0,
+        diamond_blocks: 0,
+        claimed_any: false,
+        notes: Vec::new(),
+        notices: Vec::new(),
+        final_frame: None,
+    };
+    let mut frame = match reference {
+        Some(f) => f.clone(),
+        None => capture_norm_frame(driver).await?,
+    };
+
+    'entries: for entry_no in 0..MAX_EXPLORE_ENTRIES {
+        if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+            anyhow::bail!("紅點探索收到急停信號");
+        }
+        let candidates =
+            scan_for_red_dot_candidates(&frame.data, frame.width, frame.height, &profile);
+        let next = candidates.into_iter().find(|c| {
+            c.anchor_key
+                .is_none_or(|key| !RED_DOT_EXPLORE_SKIP_KEYS.contains(&key))
+        });
+        let Some(candidate) = next else {
+            out.notes
+                .push(format!("紅點探索完成：共檢查 {entry_no} 個入口"));
+            break;
+        };
+        let tag = candidate
+            .anchor_key
+            .map(|k| k.to_owned())
+            .unwrap_or_else(|| "unknown".to_owned());
+
+        // Enter the entry. The tap is guarded (jitter + forbidden zones); a refusal is a note.
+        let after = tap_guarded_point(
+            driver,
+            profile,
+            candidate.point,
+            &tag,
+            &format!("紅點探索・進入入口 ({tag})"),
+            cfg.jitter_radius_px,
+            cfg.step_delay_ms + 400,
+            tap_seq,
+            total_executed_taps,
+        )
+        .await?;
+        let Some(mut page) = after else {
+            out.notes
+                .push(format!("入口 {tag} 的點擊被禁區攔截，跳過該入口，未點擊"));
+            continue;
+        };
+        out.taps += 1;
+        let _ = encode_rgba_to_png(
+            &page,
+            &debug_dir.join(format!("mm_explore_{ts}_e{}_{}.png", entry_no + 1, tag)),
+        );
+
+        // Work the page: bounded taps on template-located claim buttons only.
+        let mut entry_taps = 1usize; // the entry tap itself
+        'page: while entry_taps < MAX_EXPLORE_TAPS_PER_ENTRY {
+            if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+                anyhow::bail!("紅點探索收到急停信號");
+            }
+            let diag = inspect_mm_frame(&page.data, page.width, page.height, profile);
+            // Paid-shop surfaces are never worked: 商城更新/神秘攤販/VIP purchase controls live
+            // there, and their "red dots" are marketing badges, not claimables.
+            if matches!(
+                diag.screen_state,
+                MmScreenState::PacksShop | MmScreenState::VipPrivileges
+            ) {
+                out.notes.push(format!(
+                    "入口 {tag} 進入的是付費商店頁面（{}），零點擊離開",
+                    diag.screen_label_zh_tw
+                ));
+                break 'page;
+            }
+            let buttons = explore_buttons_on(&page);
+            let mut acted = false;
+            for button in buttons {
+                // Price probe around the button: a diamond icon next to the label = paid action.
+                let probe =
+                    LogicalRect::new(button.point.x - 70.0, button.point.y - 34.0, 140.0, 68.0);
+                let priced =
+                    detect_diamond_icon_in_rect(&page.data, page.width, page.height, probe);
+                if priced.diamond_detected {
+                    out.diamond_blocks += 1;
+                    out.notes.push(format!(
+                        "入口 {tag}：「{}」按鈕檢出鑽石圖標，不點擊，關閉頁面",
+                        button.label_key
+                    ));
+                    acted = true;
+                    break 'page;
+                }
+                let after = tap_guarded_point(
+                    driver,
+                    profile,
+                    button.point,
+                    &format!("explore_{tag}"),
+                    &format!("紅點探索・{} ({tag})", button.label_key),
+                    cfg.jitter_radius_px,
+                    cfg.step_delay_ms + 350,
+                    tap_seq,
+                    total_executed_taps,
+                )
+                .await?;
+                entry_taps += 1;
+                out.taps += 1;
+                out.claimed_any = true;
+                acted = true;
+                match after {
+                    Some(frame) => page = frame,
+                    None => page = capture_norm_frame(driver).await?,
+                }
+                // A claim leaves a reward overlay; the preflight block handles every popup the
+                // game stacks and only returns once the screen is navigable again.
+                let diag = inspect_mm_frame(&page.data, page.width, page.height, profile);
+                if diag.modal_backdrop_dark
+                    || diag.screen_state == MmScreenState::RewardOrNoticePopup
+                {
+                    let (clean, _) = clear_blocking_modals_before_hub(
+                        driver,
+                        profile,
+                        cfg,
+                        debug_dir,
+                        ts,
+                        cancel_rx,
+                        page,
+                        diag,
+                        tap_seq,
+                        total_executed_taps,
+                        &mut out.diamond_blocks,
+                        &mut |_, _| {},
+                    )
+                    .await?;
+                    page = clean;
+                    break 'page;
+                }
+                if entry_taps >= MAX_EXPLORE_TAPS_PER_ENTRY {
+                    break 'page;
+                }
+            }
+            if !acted {
+                break 'page;
+            }
+        }
+        if entry_taps >= MAX_EXPLORE_TAPS_PER_ENTRY {
+            out.notes.push(format!(
+                "入口 {tag} 的點擊數已達單入口上限 {MAX_EXPLORE_TAPS_PER_ENTRY}，停止該入口"
+            ));
+        }
+
+        // Leave the page and land on a verified navigable screen before the next entry.
+        let (recovered, diag) = return_to_lobby_verified(
+            driver,
+            profile,
+            cfg,
+            cancel_rx,
+            page,
+            debug_dir,
+            ts,
+            tap_seq,
+            total_executed_taps,
+        )
+        .await?;
+        if !diag.bottom_nav_visible || diag.modal_backdrop_dark {
+            anyhow::bail!(
+                "紅點探索：入口 {tag} 結束後無法回到可導航畫面（目前為「{}」），中止探索以避免盲點；證據截圖：{}",
+                diag.screen_label_zh_tw,
+                debug_dir.join(format!("mm_recover_stuck_{ts}.png")).display()
+            );
+        }
+        frame = recovered;
+        let _ = stage_idx; // evidence names carry the timestamp instead
+        out.final_frame = Some(frame);
+    }
+
+    Ok(out)
+}
 
 /// Safely taps a single named anchor with bounded jitter and runtime forbidden-zone enforcement.
 ///
@@ -2486,6 +2774,51 @@ where
                 }
             }
 
+            // Red-dot exploration (rc.65+): the whole stage is dynamic. Entries are chosen from
+            // what the frame's red-dot scan returns (known or unknown), buttons are located by
+            // template on the page each entry opened, and every tap goes through the guarded
+            // point path with the forbidden zones still enforced — never a fixed coordinate.
+            // The explorer's own failures are notes, never a stage failure: exploration is
+            // probing unknown UI, and a failed probe must not be able to abort the whole run.
+            if stage.task_id == MmDailyTaskId::RedDotExplore
+                && action.anchor_key == RED_DOT_EXPLORE_PLACEHOLDER
+            {
+                let outcome = explore_red_dots(
+                    driver,
+                    &profile,
+                    &cfg,
+                    cancel_rx,
+                    &debug_dir,
+                    ts,
+                    idx,
+                    tap_ref_norm.as_ref(),
+                    &mut tap_seq,
+                    &mut total_executed_taps,
+                )
+                .await;
+                match outcome {
+                    Ok(res) => {
+                        stage_executed += res.taps;
+                        stage_blocked_diamond += res.diamond_blocks;
+                        claimed_any |= res.claimed_any;
+                        no_claim_this_stage |= !res.claimed_any;
+                        stage_notes.extend(res.notes);
+                        stage_notices.extend(res.notices);
+                        if let Some(frame) = res.final_frame {
+                            tap_ref_norm = Some(frame);
+                        }
+                    }
+                    Err(e) => {
+                        // Only cancellation propagates; anything else is a note. A cancelled
+                        // stage still ends as COMPLETED here — the outer loop checks the
+                        // cancellation flag itself.
+                        stage_notes.push(format!("紅點探索提前結束：{e}"));
+                        no_claim_this_stage = true;
+                    }
+                }
+                break;
+            }
+
             // VIP gated mini-flow: each step verifies the page the previous step should have
             // reached, on the settled frame, BEFORE its own tap. Any unexpected page stops the
             // stage immediately — no blind tap at a remembered coordinate. The stage-level early
@@ -3646,8 +3979,8 @@ mod tests {
             .await
             .expect("dry run must succeed");
         assert!(res.dry_run);
-        assert_eq!(res.total_stages, 15);
-        assert_eq!(res.completed_stages, 15);
+        assert_eq!(res.total_stages, 16);
+        assert_eq!(res.completed_stages, 16);
         assert_eq!(res.total_executed_taps, 0);
         assert!(res.total_planned_taps >= 30);
         assert!(driver.recorded_inputs().is_empty());
@@ -4278,6 +4611,226 @@ mod tests {
             max_arena_battles: 5,
             step_delay_ms: 450,
         }
+    }
+
+    /// A lobby frame with an extra red dot painted at an unknown spot (no catalog anchor holds
+    /// it): what the exploration stage is for.
+    fn lobby_with_unknown_red_dot() -> RgbaFrame {
+        let mut frame = synthetic_mm_lobby_frame(false);
+        paint_test_dot(&mut frame, 260, 400);
+        frame
+    }
+
+    /// Paints a crimson badge (saturating the cluster size) centred at `(cx, cy)` in 1080p space.
+    fn paint_test_dot(frame: &mut RgbaFrame, cx: u32, cy: u32) {
+        for dy in -4i32..=4 {
+            for dx in -4i32..=4 {
+                let x = cx as i32 + dx;
+                let y = cy as i32 + dy;
+                if x < 0 || y < 0 || x >= 1920 || y >= 1080 {
+                    continue;
+                }
+                let i = ((y * 1920 + x) * 4) as usize;
+                frame.data[i] = 238;
+                frame.data[i + 1] = 36;
+                frame.data[i + 2] = 40;
+            }
+        }
+    }
+
+    /// A non-lobby, non-modal page (classified `Unknown`) whose content band holds a real
+    /// 「全部領取」 label pasted from the template, so `explore_buttons_on` can find it.
+    fn unknown_page_with_claim_button() -> RgbaFrame {
+        let mut frame = recolored_lobby_frame();
+        // Not the lobby any more: the nav strip glow and the lobby slot glow are wiped.
+        for px in frame.data.as_chunks_mut::<4>().0.iter_mut() {
+            if *px == [235, 200, 120, 255] {
+                *px = [96, 72, 48, 255];
+            }
+        }
+        paste_template(&mut frame, "claim_all", 800, 400); // label centre (910, 430)
+        frame
+    }
+
+    #[tokio::test]
+    async fn the_explorer_enters_an_unknown_red_dot_and_presses_the_free_claim() {
+        let (ledger, dir) = temp_ledger("explore-unknown");
+        mark_calibrated(&ledger);
+        let page = unknown_page_with_claim_button();
+        let driver = MockReplayDriver::from_frames(
+            "mock://mm-explore",
+            "MM Explore",
+            vec![
+                lobby_with_unknown_red_dot(),    // stage-start settled frame
+                lobby_with_unknown_red_dot(),    // the frame the explorer scans
+                page.clone(),                    // after entering the entry
+                page.clone(),                    // scans of the page
+                synthetic_mm_lobby_frame(false), // after the claim, recovery to lobby
+                recolored_lobby_frame(),
+                synthetic_mm_lobby_frame(false),
+            ],
+            true,
+        )
+        .unwrap()
+        .with_advance_on_tap();
+        let res = run_mm_daily_harvest_checked(
+            &driver,
+            &live_params(vec!["red_dot_explore".into()]),
+            &ledger,
+            None,
+            |_, _| {},
+            true,
+        )
+        .await
+        .expect("the exploration stage must not fail the run");
+        assert_eq!(res.stages[0].status, "COMPLETED", "{:?}", res.stages[0]);
+        let taps = driver.recorded_inputs();
+        let pressed_claim = (0..taps.len())
+            .map(|i| tap_logical(&driver, i))
+            .any(|(x, y)| (x - 910.0).abs() <= 14.0 && (y - 430.0).abs() <= 14.0);
+        assert!(pressed_claim, "the free claim was never pressed: {taps:?}");
+        let entered = (0..taps.len())
+            .map(|i| tap_logical(&driver, i))
+            .any(|(x, y)| (x - 260.0).abs() <= 14.0 && (y - 400.0).abs() <= 14.0);
+        assert!(entered, "the unknown entry was never tapped: {taps:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_explorer_never_taps_a_badge_that_sits_on_a_forbidden_zone() {
+        let (ledger, dir) = temp_ledger("explore-forbidden");
+        mark_calibrated(&ledger);
+        // A badge painted on the 商城 forbidden zone: the entry tap must be refused.
+        let mut frame = synthetic_mm_lobby_frame(false);
+        paint_test_dot(&mut frame, 1336, 862); // paid_shop_button centre
+        let driver = MockReplayDriver::from_frames(
+            "mock://mm-explore-fb",
+            "MM Explore Forbidden",
+            vec![frame, frame.clone()],
+            true,
+        )
+        .unwrap();
+        let res = run_mm_daily_harvest_checked(
+            &driver,
+            &live_params(vec!["red_dot_explore".into()]),
+            &ledger,
+            None,
+            |_, _| {},
+            true,
+        )
+        .await
+        .expect("a refused entry must be a note, not a failure");
+        assert_eq!(res.stages[0].status, "COMPLETED", "{:?}", res.stages[0]);
+        assert!(
+            driver.recorded_inputs().is_empty(),
+            "zero taps: {:?}",
+            driver.recorded_inputs()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_explorer_skips_entries_owned_by_dedicated_stages() {
+        // The gift-box badge is lit, but the gift box has its own stage: the explorer enters
+        // nothing at all (no other badge on this frame).
+        let (ledger, dir) = temp_ledger("explore-dedicated");
+        mark_calibrated(&ledger);
+        let frame = synthetic_mm_lobby_frame(false); // badge on lobby_gift_box only
+        let driver = MockReplayDriver::from_frames(
+            "mock://mm-explore-skip",
+            "MM Explore Skip",
+            vec![frame, frame.clone()],
+            true,
+        )
+        .unwrap();
+        let res = run_mm_daily_harvest_checked(
+            &driver,
+            &live_params(vec!["red_dot_explore".into()]),
+            &ledger,
+            None,
+            |_, _| {},
+            true,
+        )
+        .await
+        .expect("exploration with nothing to explore must complete");
+        assert_eq!(
+            res.stages[0].status, "COMPLETED_EMPTY",
+            "{:?}",
+            res.stages[0]
+        );
+        assert!(
+            driver.recorded_inputs().is_empty(),
+            "zero taps: {:?}",
+            driver.recorded_inputs()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_priced_claim_button_is_closed_not_pressed() {
+        let (ledger, dir) = temp_ledger("explore-priced");
+        mark_calibrated(&ledger);
+        let mut page = unknown_page_with_claim_button();
+        // Paint the diamond colour over the button rect so the price probe trips.
+        for y in 404..458u32 {
+            let row = (y as usize) * 1920 * 4;
+            for x in 848..974u32 {
+                let idx = row + (x as usize) * 4;
+                page.data[idx] = 75;
+                page.data[idx + 1] = 210;
+                page.data[idx + 2] = 255;
+            }
+        }
+        let driver = MockReplayDriver::from_frames(
+            "mock://mm-explore-priced",
+            "MM Explore Priced",
+            vec![
+                lobby_with_unknown_red_dot(),
+                lobby_with_unknown_red_dot(),
+                page.clone(),
+                page,
+                synthetic_mm_lobby_frame(false),
+                recolored_lobby_frame(),
+                synthetic_mm_lobby_frame(false),
+            ],
+            true,
+        )
+        .unwrap()
+        .with_advance_on_tap();
+        let res = run_mm_daily_harvest_checked(
+            &driver,
+            &live_params(vec!["red_dot_explore".into()]),
+            &ledger,
+            None,
+            |_, _| {},
+            true,
+        )
+        .await
+        .expect("the priced page must be left, not failed");
+        assert_eq!(res.stages[0].status, "COMPLETED", "{:?}", res.stages[0]);
+        assert_eq!(
+            res.stages[0].blocked_diamond_guard_taps, 1,
+            "{:?}",
+            res.stages[0]
+        );
+        let claim_pressed = (0..driver.recorded_inputs().len())
+            .map(|i| tap_logical(&driver, i))
+            .any(|(x, y)| (x - 910.0).abs() <= 14.0 && (y - 430.0).abs() <= 14.0);
+        assert!(
+            !claim_pressed,
+            "the priced claim was pressed: {:?}",
+            driver.recorded_inputs()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_explore_task_id_round_trips_through_parse_id() {
+        assert_eq!(
+            MmDailyTaskId::parse_id("red_dot_explore"),
+            Some(MmDailyTaskId::RedDotExplore)
+        );
+        assert_eq!(MmDailyTaskId::RedDotExplore.as_str(), "red_dot_explore");
     }
 
     /// Same lobby, different background colour: every capture differs from the previous one.

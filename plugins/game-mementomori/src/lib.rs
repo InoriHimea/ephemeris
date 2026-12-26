@@ -1181,6 +1181,108 @@ pub fn locate_lobby_icon(
     .map(|m| LogicalPoint::new(m.center.x, m.center.y - 50.0))
 }
 
+/// One red-dot candidate found by [`scan_for_red_dot_candidates`]: the badge's centroid plus the
+/// anchor key it falls on (`None` when it sits on no known catalog anchor — an unknown entry).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RedDotCandidate {
+    pub point: LogicalPoint,
+    /// `Some(key)` when the badge sits on a catalog anchor rect, `None` for an unknown entry.
+    pub anchor_key: Option<&'static str>,
+}
+
+/// Anchor keys whose red dot belongs to a dedicated harvest stage. The explorer must not enter
+/// them (the stage that owns the entry handles it), and `lobby_packs_entry` is additionally the
+/// paid shop entrance the VIP flow uses — never a free navigation target.
+pub const RED_DOT_EXPLORE_SKIP_KEYS: &[&str] = &[
+    "lobby_gift_box",
+    "lobby_friends",
+    "lobby_missions",
+    "lobby_monthly_signin",
+    "lobby_event_signin",
+    "lobby_world_reward",
+    "lobby_packs_entry",
+    "nav_adventure",
+];
+
+/// Where red-dot entries may appear. The lobby's left column (the grid the events rearrange) and
+/// the top-right utility column; hubs are entered through the bottom bar, whose own badges are
+/// covered by dedicated stages or scanned per page later.
+const RED_DOT_SCAN_AREAS: &[LogicalRect] = &[
+    // Lobby left icon column (same window `locate_lobby_icon` searches).
+    LogicalRect::new(0.0, 150.0, 620.0, 570.0),
+    // Lobby top-right utility column (任務 / 好友 / 禮物箱 live here when not in the left grid).
+    LogicalRect::new(1350.0, 700.0, 570.0, 220.0),
+];
+
+/// Scans the known red-dot areas of one normalized `1920x1080` frame and returns one candidate
+/// per detected badge, clustered so a badge that straddles probe tiles is reported once. Each
+/// candidate says whether it sits on a catalog anchor (`anchor_key`) or is an unknown entry
+/// (`None`). Read-only: it decides nothing and taps nothing.
+pub fn scan_for_red_dot_candidates(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    profile: &MmAnchorProfile,
+) -> Vec<RedDotCandidate> {
+    let expected_len = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if rgba.len() < expected_len {
+        return Vec::new();
+    }
+    let tile = 90.0f32;
+    let mut hits: Vec<RedDotCandidate> = Vec::new();
+    for area in RED_DOT_SCAN_AREAS {
+        let mut y = area.y;
+        while y + tile <= area.y + area.height {
+            let mut x = area.x;
+            while x + tile <= area.x + area.width {
+                let rect = LogicalRect::new(x, y, tile, tile);
+                let dot = detect_red_dot_in_rect(rgba, width, height, rect);
+                if dot.present {
+                    let (cx, cy) = (
+                        dot.peak_x.unwrap_or(x + tile / 2.0),
+                        dot.peak_y.unwrap_or(y + tile / 2.0),
+                    );
+                    let anchor_key = ANCHOR_CATALOG.iter().find_map(|meta| {
+                        profile
+                            .anchors
+                            .get(meta.key)
+                            .filter(|r| r.contains(LogicalPoint::new(cx, cy)))
+                            .map(|_| meta.key)
+                    });
+                    hits.push(RedDotCandidate {
+                        point: LogicalPoint::new(cx, cy),
+                        anchor_key,
+                    });
+                }
+                x += tile;
+            }
+            y += tile;
+        }
+    }
+    // Cluster: tiles that saw the same badge (their centroids within one tile) report it once.
+    let mut clustered: Vec<RedDotCandidate> = Vec::new();
+    for hit in hits {
+        let near = clustered.iter().position(|seen| {
+            let dx = seen.point.x - hit.point.x;
+            let dy = seen.point.y - hit.point.y;
+            dx * dx + dy * dy < tile * tile
+        });
+        match near {
+            Some(i) => {
+                // Keep the candidate whose anchor classification is known (an overlapping probe
+                // tile may have caught the badge centre, another only its edge).
+                if clustered[i].anchor_key.is_none() && hit.anchor_key.is_some() {
+                    clustered[i] = hit;
+                }
+            }
+            None => clustered.push(hit),
+        }
+    }
+    clustered
+}
+
 /// The two pages of the guild raid flow, identified by their title labels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuildPage {
@@ -2215,6 +2317,58 @@ mod tests {
                 "{other}"
             );
         }
+    }
+
+    /// Paints a crimson notification badge (saturating the cluster size) centred at `(cx, cy)`.
+    fn paint_red_dot(frame: &mut [u8], cx: u32, cy: u32) {
+        for dy in -4i32..=4 {
+            for dx in -4i32..=4 {
+                let x = cx as i32 + dx;
+                let y = cy as i32 + dy;
+                if x < 0 || y < 0 || x >= 1920 || y >= 1080 {
+                    continue;
+                }
+                let i = ((y * 1920 + x) * 4) as usize;
+                frame[i] = 220;
+                frame[i + 1] = 40;
+                frame[i + 2] = 45;
+            }
+        }
+    }
+
+    #[test]
+    fn red_dot_candidates_are_clustered_and_classified() {
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        // One unknown badge high in the left column (no catalog anchor there), one on the gift
+        // box's calibrated slot.
+        let mut frame = guild_frame(&[]);
+        paint_red_dot(&mut frame, 260, 200);
+        let gift = profile
+            .anchor_center("lobby_gift_box")
+            .expect("gift anchor");
+        paint_red_dot(&mut frame, gift.x as u32, gift.y as u32);
+        let candidates = scan_for_red_dot_candidates(&frame, 1920, 1080, &profile);
+        assert_eq!(candidates.len(), 2, "{candidates:?}");
+        let unknown = candidates
+            .iter()
+            .find(|c| c.anchor_key.is_none())
+            .expect("unknown candidate");
+        assert!((unknown.point.x - 260.0).abs() <= 45.0 && (unknown.point.y - 200.0).abs() <= 45.0);
+        let known = candidates
+            .iter()
+            .find(|c| c.anchor_key == Some("lobby_gift_box"))
+            .expect("gift-box candidate");
+        assert!((known.point.x - gift.x).abs() <= 45.0 && (known.point.y - gift.y).abs() <= 45.0);
+
+        // A badge that straddles probe tiles is reported once, not per tile.
+        let mut wide = guild_frame(&[]);
+        paint_red_dot(&mut wide, 200, 400);
+        let singles = scan_for_red_dot_candidates(&wide, 1920, 1080, &profile);
+        assert_eq!(singles.len(), 1, "{singles:?}");
+        // A clean frame reports nothing.
+        assert!(scan_for_red_dot_candidates(&guild_frame(&[]), 1920, 1080, &profile).is_empty());
+        // The skip list covers every dedicated-stage entry including the paid shop entrance.
+        assert!(RED_DOT_EXPLORE_SKIP_KEYS.contains(&"lobby_packs_entry"));
     }
 
     #[test]
