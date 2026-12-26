@@ -1230,7 +1230,10 @@ pub fn scan_for_red_dot_candidates(
     if rgba.len() < expected_len {
         return Vec::new();
     }
+    // Tiles overlap by half: a badge (about 20px) that straddles a tile edge is still wholly
+    // inside some tile, so its red-pixel ratio is not split below the detector's floor.
     let tile = 90.0f32;
+    let step = tile / 2.0;
     let mut hits: Vec<RedDotCandidate> = Vec::new();
     for area in RED_DOT_SCAN_AREAS {
         let mut y = area.y;
@@ -1256,9 +1259,9 @@ pub fn scan_for_red_dot_candidates(
                         anchor_key,
                     });
                 }
-                x += tile;
+                x += step;
             }
-            y += tile;
+            y += step;
         }
     }
     // Cluster: tiles that saw the same badge (their centroids within one tile) report it once.
@@ -2339,10 +2342,10 @@ mod tests {
     #[test]
     fn red_dot_candidates_are_clustered_and_classified() {
         let profile = MmAnchorProfile::default_global_zh_tw();
-        // One unknown badge high in the left column (no catalog anchor there), one on the gift
-        // box's calibrated slot.
+        // One unknown badge in the left column (no catalog anchor there), one on the gift box's
+        // calibrated slot.
         let mut frame = guild_frame(&[]);
-        paint_red_dot(&mut frame, 260, 200);
+        paint_red_dot(&mut frame, 260, 400);
         let gift = profile
             .anchor_center("lobby_gift_box")
             .expect("gift anchor");
@@ -2353,16 +2356,17 @@ mod tests {
             .iter()
             .find(|c| c.anchor_key.is_none())
             .expect("unknown candidate");
-        assert!((unknown.point.x - 260.0).abs() <= 45.0 && (unknown.point.y - 200.0).abs() <= 45.0);
+        assert!((unknown.point.x - 260.0).abs() <= 45.0 && (unknown.point.y - 400.0).abs() <= 45.0);
         let known = candidates
             .iter()
             .find(|c| c.anchor_key == Some("lobby_gift_box"))
             .expect("gift-box candidate");
         assert!((known.point.x - gift.x).abs() <= 45.0 && (known.point.y - gift.y).abs() <= 45.0);
 
-        // A badge that straddles probe tiles is reported once, not per tile.
+        // A badge on a tile edge (x 270 / y 600 are edges of the 90px grid) is reported once,
+        // not once per overlapping tile.
         let mut wide = guild_frame(&[]);
-        paint_red_dot(&mut wide, 200, 400);
+        paint_red_dot(&mut wide, 270, 600);
         let singles = scan_for_red_dot_candidates(&wide, 1920, 1080, &profile);
         assert_eq!(singles.len(), 1, "{singles:?}");
         // A clean frame reports nothing.

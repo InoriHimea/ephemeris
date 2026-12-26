@@ -567,8 +567,8 @@ mod tests {
         let (pat, pw, ph) = pattern_rgba();
         let tpl = GlyphTemplate::from_rgba(&pat, pw, ph).unwrap();
         let mut frame = noise_frame(fw, fh, 31);
-        paste(&mut frame, fw, &pat, pw, ph, 60, 40); // centre (90, 55)
-        paste(&mut frame, fw, &pat, pw, ph, 420, 150); // centre (450, 165)
+        paste(&mut frame, fw, &pat, pw as usize, ph as usize, 60, 40); // centre (90, 55)
+        paste(&mut frame, fw, &pat, pw as usize, ph as usize, 420, 150); // centre (450, 165)
         let ms = find_glyph_all(&frame, fw as u32, fh as u32, &tpl, whole(fw, fh), 0.6, 24.0);
         assert_eq!(ms.len(), 2, "{ms:?}");
         assert!(ms
@@ -582,7 +582,7 @@ mod tests {
         // One occurrence: exactly one match, even though the coarse pass holds several nearby
         // peaks; the separation collapse keeps the page's one button from counting twice.
         let mut single = noise_frame(fw, fh, 31);
-        paste(&mut single, fw, &pat, pw, ph, 60, 40);
+        paste(&mut single, fw, &pat, pw as usize, ph as usize, 60, 40);
         let ms = find_glyph_all(
             &single,
             fw as u32,
