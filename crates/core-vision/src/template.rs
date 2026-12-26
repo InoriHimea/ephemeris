@@ -465,22 +465,30 @@ pub fn find_glyph_all(
         if fine.0 < min_score {
             continue;
         }
-        let center = LogicalPoint::new(
-            x0 as f32 + fine.1 as f32 + tpl.iw as f32 / 2.0,
-            y0 as f32 + fine.2 as f32 + tpl.ih as f32 / 2.0,
-        );
-        if matches.iter().any(|m: &GlyphMatch| {
-            (m.center.x - center.x).abs() < separation && (m.center.y - center.y).abs() < separation
-        }) {
-            continue;
-        }
         matches.push(GlyphMatch {
-            center,
+            center: LogicalPoint::new(
+                x0 as f32 + fine.1 as f32 + tpl.iw as f32 / 2.0,
+                y0 as f32 + fine.2 as f32 + tpl.ih as f32 / 2.0,
+            ),
             score: fine.0,
         });
     }
+    // Non-maximum suppression over the label's own footprint: a weaker match whose centre lies
+    // inside a stronger match's template window is that same label seen at a partial shift (text
+    // strokes repeat, so shifted windows still correlate), not a second button. `separation` is a
+    // floor for very small templates.
     matches.sort_unstable_by(|a, b| b.score.total_cmp(&a.score));
-    matches
+    let (win_x, win_y) = ((iw as f32).max(separation), (ih as f32).max(separation));
+    let mut kept: Vec<GlyphMatch> = Vec::with_capacity(matches.len());
+    for m in matches {
+        if kept.iter().any(|k| {
+            (k.center.x - m.center.x).abs() < win_x && (k.center.y - m.center.y).abs() < win_y
+        }) {
+            continue;
+        }
+        kept.push(m);
+    }
+    kept
 }
 
 #[cfg(test)]
