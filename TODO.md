@@ -455,7 +455,7 @@
   - 子任务：
     - [x] A. MM 页「一键截图」（commit `bce8fdf`）：MM 页新增「一键截图」按钮，走 `device.capture`（`normalize_1080p`、`game_hint=mm`）存原图到 `~/.ephemeris/screenshots/mm_shot_<ts>.png` 并以 SnackBar 提示路径；`flutter analyze` 无 error（仅原有 6 条 deprecation info）。PR #8 分支 CI 两条均 success。
     - [x] B. 合并 PR #8 → 发 rc.65：PR #8 合并为 `a7b5b27`；发版提交 `4582b13`（Cargo.toml/Cargo.lock/TODO 行/CHANGELOG，`Version: 1.0.0-rc.65`），tag `v1.0.0-rc.65`；`git push origin main` 与 `git push origin v1.0.0-rc.65` 均成功（exit 0）。
-    - [ ] CI/Release 验收（进行中）：tag run 51903576965（Windows Build & Release）、main run 51903560458（Linux Core）、51903560322（Windows main）watch 中；通过后确认 Release `ephemeris-v1.0.0-rc.65-windows-x64.zip` 与 `.sha256`。
+    - [x] CI/Release 验收（2026-12-26）：三条 CI 全 success——main Linux Core 51903560458、main Windows 51903560322、tag Windows Build & Release 51903576965；Release `v1.0.0-rc.65` 已有 `ephemeris-v1.0.0-rc.65-windows-x64.zip` 与 `.sha256`。未做实机验证。
     - [ ] C. ② 红点探索（含未知入口）：设计已获同意，实现另行推进，发版范围另定。
   - 下一步：等 rc.65 三条 CI 过并确认 Release 资产；随后做 C（红点探索含未知入口）。
 
