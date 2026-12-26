@@ -4,6 +4,24 @@
 
 ---
 
+## [v1.0.0-rc.65] - 2026-12-26
+
+Not yet verified on a live device.
+
+### Added
+
+- **MementoMori one-click screenshot**: a new button on the MM page saves one raw frame via `device.capture` (normalized to 1920x1080, `game_hint=mm`) into `~/.ephemeris/screenshots/mm_shot_<ts>.png` and shows the saved path, for collecting evidence of popups the automation does not yet recognize (e.g. the addendum-update download dialog).
+
+### Fixed
+
+- **Multi-day event sign-in**: the popup is now handled with the 「領取 → 可領取 → X」 priority — after the selected day is claimed, a day still marked 「可領取」 is selected and claimed too (up to 3 claims and 3 card selects), then the popup is closed. The `EventSignInClaim` stage reuses the same block instead of fixed double claims, and recovery never selects cards.
+- **Moved lobby icons**: `lobby_event_signin` and `lobby_world_reward` are located by their on-screen label text instead of fixed slots; a missing icon on the lobby completes the stage as empty with a saved screenshot instead of tapping a stale coordinate.
+- **Adventure page gate**: `adventure_idle_bag` / `adventure_fast_battle_open` no longer tap while the lobby is still on screen (the fast-battle slot used to overlap 任務); a confirmed wrong page fails the stage with a `mm_gate_*` screenshot.
+- **Reward overlay**: the 「獲得道具」 overlay is classified as a `RewardOrNoticePopup`; preflight, recovery, and every stage step dismiss it by tapping the blank area before continuing.
+- **Gate-failure evidence**: VIP / guild / adventure / lobby-entrance gate failures now log a WARN and save `mm_gate_{ts}_s{idx}_{key}.png` so the blocked frame is always recoverable.
+
+---
+
 ## [v1.0.0-rc.64] - 2026-12-25
 
 ### Added

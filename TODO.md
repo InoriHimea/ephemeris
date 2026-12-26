@@ -1,6 +1,6 @@
 # Ephemeris（星历）研发任务规划（TODO & Unified Test Checklist）
 
-- **对应基线**：`spec-v1.1.0` · **当前工程版本**：`v1.0.0-rc.64`（`2026-12-25`）· **活跃规格与红线**：[feature.md](feature.md) · **功能月度归档**：[feature-m.md](feature-m.md) · **任务月度归档**：[TODO-m.md](TODO-m.md)（最新分区：[2026-12](docs/archive/todo/2026-12.md)）
+- **对应基线**：`spec-v1.1.0` · **当前工程版本**：`v1.0.0-rc.65`（`2026-12-26`）· **活跃规格与红线**：[feature.md](feature.md) · **功能月度归档**：[feature-m.md](feature-m.md) · **任务月度归档**：[TODO-m.md](TODO-m.md)（最新分区：[2026-12](docs/archive/todo/2026-12.md)）
 - **当前阶段**：**全部 V1 + V2 功能与特性代码开发已收口**（23 个 Rust crate 全量 `fmt` / `clippy -D warnings` / `cargo test --workspace` 与 15 个 Flutter Dart 文件校验全绿，CI 自动产出 Windows x64 包并归档至 Google Drive），正式进入**统一实机测试与验收阶段**。
 
 ---
