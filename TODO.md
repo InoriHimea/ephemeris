@@ -545,3 +545,4 @@
 
 - **正式发版门禁**：统一实机测试验收通过后，由本人明确确认再打 `v1.0.0` 正式 Git Annotated Tag 发布 GitHub Release（当前日常开发推送 `main` 仅产出正式 SemVer 测试构建并自动归档至 Google Drive，不自动推 `v*` Tag）。
 - **本机构建备忘**：Windows 本机不安装 MSVC Build Tools，所有 Windows x64 二进制与 Flutter 客户端构建统一由 GitHub Actions Windows Runner 执行。
+- **分支清理（2026-12-26 本人明确）**：已合并进 `main` 的分支（本地 + `origin`）合并后直接删除，无需再问，只保留未完成的开发分支；删除前用 `git merge-base --is-ancestor` 核对已合并，领先 main 的提交数不为 0 的分支不删、先问本人。2026-12-26 已删 `fix/mm-rc57-preflight`、`fix/mm-rc58-live`、`fix/mm-rc59-roi`、`fix/mm-rc63-live`、`fix/mm-vip-daily-gift`（均为 main 的祖先，领先 0）。
