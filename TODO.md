@@ -453,10 +453,11 @@
     - ② 方案同意，但未知入口的红点也要点；消耗钻石都会有确认提示（由现有「需要 N」/钻石护栏兜底取消）。
     - ③ 把 PR #8 合并进最新 main 并发最新版 rc.65（main 上已有他人发布的 rc.64 `8657ee6` 脚本编辑器工作台；PR #8 与其合并无冲突）。
   - 子任务：
-    - [ ] A. MM 页「一键截图」：保存当前画面原图到 `~/.ephemeris/` 下固定目录并提示路径。
-    - [ ] B. 合并 PR #8 → 发 rc.65（Cargo.toml / Cargo.lock / TODO.md 第 3 行 / TODO-m.md 第 5 行 / CHANGELOG / tag / 两条 CI / Release 资产）。
+    - [x] A. MM 页「一键截图」（commit `bce8fdf`）：MM 页新增「一键截图」按钮，走 `device.capture`（`normalize_1080p`、`game_hint=mm`）存原图到 `~/.ephemeris/screenshots/mm_shot_<ts>.png` 并以 SnackBar 提示路径；`flutter analyze` 无 error（仅原有 6 条 deprecation info）。PR #8 分支 CI 两条均 success。
+    - [x] B. 合并 PR #8 → 发 rc.65：PR #8 合并为 `a7b5b27`；发版提交 `4582b13`（Cargo.toml/Cargo.lock/TODO 行/CHANGELOG，`Version: 1.0.0-rc.65`），tag `v1.0.0-rc.65`；`git push origin main` 与 `git push origin v1.0.0-rc.65` 均成功（exit 0）。
+    - [ ] CI/Release 验收（进行中）：tag run 51903576965（Windows Build & Release）、main run 51903560458（Linux Core）、51903560322（Windows main）watch 中；通过后确认 Release `ephemeris-v1.0.0-rc.65-windows-x64.zip` 与 `.sha256`。
     - [ ] C. ② 红点探索（含未知入口）：设计已获同意，实现另行推进，发版范围另定。
-  - 下一步：A 加入 PR #8 → CI 通过 → 合并 → 发 rc.65；随后做 C。
+  - 下一步：等 rc.65 三条 CI 过并确认 Release 资产；随后做 C（红点探索含未知入口）。
 
 - [ ] **MM-SCRIPT-01** **收菜步骤脚本化：把「做什么/点哪里」从程序核心里拆出去（2026-12-22，本人提出，设计中）**
   - 本人提问：这类流程是不是应该整理成脚本，而不是每次都更新整个程序；程序核心不应和动作的具体步骤绑定。
