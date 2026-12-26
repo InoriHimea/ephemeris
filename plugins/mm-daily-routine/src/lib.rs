@@ -1293,7 +1293,9 @@ pub fn plan_daily_harvest(
                     settle_ms: delay,
                     diamond_guard_roi_key: None,
                     skip_if_button_disabled: false,
-                    tolerate_no_change: true,
+                    // Never tapped, so the flag is moot; it follows the planner-wide rule that
+                    // only dismiss-style anchors tolerate an unchanged screen.
+                    tolerate_no_change: anchor_tolerates_no_change(RED_DOT_EXPLORE_PLACEHOLDER),
                 });
                 safety_notes.push(
                     "紅點探索：逐個點開亮紅點的入口（含未知入口，絕不點任何固定座標）；頁面內只點模板定位的「領取/掃蕩」，按鈕帶鑽石圖標即點 X/取消關閉；精選組合入口（付費商店）與禮物箱/好友/任務/簽到/世界獎勵等已有專屬階段的入口不在探索範圍；每入口限 6 次點擊、總計 8 個入口；探索的失敗一律記為完成備註，不觸發連續失敗中止".into(),
