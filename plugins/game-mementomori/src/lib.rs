@@ -1091,6 +1091,23 @@ pub fn mm_scene_template(
             include_bytes!("../assets/mm_scene/guild_raid_title.png"),
             0.70,
         ),
+        // The title of the 「獲得道具」 reward overlay: 1.00 on the real frame, 0.22 elsewhere.
+        "reward_title" => (include_bytes!("../assets/mm_scene/reward_title.png"), 0.60),
+        // The 「可領取」 tag on an event sign-in card: 0.96-1.00 on real frames, 0.39 elsewhere.
+        "signin_claimable" => (
+            include_bytes!("../assets/mm_scene/signin_claimable.png"),
+            0.75,
+        ),
+        // 0.65 elsewhere: the monthly 「簽到獎勵」 icon shares the second line of this label.
+        "lobby_event_signin_label" => (
+            include_bytes!("../assets/mm_scene/lobby_event_signin_label.png"),
+            0.78,
+        ),
+        // 0.75-1.00 on real lobby frames, 0.49 elsewhere.
+        "lobby_world_reward_label" => (
+            include_bytes!("../assets/mm_scene/lobby_world_reward_label.png"),
+            0.65,
+        ),
         _ => return None,
     };
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
@@ -1111,6 +1128,57 @@ pub fn mm_scene_template(
     };
     let template = GlyphTemplate::from_rgba(&pixels, info.width, info.height)?;
     find_glyph(rgba, width, height, &template, search, min_score)
+}
+
+/// Whether the 「獲得道具」 reward overlay covers the screen. It only dims the page behind it, so
+/// the brightness rules read it as a navigable screen while every tap just dismisses the overlay.
+pub fn reward_overlay_shown(rgba: &[u8], width: u32, height: u32) -> bool {
+    mm_scene_template(
+        rgba,
+        width,
+        height,
+        "reward_title",
+        LogicalRect::new(760.0, 180.0, 400.0, 120.0),
+    )
+    .is_some()
+}
+
+/// Where to tap to select an event sign-in card still tagged 「可領取」. The popup claims only the
+/// selected card, so with several claimable days the button greys out while one is still waiting.
+pub fn event_signin_claimable_card(rgba: &[u8], width: u32, height: u32) -> Option<LogicalPoint> {
+    mm_scene_template(
+        rgba,
+        width,
+        height,
+        "signin_claimable",
+        LogicalRect::new(600.0, 350.0, 1300.0, 110.0),
+    )
+    // The tag sits at the card's top right corner.
+    .map(|m| LogicalPoint::new(m.center.x - 22.0, m.center.y + 50.0))
+}
+
+/// The lobby icon behind `anchor_key`, located by its label. Events add and remove icons in the
+/// left column, so a fixed rect lands on whatever took the slot that day.
+pub fn locate_lobby_icon(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    anchor_key: &str,
+) -> Option<LogicalPoint> {
+    let template = match anchor_key {
+        "lobby_event_signin" => "lobby_event_signin_label",
+        "lobby_world_reward" => "lobby_world_reward_label",
+        _ => return None,
+    };
+    mm_scene_template(
+        rgba,
+        width,
+        height,
+        template,
+        LogicalRect::new(0.0, 150.0, 620.0, 570.0),
+    )
+    // The label runs under the icon; tap the icon.
+    .map(|m| LogicalPoint::new(m.center.x, m.center.y - 50.0))
 }
 
 /// The two pages of the guild raid flow, identified by their title labels.
@@ -1717,7 +1785,9 @@ pub fn inspect_mm_frame(
         && ((left_margin.dark_ratio >= 0.55 && right_margin.dark_ratio >= 0.55)
             || (nav_strip.mean_luma < 48.0 && left_margin.mean_luma < 95.0));
 
-    let modal_backdrop_dark = full_ivory_modal || center_dimmed_modal;
+    let reward_overlay = reward_overlay_shown(rgba, width, height);
+
+    let modal_backdrop_dark = full_ivory_modal || center_dimmed_modal || reward_overlay;
     let bottom_nav_visible = !modal_backdrop_dark
         && nav_strip.pixel_count > 0
         && nav_strip.luma_std >= 14.0
@@ -1725,6 +1795,7 @@ pub fn inspect_mm_frame(
 
     let vip_state = vip_daily_gift_visual_state(rgba, width, height);
     let screen_state = match vip_state.screen() {
+        _ if reward_overlay => MmScreenState::RewardOrNoticePopup,
         vip @ (MmScreenState::PacksShop | MmScreenState::VipPrivileges) => vip,
         _ if full_ivory_modal => {
             // bottom-center buttons (`取消` left, gold `領取` right) separated by a bright ivory gap.
@@ -2096,6 +2167,57 @@ mod tests {
     }
 
     #[test]
+    fn a_claimable_signin_card_is_found_by_its_tag() {
+        let flat = guild_frame(&[]);
+        assert_eq!(event_signin_claimable_card(&flat, 1920, 1080), None);
+        let tagged = guild_frame(&[(
+            include_bytes!("../assets/mm_scene/signin_claimable.png"),
+            1049,
+            383,
+        )]);
+        let card = event_signin_claimable_card(&tagged, 1920, 1080).expect("tagged card");
+        assert!(
+            (card.x - 1066.0).abs() <= 2.0 && (card.y - 446.0).abs() <= 2.0,
+            "{card:?}"
+        );
+    }
+
+    #[test]
+    fn lobby_icons_are_located_by_label_not_by_slot() {
+        // The same slot holds 「世界獎勵」 on one day and 「活動簽到獎勵」 during an event.
+        for (label, x, y, key, other, tap) in [
+            (
+                include_bytes!("../assets/mm_scene/lobby_event_signin_label.png") as &[u8],
+                336,
+                244,
+                "lobby_event_signin",
+                "lobby_world_reward",
+                (399.0, 231.0),
+            ),
+            (
+                include_bytes!("../assets/mm_scene/lobby_world_reward_label.png") as &[u8],
+                334,
+                254,
+                "lobby_world_reward",
+                "lobby_event_signin",
+                (398.0, 222.0),
+            ),
+        ] {
+            let frame = guild_frame(&[(label, x, y)]);
+            let found = locate_lobby_icon(&frame, 1920, 1080, key).expect(key);
+            assert!(
+                (found.x - tap.0).abs() <= 2.0 && (found.y - tap.1).abs() <= 2.0,
+                "{key}: {found:?}"
+            );
+            assert_eq!(
+                locate_lobby_icon(&frame, 1920, 1080, other),
+                None,
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
     fn real_vip_frames_identify_pages_and_the_claimable_badge() {
         let profile = MmAnchorProfile::default_global_zh_tw();
         for (bytes, expected, claimable) in [
@@ -2116,7 +2238,7 @@ mod tests {
             ),
             (
                 include_bytes!("../tests/fixtures/vip_daily_gift/reward.png") as &[u8],
-                MmScreenState::Unknown,
+                MmScreenState::RewardOrNoticePopup,
                 false,
             ),
         ] {

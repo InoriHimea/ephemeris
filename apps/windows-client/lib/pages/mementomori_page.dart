@@ -452,6 +452,24 @@ class _MementoMoriPageState extends State<MementoMoriPage> {
                         icon: const Icon(Icons.camera_alt_outlined, size: 18),
                         label: const Text('實機截屏診斷（紅點 & 錨點疊加圖）'),
                       ),
+                      OutlinedButton.icon(
+                        onPressed: (!d.connected || d.mmBusy)
+                            ? null
+                            : () async {
+                                final path = await d.captureMementoMoriScreenshot(
+                                    activeDevice);
+                                if (context.mounted && path != null) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(
+                                      content: Text('已保存截图：$path'),
+                                      duration: const Duration(seconds: 5),
+                                    ),
+                                  );
+                                }
+                              },
+                        icon: const Icon(Icons.photo_camera_outlined, size: 18),
+                        label: const Text('一键截图'),
+                      ),
                       FilterChip(
                         visualDensity: VisualDensity.compact,
                         selected: d.mmAutoRefresh,

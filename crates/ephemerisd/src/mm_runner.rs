@@ -35,8 +35,9 @@ use core_vision::{
 };
 use ephemeris_plugin_sdk::{LogicalPoint, LogicalRect, SessionId, LOGICAL_HEIGHT, LOGICAL_WIDTH};
 use game_mementomori::{
-    guild_page, inspect_mm_frame, is_gold_button_active, is_login_bonus_claim_active,
-    navigation_zone_permit, point_in_vip_purchase_zone, raid_sweep_button_lit, scene_zone_permit,
+    event_signin_claimable_card, guild_page, inspect_mm_frame, is_gold_button_active,
+    is_login_bonus_claim_active, locate_lobby_icon, navigation_zone_permit,
+    point_in_vip_purchase_zone, raid_sweep_button_lit, reward_overlay_shown, scene_zone_permit,
     GuildPage, MmAnchorProfile, MmFrameDiagnostic, MmScreenState, GAME_ID,
 };
 use mm_daily_routine::{plan_daily_harvest, MmDailyConfig, MmDailyTaskId, MmTapAction, PLUGIN_ID};
@@ -51,6 +52,10 @@ const MAX_PREFLIGHT_DISMISS_ATTEMPTS: usize = 10;
 /// be claimable at once (the real page showed 「可領取」 on two days); the button greys out when
 /// nothing is left, so this only bounds a button that never greys out.
 const MAX_EVENT_SIGNIN_CLAIMS: usize = 3;
+/// How many times the pre-flight selects a day card tagged 「可領取」 once the selected day is
+/// claimed (rc.63: days 9 and 10 were both claimable; only the selected one was claimed, the popup
+/// was closed and came back over later stages). Bounds a tag that selecting does not consume.
+const MAX_EVENT_SIGNIN_CARD_SELECTS: usize = 3;
 /// Settled checks in a row that must show a navigable screen before the pre-flight declares the
 /// startup popups cleared. One clean frame is not enough: a claim is followed by a short
 /// transition (reward popup, the next startup popup) during which a single frame can look clean.
@@ -85,11 +90,40 @@ async fn tap_guarded_anchor(
         );
         return Ok(None);
     };
+    tap_guarded_point(
+        driver,
+        profile,
+        target,
+        anchor_key,
+        label,
+        jitter_radius_px,
+        settle_ms,
+        tap_seq,
+        total_executed_taps,
+    )
+    .await
+}
+
+/// [`tap_guarded_anchor`] for a point located on the frame (a day card, a lobby icon found by its
+/// label) instead of a remembered anchor. `permit_key` is the anchor the point stands for: it only
+/// decides the navigation exemptions, the forbidden zones are still enforced after the jitter.
+#[allow(clippy::too_many_arguments)]
+async fn tap_guarded_point(
+    driver: &dyn DeviceDriver,
+    profile: &MmAnchorProfile,
+    target: LogicalPoint,
+    permit_key: &str,
+    label: &str,
+    jitter_radius_px: f32,
+    settle_ms: u64,
+    tap_seq: &mut usize,
+    total_executed_taps: &mut usize,
+) -> Result<Option<RgbaFrame>> {
     *tap_seq += 1;
     let jittered = bounded_human_jitter(target, *tap_seq, jitter_radius_px);
     if let Some(zone) = profile
         .point_in_forbidden_zone(jittered)
-        .filter(|zone| !navigation_zone_permit(anchor_key, &zone.id))
+        .filter(|zone| !navigation_zone_permit(permit_key, &zone.id))
     {
         log_warn(
             "mementomori",
@@ -131,6 +165,88 @@ async fn wait_for_guild_page(
         tokio::time::sleep(Duration::from_millis(MM_BUTTON_POLL_MS)).await;
         frame = capture_norm_frame(driver).await?;
     }
+}
+
+/// Waits (up to `wait_ms`) until `first`, or a newer capture, is classified as `expected`.
+/// Returns whether it was, plus the latest frame so the caller keeps it as its reference.
+async fn wait_for_screen_state(
+    driver: &dyn DeviceDriver,
+    profile: &MmAnchorProfile,
+    expected: MmScreenState,
+    first: RgbaFrame,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+    wait_ms: u64,
+) -> Result<(bool, RgbaFrame)> {
+    let t0 = Instant::now();
+    let mut frame = first;
+    loop {
+        let diag = inspect_mm_frame(&frame.data, frame.width, frame.height, profile);
+        if diag.screen_state == expected {
+            return Ok((true, frame));
+        }
+        if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+            anyhow::bail!("等待「{}」時收到急停信號", expected.as_zh_tw_label());
+        }
+        if t0.elapsed().as_millis() as u64 >= wait_ms {
+            return Ok((false, frame));
+        }
+        tokio::time::sleep(Duration::from_millis(MM_BUTTON_POLL_MS)).await;
+        frame = capture_norm_frame(driver).await?;
+    }
+}
+
+/// Waits (up to `wait_ms`) until the lobby icon of `anchor_key` is found by its label on `first`
+/// or a newer capture. During events the lobby's left column is rearranged, so a remembered slot
+/// can hold a different icon (rc.63: the world-reward slot opened 佳節簽到).
+async fn wait_for_lobby_icon(
+    driver: &dyn DeviceDriver,
+    anchor_key: &str,
+    first: RgbaFrame,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+    wait_ms: u64,
+) -> Result<(Option<LogicalPoint>, RgbaFrame)> {
+    let t0 = Instant::now();
+    let mut frame = first;
+    loop {
+        if let Some(point) = locate_lobby_icon(&frame.data, frame.width, frame.height, anchor_key) {
+            return Ok((Some(point), frame));
+        }
+        if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+            anyhow::bail!("尋找大廳入口 `{anchor_key}` 時收到急停信號");
+        }
+        if t0.elapsed().as_millis() as u64 >= wait_ms {
+            return Ok((None, frame));
+        }
+        tokio::time::sleep(Duration::from_millis(MM_BUTTON_POLL_MS)).await;
+        frame = capture_norm_frame(driver).await?;
+    }
+}
+
+/// Saves the frame a page gate refused, logs the refusal with the screenshot path, and returns the
+/// stage failure text. rc.63 lost its guild stage to a gate with neither a log line nor a frame.
+fn report_gate_failure(
+    debug_dir: &Path,
+    ts: i64,
+    stage_idx: usize,
+    stage_title: &str,
+    anchor_key: &str,
+    frame: Option<&RgbaFrame>,
+    reason: &str,
+) -> String {
+    let saved = frame.and_then(|frame| {
+        let path = debug_dir.join(format!("mm_gate_{ts}_s{stage_idx}_{anchor_key}.png"));
+        encode_rgba_to_png(frame, &path)
+            .is_ok()
+            .then(|| path.to_string_lossy().into_owned())
+    });
+    let evidence = saved
+        .map(|path| format!("（證據截圖：{path}）"))
+        .unwrap_or_default();
+    log_warn(
+        "mementomori",
+        format!("階段「{stage_title}」頁面門禁未通過：{reason}{evidence}"),
+    );
+    format!("{reason}{evidence}")
 }
 
 /// Per-step verdict of the VIP daily-gift gated flow.
@@ -225,10 +341,13 @@ fn vip_step_gate(
 }
 
 /// What a popup handler does next, decided from the frame that is on screen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum SigninAction {
     /// The gold 「領取」 is active and holds no price: claim it, then look again.
     Claim,
+    /// Nothing is claimable on the selected day, but another day card is tagged 「可領取」: select
+    /// that card (the point is on the card), then look again.
+    SelectCard(LogicalPoint),
     /// The button carries a price (a diamond icon inside the claim rect): close without claiming.
     /// Kept apart from [`Self::Close`] so the zero-diamond guard still counts and logs the block.
     ClosePriced,
@@ -236,18 +355,21 @@ enum SigninAction {
     Close,
 }
 
-/// Decides the next move on an event sign-in popup (e.g. 「佳節簽到獎勵」) by priority — claim while
-/// the button is gold and free, otherwise close — instead of a fixed script. The 1000-diamond icon
-/// on that page is a reward and lies outside the claim rect, so a diamond inside the rect means a
-/// paid button (補簽 style) and the popup is closed without touching it.
-///
-/// Selecting a day card tagged 「可領取」 before claiming is not implemented yet: no material of the
-/// selected state has been captured, and the page's own default selection is what gets claimed.
+/// Decides the next move on an event sign-in popup (e.g. 「佳節簽到獎勵」) by the priority
+/// 「領取」 → 「可領取」 → X instead of a fixed script: claim while the button is gold and free,
+/// otherwise select a day card tagged 「可領取」 (only when `select_card` allows it), otherwise
+/// close. The 1000-diamond icon on that page is a reward and lies outside the claim rect, so a
+/// diamond inside the rect means a paid button (補簽 style) and the popup is closed without
+/// touching it — a selected card whose button turns out priced is closed the same way.
 ///
 /// Measured on the two real frames of the rc.56 run: gold claim sat 0.582 / warm 0.669 / luma 151.7
 /// → `Claim`; greyed claim 0.441 / 0.507 / 82.7 → `Close` (the greyed button clears the warm
 /// threshold, only its luma is below the 85 floor, so the margin there is narrow).
-fn event_signin_next_action(norm: &RgbaFrame, profile: &MmAnchorProfile) -> SigninAction {
+fn event_signin_next_action(
+    norm: &RgbaFrame,
+    profile: &MmAnchorProfile,
+    select_card: bool,
+) -> SigninAction {
     let Some(claim_rect) = profile.anchors.get("event_signin_claim").copied() else {
         return SigninAction::Close;
     };
@@ -256,14 +378,19 @@ fn event_signin_next_action(norm: &RgbaFrame, profile: &MmAnchorProfile) -> Sign
         return SigninAction::ClosePriced;
     }
     if is_login_bonus_claim_active(&norm.data, norm.width, norm.height, claim_rect) {
-        SigninAction::Claim
-    } else {
-        SigninAction::Close
+        return SigninAction::Claim;
     }
+    if select_card {
+        if let Some(card) = event_signin_claimable_card(&norm.data, norm.width, norm.height) {
+            return SigninAction::SelectCard(card);
+        }
+    }
+    SigninAction::Close
 }
 
-/// Applies [`event_signin_next_action`] once: taps the button the priority rule picks and returns
-/// the settled frame that follows. `None` when the anchor is missing or the tap was refused.
+/// Applies [`event_signin_next_action`] once: taps what the priority rule picks and returns the
+/// settled frame that follows (`None` when the anchor is missing or the tap was refused), plus the
+/// action that was taken so the caller can count claims, card selections and price blocks.
 #[allow(clippy::too_many_arguments)]
 async fn step_event_signin_popup(
     driver: &dyn DeviceDriver,
@@ -271,47 +398,77 @@ async fn step_event_signin_popup(
     cfg: &MmDailyConfig,
     cancel_rx: Option<&watch::Receiver<bool>>,
     norm: &RgbaFrame,
+    select_card: bool,
     tap_seq: &mut usize,
     total_executed_taps: &mut usize,
-) -> Result<(Option<RgbaFrame>, bool)> {
+) -> Result<(Option<RgbaFrame>, SigninAction)> {
     if cancel_rx.is_some_and(|rx| *rx.borrow()) {
-        return Ok((None, false));
+        return Ok((None, SigninAction::Close));
     }
-    let action = event_signin_next_action(norm, profile);
-    let (key, label, settle) = match action {
-        SigninAction::Claim => (
-            "event_signin_claim",
-            "活動簽到・領取",
-            cfg.step_delay_ms + 350,
-        ),
-        SigninAction::ClosePriced | SigninAction::Close => {
-            ("modal_close", "活動簽到・關閉", cfg.step_delay_ms)
-        }
-    };
+    let action = event_signin_next_action(norm, profile, select_card);
     log_info(
         "mementomori",
         format!(
             "活動簽到：{}",
             match action {
-                SigninAction::Claim => "「領取」有效且無價格，點擊「領取」",
+                SigninAction::Claim => "「領取」有效且無價格，點擊「領取」".to_owned(),
+                SigninAction::SelectCard(card) => format!(
+                    "選中的日子已無可領取，選中標有「可領取」的日子 ({:.0},{:.0})",
+                    card.x, card.y
+                ),
                 SigninAction::ClosePriced =>
-                    "零花鑽護欄攔截：「領取」區檢出鑽石圖標，不點擊，改點右上角 X 關閉",
-                SigninAction::Close => "已無可領取，點擊右上角 X 關閉",
+                    "零花鑽護欄攔截：「領取」區檢出鑽石圖標，不點擊，改點右上角 X 關閉".to_owned(),
+                SigninAction::Close => "已無可領取，點擊右上角 X 關閉".to_owned(),
             }
         ),
     );
-    let tapped = tap_guarded_anchor(
-        driver,
-        profile,
-        key,
-        label,
-        cfg.jitter_radius_px,
-        settle,
-        tap_seq,
-        total_executed_taps,
-    )
-    .await?;
-    Ok((tapped, action == SigninAction::ClosePriced))
+    let (target, key, label, settle) = match action {
+        SigninAction::Claim => (
+            None,
+            "event_signin_claim",
+            "活動簽到・領取",
+            cfg.step_delay_ms + 350,
+        ),
+        SigninAction::SelectCard(card) => (
+            Some(card),
+            "event_signin_card",
+            "活動簽到・選中可領取的日子",
+            cfg.step_delay_ms,
+        ),
+        SigninAction::ClosePriced | SigninAction::Close => {
+            (None, "modal_close", "活動簽到・關閉", cfg.step_delay_ms)
+        }
+    };
+    let tapped = match target {
+        Some(point) => {
+            tap_guarded_point(
+                driver,
+                profile,
+                point,
+                key,
+                label,
+                cfg.jitter_radius_px,
+                settle,
+                tap_seq,
+                total_executed_taps,
+            )
+            .await?
+        }
+        None => {
+            tap_guarded_anchor(
+                driver,
+                profile,
+                key,
+                label,
+                cfg.jitter_radius_px,
+                settle,
+                tap_seq,
+                total_executed_taps,
+            )
+            .await?
+        }
+    };
+    Ok((tapped, action))
 }
 
 /// Clears blocking startup modals (Monthly Login Bonus, announcements, reward popups) before
@@ -323,9 +480,12 @@ async fn step_event_signin_popup(
 ///   taps `login_bonus_cancel` (`取消`) instead.
 /// - Never taps right-side purchase buttons on unknown/notice popups; cycles only safe dismiss
 ///   anchors (`reward_dismiss_tap`, `modal_close`, `login_bonus_cancel`).
-/// - On `EventSignInModal` (event sign-in popup such as 「佳節簽到獎勵」), presses the gold
-///   `event_signin_claim` while it is active and its rect holds no diamond icon, then closes the
-///   popup with the top-right X (`modal_close`) once the button is greyed out.
+/// - On `EventSignInModal` (event sign-in popup such as 「佳節簽到獎勵」), applies the priority
+///   「領取」 → 「可領取」 → X: presses the gold `event_signin_claim` while it is active and its
+///   rect holds no diamond icon, selects a day card tagged 「可領取」 once the selected day is
+///   claimed, and closes the popup with the top-right X (`modal_close`) when neither is left.
+/// - On the 「獲得道具」 reward overlay, taps the blank area (`reward_dismiss_tap`) — the overlay
+///   swallows every other tap, so cycling X / 取消 there would only burn rounds.
 /// - Fails closed after `MAX_PREFLIGHT_DISMISS_ATTEMPTS` if the bottom nav bar still does not appear.
 #[allow(clippy::too_many_arguments)]
 async fn clear_blocking_modals_before_hub<F>(
@@ -348,6 +508,7 @@ where
     let is_cancelled = || cancel_rx.is_some_and(|rx| *rx.borrow());
     let mut attempted_login_claim = false;
     let mut event_claim_attempts = 0usize;
+    let mut event_card_selects = 0usize;
     // Consecutive settled checks that showed a navigable screen (see `MM_PREFLIGHT_CLEAN_STREAK`).
     let mut clean_streak = 0u32;
 
@@ -496,12 +657,15 @@ where
                 }
             }
             MmScreenState::EventSignInModal => {
-                // Priority block: claim while the button is gold and free, otherwise close. It is
-                // re-applied every round, so a popup that comes back after a clean frame is closed
-                // instead of being trusted away. Claims are bounded: a button that never greys out
-                // would otherwise be pressed once per round for ten rounds.
+                // Priority block 「領取」 → 「可領取」 → X. It is re-applied every round, so a popup
+                // that comes back after a clean frame is handled instead of being trusted away.
+                // Claims and card selections are bounded separately: a button that never greys
+                // out, or a 「可領取」 tag that selecting does not consume, would otherwise be
+                // pressed once per round for ten rounds.
                 let exhausted = event_claim_attempts >= MAX_EVENT_SIGNIN_CLAIMS;
-                if exhausted && event_signin_next_action(&cur_norm, profile) == SigninAction::Claim
+                let select_card = event_card_selects < MAX_EVENT_SIGNIN_CARD_SELECTS;
+                if exhausted
+                    && event_signin_next_action(&cur_norm, profile, false) == SigninAction::Claim
                 {
                     log_warn(
                         "mementomori",
@@ -510,7 +674,7 @@ where
                         ),
                     );
                 }
-                let frame = if exhausted {
+                if exhausted {
                     // Close it instead of claiming again.
                     tap_guarded_anchor(
                         driver,
@@ -524,27 +688,44 @@ where
                     )
                     .await?
                 } else {
-                    let (frame, priced) = step_event_signin_popup(
+                    let (frame, action) = step_event_signin_popup(
                         driver,
                         profile,
                         cfg,
                         cancel_rx,
                         &cur_norm,
+                        select_card,
                         tap_seq,
                         total_executed_taps,
                     )
                     .await?;
-                    if priced {
-                        *diamond_guard_blocks += 1;
-                    }
-                    if frame.is_some()
-                        && event_signin_next_action(&cur_norm, profile) == SigninAction::Claim
-                    {
-                        event_claim_attempts += 1;
+                    match action {
+                        SigninAction::ClosePriced => *diamond_guard_blocks += 1,
+                        SigninAction::Claim if frame.is_some() => event_claim_attempts += 1,
+                        SigninAction::SelectCard(_) if frame.is_some() => event_card_selects += 1,
+                        _ => {}
                     }
                     frame
-                };
-                frame
+                }
+            }
+            MmScreenState::RewardOrNoticePopup
+                if reward_overlay_shown(&cur_norm.data, cur_norm.width, cur_norm.height) =>
+            {
+                log_info(
+                    "mementomori",
+                    "前置清理：「獲得道具」遮罩層，點空白處關閉 (reward_dismiss_tap)",
+                );
+                tap_guarded_anchor(
+                    driver,
+                    profile,
+                    "reward_dismiss_tap",
+                    "關閉「獲得道具」遮罩",
+                    cfg.jitter_radius_px,
+                    settle,
+                    tap_seq,
+                    total_executed_taps,
+                )
+                .await?
             }
             MmScreenState::RewardOrNoticePopup => {
                 let (key, label) = match attempt % 3 {
@@ -704,12 +885,16 @@ async fn return_to_lobby_verified(
         );
         let next = match diag.screen_state {
             MmScreenState::EventSignInModal => {
+                // Recovery only claims the selected day or closes: selecting further cards would
+                // spend its few rounds. A popup that comes back is handled by the next stage's
+                // start check, which runs the full 「領取」 → 「可領取」 → X block.
                 step_event_signin_popup(
                     driver,
                     profile,
                     cfg,
                     cancel_rx,
                     &frame,
+                    false,
                     tap_seq,
                     total_executed_taps,
                 )
@@ -719,6 +904,8 @@ async fn return_to_lobby_verified(
             state => {
                 let (key, label) = if state == MmScreenState::GiftBoxModal {
                     ("dialog_close", "復原・關閉禮物箱")
+                } else if reward_overlay_shown(&frame.data, frame.width, frame.height) {
+                    ("reward_dismiss_tap", "復原・點空白處關閉「獲得道具」遮罩")
                 } else if diag.modal_backdrop_dark {
                     ("modal_close", "復原・關閉彈窗")
                 } else {
@@ -2217,6 +2404,88 @@ where
                 skip_next_dismiss = false;
             }
 
+            // A 「獲得道具」 overlay left by the previous step swallows the next tap (rc.63: it read
+            // as a navigable screen, so the following taps had no effect). Dismiss it on its blank
+            // area first; the planned dismiss steps keep handling the overlays they expect.
+            if !matches!(
+                action.anchor_key.as_str(),
+                "reward_dismiss_tap" | "popup_outside_tap"
+            ) && tap_ref_norm
+                .as_ref()
+                .is_some_and(|f| reward_overlay_shown(&f.data, f.width, f.height))
+            {
+                log_info(
+                    "mementomori",
+                    format!(
+                        "「{}」之前畫面被「獲得道具」遮罩擋住，先點空白處關閉",
+                        action.label_zh_tw
+                    ),
+                );
+                let dismissed = tap_guarded_anchor(
+                    driver,
+                    &profile,
+                    "reward_dismiss_tap",
+                    "關閉「獲得道具」遮罩",
+                    cfg.jitter_radius_px,
+                    cfg.step_delay_ms,
+                    &mut tap_seq,
+                    &mut total_executed_taps,
+                )
+                .await?;
+                tap_ref_norm = Some(match dismissed {
+                    Some(frame) => {
+                        stage_executed += 1;
+                        frame
+                    }
+                    None => capture_norm_frame(driver).await?,
+                });
+            }
+
+            // The event sign-in stage runs the same 「領取」 → 「可領取」 → X block as the start
+            // check instead of its fixed claim / dismiss / close steps: the popup can hold several
+            // claimable days (rc.63: days 9 and 10), and the fixed steps only claimed the selected
+            // one. The block returns once the popup is closed and the lobby is back.
+            if stage.task_id == MmDailyTaskId::EventSignInClaim
+                && action.anchor_key == "event_signin_claim"
+            {
+                if let Some(current) = tap_ref_norm.clone() {
+                    let diag =
+                        inspect_mm_frame(&current.data, current.width, current.height, &profile);
+                    if diag.screen_state == MmScreenState::EventSignInModal {
+                        match event_signin_next_action(&current, &profile, true) {
+                            SigninAction::Claim | SigninAction::SelectCard(_) => claimed_any = true,
+                            SigninAction::ClosePriced => {}
+                            SigninAction::Close => no_claim_this_stage = true,
+                        }
+                        let taps_before = total_executed_taps;
+                        let blocks_before = diamond_guard_blocks;
+                        let (frame, _) = clear_blocking_modals_before_hub(
+                            driver,
+                            &profile,
+                            &cfg,
+                            &debug_dir,
+                            ts,
+                            cancel_rx,
+                            current,
+                            diag,
+                            &mut tap_seq,
+                            &mut total_executed_taps,
+                            &mut diamond_guard_blocks,
+                            &mut on_progress,
+                        )
+                        .await?;
+                        stage_executed += total_executed_taps - taps_before;
+                        stage_blocked_diamond += diamond_guard_blocks - blocks_before;
+                        tap_ref_norm = Some(frame);
+                        stage_notes.push(
+                            "活動簽到已按「領取 → 可領取 → X」處理並關閉，固定的領取/關閉步驟不再執行"
+                                .into(),
+                        );
+                        break;
+                    }
+                }
+            }
+
             // VIP gated mini-flow: each step verifies the page the previous step should have
             // reached, on the settled frame, BEFORE its own tap. Any unexpected page stops the
             // stage immediately — no blind tap at a remembered coordinate. The stage-level early
@@ -2247,7 +2516,15 @@ where
                             }
                         }
                         VipGate::Abort(reason) => {
-                            stage_failure = Some(reason);
+                            stage_failure = Some(report_gate_failure(
+                                &debug_dir,
+                                ts,
+                                idx,
+                                &stage.title_zh_tw,
+                                &action.anchor_key,
+                                tap_ref_norm.as_ref(),
+                                &reason,
+                            ));
                             break;
                         }
                     }
@@ -2268,9 +2545,23 @@ where
                         wait_for_guild_page(driver, expected, current, cancel_rx).await?;
                     tap_ref_norm = Some(frame);
                     if !reached {
-                        stage_failure = Some(format!(
-                            "「{}」：未看到預期的公會頁面，中止以免誤點",
-                            action.label_zh_tw
+                        let reason = format!(
+                            "「{}」：等待 {MM_PAGE_WAIT_MS}ms 仍未看到預期的公會頁面（目前為「{}」），中止以免誤點",
+                            action.label_zh_tw,
+                            tap_ref_norm
+                                .as_ref()
+                                .map(|f| inspect_mm_frame(&f.data, f.width, f.height, &profile)
+                                    .screen_label_zh_tw)
+                                .unwrap_or_default()
+                        );
+                        stage_failure = Some(report_gate_failure(
+                            &debug_dir,
+                            ts,
+                            idx,
+                            &stage.title_zh_tw,
+                            &action.anchor_key,
+                            tap_ref_norm.as_ref(),
+                            &reason,
                         ));
                         break;
                     }
@@ -2292,6 +2583,68 @@ where
                     }
                     guild_boss_no = 2;
                     guild_boss_swept = false;
+                }
+            }
+
+            // Adventure steps tap map coordinates that overlap lobby buttons (rc.63: the fast-battle
+            // opener sits on the lobby 「任務」 button and opened the missions modal), so they wait
+            // for the adventure page and refuse to tap on a page that is clearly another one.
+            if matches!(
+                action.anchor_key.as_str(),
+                "adventure_idle_bag" | "adventure_fast_battle_open"
+            ) {
+                if let Some(current) = tap_ref_norm.clone() {
+                    let (reached, frame) = wait_for_screen_state(
+                        driver,
+                        &profile,
+                        MmScreenState::Adventure,
+                        current,
+                        cancel_rx,
+                        MM_PAGE_WAIT_MS,
+                    )
+                    .await?;
+                    let diag = inspect_mm_frame(&frame.data, frame.width, frame.height, &profile);
+                    tap_ref_norm = Some(frame);
+                    if !reached {
+                        let clearly_elsewhere = diag.modal_backdrop_dark
+                            || matches!(
+                                diag.screen_state,
+                                MmScreenState::Lobby
+                                    | MmScreenState::TrialsHub
+                                    | MmScreenState::GuildHub
+                                    | MmScreenState::MissionsModal
+                                    | MmScreenState::GiftBoxModal
+                                    | MmScreenState::LoginBonusModal
+                                    | MmScreenState::EventSignInModal
+                                    | MmScreenState::RewardOrNoticePopup
+                                    | MmScreenState::NetworkRetryDialog
+                                    | MmScreenState::PacksShop
+                                    | MmScreenState::VipPrivileges
+                            );
+                        if clearly_elsewhere {
+                            let reason = format!(
+                                "「{}」：等待 {MM_PAGE_WAIT_MS}ms 仍不在冒險頁（目前為「{}」），不點擊以免誤觸其他頁面的按鈕",
+                                action.label_zh_tw, diag.screen_label_zh_tw
+                            );
+                            stage_failure = Some(report_gate_failure(
+                                &debug_dir,
+                                ts,
+                                idx,
+                                &stage.title_zh_tw,
+                                &action.anchor_key,
+                                tap_ref_norm.as_ref(),
+                                &reason,
+                            ));
+                            break;
+                        }
+                        log_info(
+                            "mementomori",
+                            format!(
+                                "「{}」：未能確認冒險頁（目前判為「{}」），按原定位繼續",
+                                action.label_zh_tw, diag.screen_label_zh_tw
+                            ),
+                        );
+                    }
                 }
             }
 
@@ -2433,6 +2786,84 @@ where
                     None => {
                         stage_notes.push(format!("{}[戰鬥畫面未出現，已跳過]", action.label_zh_tw));
                         continue;
+                    }
+                }
+            } else if let Some(frame_now) = tap_ref_norm
+                .as_ref()
+                .filter(|_| {
+                    matches!(
+                        action.anchor_key.as_str(),
+                        "lobby_event_signin" | "lobby_world_reward"
+                    )
+                })
+                .cloned()
+            {
+                // Lobby icons whose slot moves during events are tapped where their label is
+                // found, never at the remembered slot (rc.63: that slot held 佳節簽到 instead).
+                let (found, frame) = wait_for_lobby_icon(
+                    driver,
+                    &action.anchor_key,
+                    frame_now,
+                    cancel_rx,
+                    MM_BUTTON_WAIT_MS,
+                )
+                .await?;
+                let diag = inspect_mm_frame(&frame.data, frame.width, frame.height, &profile);
+                tap_ref_norm = Some(frame);
+                match found {
+                    Some(point) => {
+                        let off = ((point.x - action.target.x).powi(2)
+                            + (point.y - action.target.y).powi(2))
+                        .sqrt();
+                        if off > 60.0 {
+                            log_info(
+                                "mementomori",
+                                format!(
+                                    "「{}」的圖標已移位 {off:.0}px，按文字定位改點 ({:.0},{:.0})",
+                                    action.label_zh_tw, point.x, point.y
+                                ),
+                            );
+                        }
+                        tap_point = point;
+                    }
+                    None if diag.screen_state == MmScreenState::Lobby => {
+                        let mut evidence_note = String::new();
+                        if skip_evidence < MM_MAX_SKIP_EVIDENCE {
+                            skip_evidence += 1;
+                            let path = debug_dir
+                                .join(format!("mm_skip_{ts}_s{idx}_{}.png", action.anchor_key));
+                            if let Some(current) = tap_ref_norm.as_ref() {
+                                if encode_rgba_to_png(current, &path).is_ok() {
+                                    evidence_note = format!("（證據截圖：{}）", path.display());
+                                }
+                            }
+                        }
+                        log_info(
+                            "mementomori",
+                            format!(
+                                "大廳找不到「{}」的入口文字（活動未開放，或圖標與素材不符），跳過本階段，不點固定座標{evidence_note}",
+                                action.label_zh_tw
+                            ),
+                        );
+                        stage_notes.push(format!("{}[大廳無此入口，已跳過]", action.label_zh_tw));
+                        no_claim_this_stage = true;
+                        break;
+                    }
+                    None => {
+                        let reason = format!(
+                            "「{}」：不在主頁大廳（目前為「{}」），無法按文字定位入口，中止以免誤點",
+                            action.label_zh_tw, diag.screen_label_zh_tw
+                        );
+                        stage_failure = Some(report_gate_failure(
+                            &debug_dir,
+                            ts,
+                            idx,
+                            &stage.title_zh_tw,
+                            &action.anchor_key,
+                            tap_ref_norm.as_ref(),
+                            &reason,
+                        ));
+                        break;
                     }
                 }
             } else if let Some(frame_now) = tap_ref_norm.clone() {
@@ -3612,11 +4043,11 @@ mod tests {
         // The rule itself, on the very frames the run uses.
         let profile = MmAnchorProfile::default_global_zh_tw();
         assert_eq!(
-            event_signin_next_action(&gold, &profile),
+            event_signin_next_action(&gold, &profile, true),
             SigninAction::Claim
         );
         assert_eq!(
-            event_signin_next_action(&grey, &profile),
+            event_signin_next_action(&grey, &profile, true),
             SigninAction::Close
         );
 
@@ -3642,6 +4073,110 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Pastes the real 「可領取」 tag (cropped from the rc.63 frame at (1049,383)) onto a frame.
+    fn with_claimable_day_tag(mut frame: RgbaFrame) -> RgbaFrame {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugins/game-mementomori/assets/mm_scene/signin_claimable.png");
+        let tag = decode_png_to_rgba(&path, 0).expect("the 「可領取」 template decodes");
+        let (x0, y0) = (1049usize, 383usize);
+        for y in 0..tag.height as usize {
+            for x in 0..tag.width as usize {
+                let src = (y * tag.width as usize + x) * 4;
+                let dst = ((y0 + y) * frame.width as usize + x0 + x) * 4;
+                frame.data[dst..dst + 4].copy_from_slice(&tag.data[src..src + 4]);
+            }
+        }
+        frame
+    }
+
+    #[test]
+    fn a_claimed_day_with_another_claimable_day_selects_that_card() {
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        let grey_with_tag = with_claimable_day_tag(synthetic_mm_event_signin_frame(false, false));
+        match event_signin_next_action(&grey_with_tag, &profile, true) {
+            SigninAction::SelectCard(card) => {
+                assert!((card.x - 1066.0).abs() <= 3.0, "{card:?}");
+                assert!((card.y - 446.0).abs() <= 3.0, "{card:?}");
+            }
+            other => panic!("expected the 「可領取」 card to be selected, got {other:?}"),
+        }
+        // Once the selections are used up, the popup is closed instead.
+        assert_eq!(
+            event_signin_next_action(&grey_with_tag, &profile, false),
+            SigninAction::Close
+        );
+        // A gold claim still comes first, and a price still wins over everything.
+        let gold_with_tag = with_claimable_day_tag(synthetic_mm_event_signin_frame(true, false));
+        assert_eq!(
+            event_signin_next_action(&gold_with_tag, &profile, true),
+            SigninAction::Claim
+        );
+        let priced_with_tag = with_claimable_day_tag(synthetic_mm_event_signin_frame(true, true));
+        assert_eq!(
+            event_signin_next_action(&priced_with_tag, &profile, true),
+            SigninAction::ClosePriced
+        );
+    }
+
+    #[tokio::test]
+    async fn the_preflight_selects_the_second_claimable_day_before_closing() {
+        let (ledger, dir) = temp_ledger("event-signin-card");
+        mark_calibrated(&ledger);
+
+        // The rc.63 page: the selected day is already claimed (button grey) while another day is
+        // tagged 「可領取」. Select that day, claim it, then close the popup with the X.
+        let grey_with_tag = with_claimable_day_tag(synthetic_mm_event_signin_frame(false, false));
+        let gold = synthetic_mm_event_signin_frame(true, false);
+        let grey = synthetic_mm_event_signin_frame(false, false);
+        let lobby = synthetic_mm_lobby_frame(false);
+        assert_eq!(
+            inspect_mm_frame(
+                &grey_with_tag.data,
+                grey_with_tag.width,
+                grey_with_tag.height,
+                &MmAnchorProfile::default_global_zh_tw()
+            )
+            .screen_state,
+            MmScreenState::EventSignInModal
+        );
+        let driver = ScriptedMmDriver::new(vec![
+            grey_with_tag,
+            gold,
+            grey,
+            lobby.clone(),
+            recolored_lobby_frame(),
+            lobby.clone(),
+            recolored_lobby_frame(),
+            lobby.clone(),
+            recolored_lobby_frame(),
+            lobby.clone(),
+            recolored_lobby_frame(),
+            lobby,
+            recolored_lobby_frame(),
+        ]);
+        let res = run_mm_daily_harvest_with_driver(
+            &driver,
+            &live_params(vec!["gift_box_claim".into()]),
+            &ledger,
+            None,
+            |_, _| {},
+        )
+        .await
+        .expect("live run should select the claimable day, claim it, close and continue");
+        assert_eq!(res.completed_stages, 1);
+        assert_eq!(res.diamond_guard_blocks, 0);
+        let taps = driver.taps();
+        assert!(taps.len() >= 3, "{taps:?}");
+        // The 「可領取」 card, then the gold 領取, then the top-right X.
+        assert!((taps[0].0 - 1066.0).abs() <= 15.0, "{:?}", taps[0]);
+        assert!((taps[0].1 - 446.0).abs() <= 15.0, "{:?}", taps[0]);
+        assert!((taps[1].0 - 1655.0).abs() <= 15.0, "{:?}", taps[1]);
+        assert!((taps[1].1 - 916.0).abs() <= 15.0, "{:?}", taps[1]);
+        assert!((taps[2].0 - 1800.0).abs() <= 15.0, "{:?}", taps[2]);
+        assert!((taps[2].1 - 87.0).abs() <= 15.0, "{:?}", taps[2]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn live_run_skips_event_signin_claim_when_gem_icon_is_on_the_button() {
         let (ledger, dir) = temp_ledger("event-signin-gem");
@@ -3650,7 +4185,7 @@ mod tests {
         let priced = synthetic_mm_event_signin_frame(true, true);
         let lobby = synthetic_mm_lobby_frame(false);
         assert_eq!(
-            event_signin_next_action(&priced, &MmAnchorProfile::default_global_zh_tw()),
+            event_signin_next_action(&priced, &MmAnchorProfile::default_global_zh_tw(), true),
             SigninAction::ClosePriced,
             "a diamond inside the claim rect is a price, not a reward"
         );
@@ -3957,9 +4492,11 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("點擊無效"), "{err}");
-        // Far fewer than the full 70-tap plan: two failed stages, then abort.
+        // Far fewer than the full 70-tap plan: two failed stages, then abort. The first two stages
+        // are on the adventure page; the page gate refuses their map taps on this lobby frame, so
+        // each stage spends only its nav tap (before the gate, 3 taps each went to the lobby).
         let taps = driver.recorded_inputs().len();
-        assert!((4..=16).contains(&taps), "unexpected tap count {taps}");
+        assert!((2..=16).contains(&taps), "unexpected tap count {taps}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4417,6 +4954,86 @@ mod tests {
         frame
     }
 
+    /// The adventure page as the classifier sees it: the recoloured lobby (so the nav tap visibly
+    /// changes the screen) with the warm glow on the adventure slot instead of the lobby slot.
+    fn synthetic_mm_adventure_frame() -> RgbaFrame {
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        let mut frame = recolored_lobby_frame();
+        let lobby = profile.anchors["nav_lobby"];
+        for y in (lobby.y as u32)..((lobby.y + lobby.height) as u32) {
+            for x in (lobby.x as u32)..((lobby.x + lobby.width) as u32) {
+                let shade = if (x / 10) % 2 == 0 { 92 } else { 40 };
+                let idx = ((y * frame.width + x) * 4) as usize;
+                frame.data[idx..idx + 4].copy_from_slice(&[shade, shade, shade + 10, 255]);
+            }
+        }
+        let adv = profile.anchors["nav_adventure"];
+        paint_rect(
+            &mut frame,
+            adv.x as u32,
+            adv.y as u32,
+            adv.width as u32,
+            adv.height as u32,
+            [235, 200, 120, 255],
+        );
+        frame
+    }
+
+    #[test]
+    fn the_synthetic_adventure_page_is_classified_as_adventure() {
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        let adv = synthetic_mm_adventure_frame();
+        let diag = inspect_mm_frame(&adv.data, adv.width, adv.height, &profile);
+        assert_eq!(diag.screen_state, MmScreenState::Adventure);
+        let lobby = recolored_lobby_frame();
+        let diag = inspect_mm_frame(&lobby.data, lobby.width, lobby.height, &profile);
+        assert_eq!(diag.screen_state, MmScreenState::Lobby);
+    }
+
+    #[tokio::test]
+    async fn adventure_steps_never_tap_while_the_lobby_is_still_on_screen() {
+        // rc.63: the nav tap to the adventure page did not land, and the fast-battle opener —
+        // which sits on the lobby 「任務」 button — opened the missions modal instead.
+        let (ledger, dir) = temp_ledger("adventure-gate");
+        mark_calibrated(&ledger);
+        let driver = MockReplayDriver::from_frames(
+            "mock://mm-adventure-gate",
+            "MM Adventure Gate",
+            vec![
+                synthetic_mm_lobby_frame(false),
+                recolored_lobby_frame(),
+                synthetic_mm_lobby_frame(false),
+            ],
+            true,
+        )
+        .unwrap()
+        .with_advance_on_tap();
+        let res = run_mm_daily_harvest_checked(
+            &driver,
+            &live_params(vec!["free_fast_battle".into()]),
+            &ledger,
+            None,
+            |_, _| {},
+            true,
+        )
+        .await
+        .expect("a single refused stage does not abort the run");
+        let stage = &res.stages[0];
+        assert_eq!(stage.status, "FAILED_NO_EFFECT", "{stage:?}");
+        assert!(stage.detail.contains("不在冒險頁"), "{}", stage.detail);
+        let missions = MmAnchorProfile::default_global_zh_tw()
+            .anchor_center("adventure_fast_battle_open")
+            .expect("anchor");
+        for i in 0..driver.recorded_inputs().len() {
+            let (x, y) = tap_logical(&driver, i);
+            assert!(
+                (x - missions.x).abs() > 40.0 || (y - missions.y).abs() > 40.0,
+                "the fast-battle opener was tapped on the lobby: ({x},{y})"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     async fn run_idle_reward(claim_rgb: [u8; 4]) -> (MmDailyHarvestResult, Vec<(f32, f32)>) {
         let (ledger, dir) = temp_ledger("idle-reward");
         mark_calibrated(&ledger);
@@ -4425,7 +5042,7 @@ mod tests {
             "MM Idle Reward",
             vec![
                 synthetic_mm_lobby_frame(false),
-                recolored_lobby_frame(),
+                synthetic_mm_adventure_frame(),
                 idle_popup_frame(claim_rgb),
                 synthetic_mm_lobby_frame(false),
             ],

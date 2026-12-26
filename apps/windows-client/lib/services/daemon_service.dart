@@ -2644,6 +2644,44 @@ class DaemonService extends ChangeNotifier {
     }
   }
 
+  /// Captures one raw MementoMori frame into the persistent screenshot folder
+  /// (`<data_root>/screenshots/`, data root `~/.ephemeris`) and returns its path.
+  /// Read-only (one frame grab, no taps); used to collect evidence for popups
+  /// the automation does not yet recognize, e.g. the 「追加更新」 download dialog.
+  Future<String?> captureMementoMoriScreenshot(String deviceUri) async {
+    if (!connected) return null;
+    final ts = DateTime.now().millisecondsSinceEpoch;
+    final home = Platform.isWindows
+        ? (Platform.environment['USERPROFILE'] ?? Directory.systemTemp.path)
+        : (Platform.environment['HOME'] ?? Directory.systemTemp.path);
+    final dir = Directory('$home${Platform.pathSeparator}.ephemeris'
+        '${Platform.pathSeparator}screenshots');
+    final path =
+        '${dir.path}${Platform.pathSeparator}mm_shot_$ts.png';
+    try {
+      await Directory(dir.path).create(recursive: true);
+      final res = await _call(
+        'device.capture',
+        {
+          'device_uri': deviceUri,
+          'output_path': path,
+          'normalize_1080p': true,
+          'game_hint': 'mm',
+        },
+        timeout: const Duration(seconds: 25),
+      ) as Map<String, dynamic>;
+      final saved = (res['output_path'] as String?) ?? path;
+      statusMessage = '已保存 MementoMori 截图：$saved';
+      lastError = null;
+      notifyListeners();
+      return saved;
+    } catch (e) {
+      lastError = 'MementoMori 一键截图失败：$e';
+      notifyListeners();
+      return null;
+    }
+  }
+
   Future<MmDailyHarvestResultModel?> runMementoMoriHarvest({
     String? deviceUri,
     List<String> tasks = const [],
