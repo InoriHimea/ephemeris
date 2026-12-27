@@ -348,6 +348,149 @@ pub fn find_glyph(
     })
 }
 
+/// [`find_glyph`] for every separate occurrence: each coarse peak is refined on its own and every
+/// refined position that reaches `min_score` is kept, peaks closer than `separation` collapsed to
+/// the higher-scoring one. Results come back best score first. A page listing several claimable
+/// rows shows several 「領取」 buttons; the single-match variant above would report only one.
+pub fn find_glyph_all(
+    rgba: &[u8],
+    frame_w: u32,
+    frame_h: u32,
+    tpl: &GlyphTemplate,
+    search: LogicalRect,
+    min_score: f32,
+    separation: f32,
+) -> Vec<GlyphMatch> {
+    let (fw, fh) = (frame_w as usize, frame_h as usize);
+    if rgba.len() < fw * fh * 4 {
+        return Vec::new();
+    }
+    let x0 = search.x.max(0.0).floor() as usize;
+    let y0 = search.y.max(0.0).floor() as usize;
+    let x1 = ((search.x + search.width).max(0.0).ceil() as usize).min(fw);
+    let y1 = ((search.y + search.height).max(0.0).ceil() as usize).min(fh);
+    if x1 <= x0 || y1 <= y0 {
+        return Vec::new();
+    }
+    let (rw, rh) = (x1 - x0, y1 - y0);
+    let (iw, ih) = (tpl.iw, tpl.ih);
+    if rw < iw || rh < ih {
+        return Vec::new();
+    }
+
+    let mut luma = Vec::with_capacity(rw * rh);
+    for y in y0..y1 {
+        let row = &rgba[(y * fw + x0) * 4..(y * fw + x1) * 4];
+        luma.extend(row.as_chunks::<4>().0.iter().map(|px| {
+            0.299 * f32::from(px[0]) + 0.587 * f32::from(px[1]) + 0.114 * f32::from(px[2])
+        }));
+    }
+    let contrast = contrast_plane(&luma, rw, rh);
+    let (half_plane_data, hrw, hrh) = half_plane(&contrast, rw, rh);
+    let mut scores: Vec<f32> = Vec::new();
+    let (sw, sh) = (hrw.saturating_sub(tpl.hw), hrh.saturating_sub(tpl.hh));
+    if hrw >= tpl.hw && hrh >= tpl.hh {
+        let integ = Integral::new(&half_plane_data, hrw, hrh);
+        for y in 0..=sh {
+            for x in 0..=sw {
+                scores.push(ncc_at(
+                    &half_plane_data,
+                    hrw,
+                    &integ,
+                    &tpl.half,
+                    tpl.hw,
+                    tpl.hh,
+                    tpl.half_norm,
+                    x,
+                    y,
+                ));
+            }
+        }
+    }
+    // Keep every coarse peak above a lenient floor (the fine pass decides the real threshold), the
+    // same way `find_glyph` keeps `COARSE_CANDIDATES` of them — but not only the best few.
+    let coarse_floor = (min_score - 0.15).max(0.0);
+    let mut order: Vec<usize> = (0..scores.len()).collect();
+    order.sort_unstable_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+    let mut candidates: Vec<(usize, usize)> = Vec::new();
+    for i in order {
+        if scores[i] < coarse_floor {
+            break;
+        }
+        let (x, y) = (i % (sw + 1), i / (sw + 1));
+        if candidates.iter().any(|&(cx, cy)| {
+            cx.abs_diff(x) < COARSE_CANDIDATE_GAP && cy.abs_diff(y) < COARSE_CANDIDATE_GAP
+        }) {
+            continue;
+        }
+        candidates.push((x, y));
+        // A page can hold a dozen claimable rows; beyond this the coarse pass has certainly
+        // covered them and the frame is pathological anyway.
+        if candidates.len() == 4 * COARSE_CANDIDATES {
+            break;
+        }
+    }
+
+    let integ_full = Integral::new(&contrast, rw, rh);
+    let mut matches: Vec<GlyphMatch> = Vec::new();
+    for &(cx, cy) in &candidates {
+        let (cx, cy) = ((cx * 2) as i32, (cy * 2) as i32);
+        let mut fine = (f32::MIN, 0usize, 0usize);
+        for dy in -REFINE_RADIUS..=REFINE_RADIUS {
+            for dx in -REFINE_RADIUS..=REFINE_RADIUS {
+                let (x, y) = (cx + dx, cy + dy);
+                if x < 0 || y < 0 {
+                    continue;
+                }
+                let (x, y) = (x as usize, y as usize);
+                if x + iw > rw || y + ih > rh {
+                    continue;
+                }
+                let s = ncc_at(
+                    &contrast,
+                    rw,
+                    &integ_full,
+                    &tpl.full,
+                    iw,
+                    ih,
+                    tpl.full_norm,
+                    x,
+                    y,
+                );
+                if s > fine.0 {
+                    fine = (s, x, y);
+                }
+            }
+        }
+        if fine.0 < min_score {
+            continue;
+        }
+        matches.push(GlyphMatch {
+            center: LogicalPoint::new(
+                x0 as f32 + fine.1 as f32 + tpl.iw as f32 / 2.0,
+                y0 as f32 + fine.2 as f32 + tpl.ih as f32 / 2.0,
+            ),
+            score: fine.0,
+        });
+    }
+    // Non-maximum suppression over the label's own footprint: a weaker match whose centre lies
+    // inside a stronger match's template window is that same label seen at a partial shift (text
+    // strokes repeat, so shifted windows still correlate), not a second button. `separation` is a
+    // floor for very small templates.
+    matches.sort_unstable_by(|a, b| b.score.total_cmp(&a.score));
+    let (win_x, win_y) = ((iw as f32).max(separation), (ih as f32).max(separation));
+    let mut kept: Vec<GlyphMatch> = Vec::with_capacity(matches.len());
+    for m in matches {
+        if kept.iter().any(|k| {
+            (k.center.x - m.center.x).abs() < win_x && (k.center.y - m.center.y).abs() < win_y
+        }) {
+            continue;
+        }
+        kept.push(m);
+    }
+    kept
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,6 +567,40 @@ mod tests {
         let tpl = GlyphTemplate::from_rgba(&pat, pw, ph).unwrap();
         let frame = noise_frame(fw, fh, 21);
         assert!(find_glyph(&frame, fw as u32, fh as u32, &tpl, whole(fw, fh), 0.6).is_none());
+    }
+
+    #[test]
+    fn all_variant_finds_every_separate_occurrence_and_collapses_close_ones() {
+        let (fw, fh) = (700usize, 260usize);
+        let (pat, pw, ph) = pattern_rgba();
+        let tpl = GlyphTemplate::from_rgba(&pat, pw, ph).unwrap();
+        let mut frame = noise_frame(fw, fh, 31);
+        paste(&mut frame, fw, &pat, pw as usize, ph as usize, 60, 40); // centre (90, 55)
+        paste(&mut frame, fw, &pat, pw as usize, ph as usize, 420, 150); // centre (450, 165)
+        let ms = find_glyph_all(&frame, fw as u32, fh as u32, &tpl, whole(fw, fh), 0.6, 24.0);
+        assert_eq!(ms.len(), 2, "{ms:?}");
+        assert!(ms
+            .iter()
+            .any(|m| (m.center.x - 90.0).abs() <= 1.0 && (m.center.y - 55.0).abs() <= 1.0));
+        assert!(ms
+            .iter()
+            .any(|m| (m.center.x - 450.0).abs() <= 1.0 && (m.center.y - 165.0).abs() <= 1.0));
+        assert!(ms[0].score >= ms[1].score, "best first");
+
+        // One occurrence: exactly one match, even though the coarse pass holds several nearby
+        // peaks; the separation collapse keeps the page's one button from counting twice.
+        let mut single = noise_frame(fw, fh, 31);
+        paste(&mut single, fw, &pat, pw as usize, ph as usize, 60, 40);
+        let ms = find_glyph_all(
+            &single,
+            fw as u32,
+            fh as u32,
+            &tpl,
+            whole(fw, fh),
+            0.6,
+            24.0,
+        );
+        assert_eq!(ms.len(), 1, "{ms:?}");
     }
 
     #[test]

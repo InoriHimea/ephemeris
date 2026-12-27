@@ -28,6 +28,7 @@ const List<_MmTaskMeta> _mmDailyTasks = [
   _MmTaskMeta('stage_sweep', '冒險・主線關卡掃蕩', '掃蕩下一個主線節點（免費次數，不買次數）'),
   _MmTaskMeta('battle_league_free', '試煉・競技場免費挑戰', '選擇底層對手並跳過戰鬥（上限 ≤5 次）'),
   _MmTaskMeta('daily_missions_claim', '任務・每日獎勵一鍵領取', '末段結算本日收菜達成的活躍度獎勵'),
+  _MmTaskMeta('red_dot_explore', '紅點探索・逐入口檢查', '點開亮紅點的入口（含未知入口），有免費「領取/掃蕩」就領，見鑽石價格即關閉'),
 ];
 
 class MementoMoriPage extends StatefulWidget {
