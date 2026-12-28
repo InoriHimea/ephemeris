@@ -36,10 +36,10 @@ use core_vision::{
 use ephemeris_plugin_sdk::{LogicalPoint, LogicalRect, SessionId, LOGICAL_HEIGHT, LOGICAL_WIDTH};
 use game_mementomori::{
     event_signin_claimable_card, guild_page, inspect_mm_frame, is_gold_button_active,
-    is_login_bonus_claim_active, locate_lobby_icon, navigation_zone_permit,
-    point_in_vip_purchase_zone, raid_sweep_button_lit, reward_overlay_shown,
-    scan_for_red_dot_candidates, scene_zone_permit, GuildPage, MmAnchorProfile, MmFrameDiagnostic,
-    MmScreenState, GAME_ID, RED_DOT_EXPLORE_SKIP_KEYS,
+    is_login_bonus_claim_active, locate_lobby_icon, mission_chest_claimable,
+    navigation_zone_permit, point_in_vip_purchase_zone, raid_sweep_button_lit,
+    reward_overlay_shown, scan_for_red_dot_candidates, scene_zone_permit, GuildPage,
+    MmAnchorProfile, MmFrameDiagnostic, MmScreenState, GAME_ID, RED_DOT_EXPLORE_SKIP_KEYS,
 };
 use mm_daily_routine::{
     plan_daily_harvest, MmDailyConfig, MmDailyTaskId, MmTapAction, PLUGIN_ID,
@@ -585,6 +585,10 @@ async fn tap_guarded_point(
 
 /// Waits (up to [`MM_PAGE_WAIT_MS`]) until `first`, or a newer capture, shows `expected`. Returns
 /// whether it did, plus the latest frame so the caller keeps it as its reference.
+///
+/// A reward or battle-result overlay (「獲得道具」, the raid sweep's `WIN` / 「點擊畫面關閉」) ends
+/// the wait early with `false`: it never goes away by itself, so the caller closes it and waits
+/// again instead of burning the whole timeout on it.
 async fn wait_for_guild_page(
     driver: &dyn DeviceDriver,
     expected: GuildPage,
@@ -596,6 +600,9 @@ async fn wait_for_guild_page(
     loop {
         if guild_page(&frame.data, frame.width, frame.height) == Some(expected) {
             return Ok((true, frame));
+        }
+        if reward_overlay_shown(&frame.data, frame.width, frame.height) {
+            return Ok((false, frame));
         }
         if cancel_rx.is_some_and(|rx| *rx.borrow()) {
             anyhow::bail!("等待公會頁面時收到急停信號");
@@ -1386,6 +1393,20 @@ async fn return_to_lobby_verified(
 /// have had no visible effect. Page transitions measured on a real device change ~60% of the frame;
 /// the lobby's idle animation alone stays far below this.
 const MM_TAP_EFFECT_MIN_DIFF: f32 = 0.015;
+/// Taps whose only legitimate effect is opening a dialog. The page behind them keeps animating:
+/// rc.65's tap on the spent time-cave hourglass changed 3.4% of the frame (12-22: 1.3%), passed the
+/// generic threshold, and the skip confirmation plus three dismissals were then sent at a page with
+/// no dialog. The real skip dialog changed 94% and 80% of the frame (12-23 logs).
+const MM_DIALOG_OPEN_MIN_DIFF: f32 = 0.08;
+
+/// The changed-pixel ratio from which a tap on `anchor_key` counts as having had an effect.
+fn tap_effect_min_diff(anchor_key: &str) -> f32 {
+    if anchor_key == "cave_skip" {
+        MM_DIALOG_OPEN_MIN_DIFF
+    } else {
+        MM_TAP_EFFECT_MIN_DIFF
+    }
+}
 /// Consecutive failed stages after which a live run is aborted (`MM-02`). A single failed stage is
 /// isolated: its remaining taps are skipped (they would be blind), the game is brought back to the
 /// lobby, and the next stage runs.
@@ -1409,6 +1430,9 @@ const MM_BUTTON_POLL_MS: u64 = if cfg!(test) { 20 } else { 1_000 };
 /// How long a guild step waits for its page: a tap sent while the game still shows its blank
 /// `Loading` page is swallowed (both live runs that lost the raid entry settled on it).
 const MM_PAGE_WAIT_MS: u64 = if cfg!(test) { 120 } else { 12_000 };
+/// How many reward / battle-result overlays a guild page wait closes before it gives up: one per
+/// sweep result is expected, a second covers a 「獲得道具」 stacked on the result page.
+const MM_GUILD_OVERLAY_RETRIES: usize = 2;
 /// Evidence screenshots of "button not found" skips saved per run.
 const MM_MAX_SKIP_EVIDENCE: usize = 8;
 /// Whole-frame changed-pixel ratio between two consecutive polls below which the page is "stable".
@@ -2070,7 +2094,7 @@ async fn tap_and_verify(
                 action.label_zh_tw
             ),
         );
-        if change >= MM_TAP_EFFECT_MIN_DIFF {
+        if change >= tap_effect_min_diff(&action.anchor_key) {
             return Ok((TapVerdict::Effect, after, taps));
         }
         if action.tolerate_no_change {
@@ -2792,6 +2816,9 @@ where
         // The claim just before was skipped (dim), so the reward popup that would follow it does
         // not exist: its dismiss tap would land on the open page for no reason.
         let mut skip_next_dismiss = false;
+        // A confirmation step was skipped because its dialog never opened: every dismissal that
+        // directly follows it is skipped too, up to the next non-dismiss step.
+        let mut skip_dismiss_run = false;
         // Whether the step before this one really changed the screen (see
         // `needs_previous_effect`). A stage starts with a nav tap, so it begins as true.
         let mut prev_step_took_effect = true;
@@ -2829,6 +2856,20 @@ where
                     ),
                 );
                 stage_notes.push(format!("{}[確認視窗未出現，已跳過]", action.label_zh_tw));
+                // Nothing was confirmed, so none of the result / reward popups the plan dismisses
+                // after it will appear (rc.65: three dismissals at the time-cave map).
+                skip_dismiss_run = true;
+                if action.anchor_key == "cave_skip_confirm" && skip_evidence < MM_MAX_SKIP_EVIDENCE
+                {
+                    // The cave page without a skip dialog: evidence for an hourglass template.
+                    if let Some(current) = tap_ref_norm.as_ref() {
+                        skip_evidence += 1;
+                        let path = debug_dir.join(format!("mm_skip_{ts}_s{idx}_cave_skip.png"));
+                        if encode_rgba_to_png(current, &path).is_ok() {
+                            stage_notes.push(format!("時空洞窟頁截圖：{}", path.display()));
+                        }
+                    }
+                }
                 continue;
             }
             prev_step_took_effect = false;
@@ -2837,12 +2878,16 @@ where
                 action.anchor_key.as_str(),
                 "reward_dismiss_tap" | "popup_outside_tap"
             ) {
+                if skip_dismiss_run {
+                    continue;
+                }
                 if skip_next_dismiss {
                     skip_next_dismiss = false;
                     continue;
                 }
             } else {
                 skip_next_dismiss = false;
+                skip_dismiss_run = false;
             }
 
             // A 「獲得道具」 overlay left by the previous step swallows the next tap (rc.63: it read
@@ -2880,6 +2925,34 @@ where
                     }
                     None => capture_norm_frame(driver).await?,
                 });
+            }
+
+            // Mission activity chests (rc.65 item 8): every chest used to be tapped and its popup
+            // dismissed whatever its state. Only a chest that carries its claim badge (reached
+            // and unopened) is tapped; an unreached or already opened one is skipped together
+            // with the dismiss that would follow it.
+            if action.anchor_key.starts_with("missions_chest_") {
+                if let (Some(current), Some(rect)) = (
+                    tap_ref_norm.as_ref(),
+                    profile.anchors.get(&action.anchor_key),
+                ) {
+                    if !mission_chest_claimable(&current.data, current.width, current.height, *rect)
+                    {
+                        log_info(
+                            "mementomori",
+                            format!(
+                                "「{}」（`{}`）沒有可領取標記（未達成或已開啟），跳過",
+                                action.label_zh_tw, action.anchor_key
+                            ),
+                        );
+                        stage_notes.push(format!(
+                            "{}[`{}` 未達成或已開啟，已跳過]",
+                            action.label_zh_tw, action.anchor_key
+                        ));
+                        skip_next_dismiss = true;
+                        continue;
+                    }
+                }
             }
 
             // The event sign-in stage runs the same 「領取」 → 「可領取」 → X block as the start
@@ -3027,8 +3100,47 @@ where
                     _ => None,
                 };
                 if let (Some(expected), Some(current)) = (expected, tap_ref_norm.clone()) {
-                    let (reached, frame) =
+                    let (mut reached, mut frame) =
                         wait_for_guild_page(driver, expected, current, cancel_rx).await?;
+                    // rc.65: the first sweep's `WIN` / 戰利品 result page (「點擊畫面關閉」) was
+                    // still up when the second sweep waited for the raid page, so the gate timed
+                    // out and the stage ended after one attempt. Close the overlay on its blank
+                    // caption and wait again; the greyed `掃蕩` check then decides whether an
+                    // attempt is left.
+                    let mut overlay_retries = 0;
+                    while !reached
+                        && overlay_retries < MM_GUILD_OVERLAY_RETRIES
+                        && reward_overlay_shown(&frame.data, frame.width, frame.height)
+                    {
+                        overlay_retries += 1;
+                        log_info(
+                            "mementomori",
+                            format!(
+                                "「{}」之前停在戰鬥結算/獲得道具畫面，點「點擊畫面關閉」後再等待公會頁面",
+                                action.label_zh_tw
+                            ),
+                        );
+                        let dismissed = tap_guarded_anchor(
+                            driver,
+                            &profile,
+                            "reward_dismiss_tap",
+                            "關閉戰鬥結算（點擊畫面關閉）",
+                            cfg.jitter_radius_px,
+                            cfg.step_delay_ms,
+                            &mut tap_seq,
+                            &mut total_executed_taps,
+                        )
+                        .await?;
+                        let after = match dismissed {
+                            Some(settled) => {
+                                stage_executed += 1;
+                                settled
+                            }
+                            None => capture_norm_frame(driver).await?,
+                        };
+                        (reached, frame) =
+                            wait_for_guild_page(driver, expected, after, cancel_rx).await?;
+                    }
                     tap_ref_norm = Some(frame);
                     if !reached {
                         let reason = format!(

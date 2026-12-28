@@ -473,6 +473,12 @@ pub const ANCHOR_CATALOG: &[MmAnchorMeta] = &[
         scan_red_dot: false,
     },
     MmAnchorMeta {
+        key: "missions_chest_5",
+        label_zh_tw: "任務・活躍度寶箱 100",
+        group: "lobby",
+        scan_red_dot: false,
+    },
+    MmAnchorMeta {
         key: "missions_tab_weekly",
         label_zh_tw: "任務・「每週」頁簽",
         group: "lobby",
@@ -862,6 +868,13 @@ impl MmAnchorProfile {
             "missions_chest_4".into(),
             LogicalRect::new(536.0, 820.0, 80.0, 72.0),
         );
+        // The fifth chest (100 points) sits one ~103 px step further right (body centroid x 679
+        // on both saved mission frames); it was missing, so a chest reached only at 100 after
+        // 20–80 were opened was never claimed.
+        anchors.insert(
+            "missions_chest_5".into(),
+            LogicalRect::new(638.0, 820.0, 80.0, 72.0),
+        );
         anchors.insert(
             "missions_tab_weekly".into(),
             LogicalRect::new(860.0, 135.0, 200.0, 64.0),
@@ -1093,6 +1106,9 @@ pub fn mm_scene_template(
         ),
         // The title of the 「獲得道具」 reward overlay: 1.00 on the real frame, 0.22 elsewhere.
         "reward_title" => (include_bytes!("../assets/mm_scene/reward_title.png"), 0.60),
+        // 「點擊畫面關閉」 under a battle result (guild raid sweep `WIN` / 戰利品 page): 1.00 on the
+        // real frame, at most 0.45 on the 130 other harvest frames (plain ZNCC, rc.65 evidence).
+        "tap_to_close" => (include_bytes!("../assets/mm_scene/tap_to_close.png"), 0.70),
         // The 「可領取」 tag on an event sign-in card: 0.96-1.00 on real frames, 0.39 elsewhere.
         "signin_claimable" => (
             include_bytes!("../assets/mm_scene/signin_claimable.png"),
@@ -1130,8 +1146,10 @@ pub fn mm_scene_template(
     find_glyph(rgba, width, height, &template, search, min_score)
 }
 
-/// Whether the 「獲得道具」 reward overlay covers the screen. It only dims the page behind it, so
-/// the brightness rules read it as a navigable screen while every tap just dismisses the overlay.
+/// Whether a tap-anywhere overlay covers the screen: the 「獲得道具」 reward overlay, or a battle
+/// result page captioned 「點擊畫面關閉」 (rc.65: a guild raid sweep shows `WIN` / 戰利品 after its
+/// reward popup). Both only dim or replace the page behind them, so the brightness rules read them
+/// as navigable screens while every tap just dismisses the overlay.
 pub fn reward_overlay_shown(rgba: &[u8], width: u32, height: u32) -> bool {
     mm_scene_template(
         rgba,
@@ -1141,6 +1159,14 @@ pub fn reward_overlay_shown(rgba: &[u8], width: u32, height: u32) -> bool {
         LogicalRect::new(760.0, 180.0, 400.0, 120.0),
     )
     .is_some()
+        || mm_scene_template(
+            rgba,
+            width,
+            height,
+            "tap_to_close",
+            LogicalRect::new(740.0, 900.0, 440.0, 150.0),
+        )
+        .is_some()
 }
 
 /// Where to tap to select an event sign-in card still tagged 「可領取」. The popup claims only the
@@ -1318,6 +1344,39 @@ pub fn guild_page(rgba: &[u8], width: u32, height: u32) -> Option<GuildPage> {
 pub fn raid_sweep_button_lit(rgba: &[u8], width: u32, height: u32, center: LogicalPoint) -> bool {
     let rect = LogicalRect::new(center.x - 110.0, center.y - 33.0, 220.0, 66.0);
     sample_region_color_stats(rgba, width, height, rect).mean_luma >= 120.0
+}
+
+/// Whether the mission activity chest at `chest` (its anchor rect) can be claimed now.
+///
+/// A reached, unopened chest carries an orange-red badge at its top-right corner (measured
+/// RGB ≈ (235,64,26), ~490 px at 1080p, centred at `chest.x + 71, chest.y + 14`). A chest that
+/// is not reached yet (grey bar, closed lid) or already opened (lid open) has no badge, and the
+/// pink chest body (≈ (229,160,118)) fails the colour test, so tapping only badged chests stops
+/// the 「確認獎勵」 popups that a blind tap on every chest opened (rc.65 item 8).
+pub fn mission_chest_claimable(rgba: &[u8], width: u32, height: u32, chest: LogicalRect) -> bool {
+    let (fw, fh) = (width as usize, height as usize);
+    if fw == 0 || fh == 0 || rgba.len() < fw * fh * 4 {
+        return false;
+    }
+    let sx = width as f32 / LOGICAL_WIDTH;
+    let sy = height as f32 / LOGICAL_HEIGHT;
+    let window = LogicalRect::new(chest.x + 40.0, chest.y - 15.0, 62.0, 65.0);
+    let x0 = ((window.x * sx).max(0.0) as usize).min(fw);
+    let y0 = ((window.y * sy).max(0.0) as usize).min(fh);
+    let x1 = (((window.x + window.width) * sx).ceil().max(0.0) as usize).min(fw);
+    let y1 = (((window.y + window.height) * sy).ceil().max(0.0) as usize).min(fh);
+    let mut badge = 0usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = (y * fw + x) * 4;
+            let (r, g, b) = (rgba[i], rgba[i + 1], rgba[i + 2]);
+            if r >= 220 && (40..=140).contains(&g) && b <= 90 && r - g >= 110 {
+                badge += 1;
+            }
+        }
+    }
+    // A quarter of the measured badge footprint, scaled with the frame area.
+    badge as f32 >= 120.0 * sx * sy
 }
 
 /// Zone permits that hold only while the frame proves which page is showing. The raid 掃蕩 button
@@ -2208,6 +2267,69 @@ mod tests {
         assert_eq!(guild_page(&hub, 1920, 1080), Some(GuildPage::Hub));
         assert_eq!(guild_page(&raid, 1920, 1080), Some(GuildPage::Raid));
         assert_eq!(guild_page(&blank, 1920, 1080), None);
+    }
+
+    #[test]
+    fn the_raid_battle_result_page_reads_as_a_reward_overlay() {
+        // rc.65: the `WIN` / 戰利品 page after a raid sweep (bottom caption 「點擊畫面關閉」, cropped
+        // from the real frame at (700,860)) was not recognised, so the next sweep's page wait timed
+        // out. It must read as an overlay the runner closes; the bare raid page must not.
+        let result = guild_frame(&[
+            (
+                include_bytes!("../assets/mm_scene/guild_raid_title.png"),
+                132,
+                12,
+            ),
+            (
+                include_bytes!("../tests/fixtures/guild_raid/battle_result_caption.png"),
+                700,
+                860,
+            ),
+        ]);
+        assert!(reward_overlay_shown(&result, 1920, 1080));
+        let raid = guild_frame(&[
+            (
+                include_bytes!("../assets/mm_scene/guild_raid_title.png"),
+                132,
+                12,
+            ),
+            (
+                include_bytes!("../tests/fixtures/guild_raid/sweep_lit.png"),
+                1258,
+                856,
+            ),
+        ]);
+        assert!(!reward_overlay_shown(&raid, 1920, 1080));
+        assert!(!reward_overlay_shown(&guild_frame(&[]), 1920, 1080));
+    }
+
+    #[test]
+    fn only_badged_mission_chests_are_claimable() {
+        // A real mission frame's chest row (cropped at (180,780)): 20/40/60 reached with their
+        // claim badge, 80 and 100 not reached yet.
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        let frame = guild_frame(&[(
+            include_bytes!("../tests/fixtures/missions/chest_row_three_claimable.png"),
+            180,
+            780,
+        )]);
+        let mut chests: Vec<LogicalRect> = profile
+            .anchors
+            .iter()
+            .filter(|(k, _)| k.starts_with("missions_chest_"))
+            .map(|(_, r)| *r)
+            .collect();
+        chests.sort_by(|a, b| a.x.total_cmp(&b.x));
+        assert_eq!(chests.len(), 5);
+        let claimable: Vec<bool> = chests
+            .iter()
+            .map(|r| mission_chest_claimable(&frame, 1920, 1080, *r))
+            .collect();
+        assert_eq!(claimable, [true, true, true, false, false]);
+        // The bare backdrop has no badge anywhere.
+        assert!(!chests
+            .iter()
+            .any(|r| mission_chest_claimable(&guild_frame(&[]), 1920, 1080, *r)));
     }
 
     #[test]

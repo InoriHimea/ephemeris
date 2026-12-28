@@ -255,6 +255,7 @@ fn anchor_tolerates_no_change(anchor_key: &str) -> bool {
             | "missions_chest_2"
             | "missions_chest_3"
             | "missions_chest_4"
+            | "missions_chest_5"
     ) || anchor_key.starts_with("nav_")
 }
 
@@ -1236,13 +1237,15 @@ pub fn plan_daily_harvest(
                             false,
                         )?;
                     }
-                    // One tap on a claimable chest claims all reached chests; the others only
-                    // open a read-only 「確認獎勵」 popup, so all four are tried and dismissed.
+                    // One tap on a claimable chest claims all reached chests. The runner taps a
+                    // chest only while it carries its claim badge (reached and unopened) and then
+                    // skips its dismiss; unreached or opened chests are left alone (rc.65 item 8).
                     for chest in [
                         "missions_chest_1",
                         "missions_chest_2",
                         "missions_chest_3",
                         "missions_chest_4",
+                        "missions_chest_5",
                     ] {
                         push_action(
                             &mut actions,
@@ -1802,7 +1805,7 @@ mod tests {
             .iter()
             .filter(|k| k.starts_with("missions_chest_"))
             .count();
-        assert_eq!(chests, 8, "{keys:?}");
+        assert_eq!(chests, 10, "{keys:?}");
         // The weekly tab is opened after the daily rows and chests, before the weekly ones.
         let tab = keys
             .iter()
@@ -1881,6 +1884,7 @@ mod tests {
                     | "missions_chest_2"
                     | "missions_chest_3"
                     | "missions_chest_4"
+                    | "missions_chest_5"
             ) || a.anchor_key.starts_with("nav_");
             assert_eq!(a.tolerate_no_change, expect_tolerant, "{}", a.anchor_key);
         }
