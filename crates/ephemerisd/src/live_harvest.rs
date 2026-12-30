@@ -13,7 +13,7 @@ use core_hal::{
 };
 use core_ipc::RpcNotification;
 use ephemeris_plugin_sdk::LogicalPoint;
-use game_mementomori::{inspect_mm_frame, MmAnchorProfile};
+use game_mementomori::{inspect_mm_frame_with_lobby_labels, MmAnchorProfile};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -159,7 +159,7 @@ fn render_payload(
 ) -> Option<Value> {
     let calibration = ViewportCalibrator::calibrate_frame(raw).ok()?;
     let norm = ViewportCalibrator::normalize_frame_to_1080p(raw, &calibration.transform).ok()?;
-    let mut diag = inspect_mm_frame(&norm.data, norm.width, norm.height, profile);
+    let mut diag = inspect_mm_frame_with_lobby_labels(&norm.data, norm.width, norm.height, profile);
     diag.retain_current_screen(profile);
     std::fs::create_dir_all(path.parent()?).ok()?;
     encode_rgba_to_png(&norm, path).ok()?;

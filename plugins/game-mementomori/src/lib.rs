@@ -9,8 +9,8 @@
 //! - Language-agnostic red-dot telemetry (`inspect_mm_frame`) and screen navigation graph.
 
 use core_vision::{
-    detect_red_dot_in_rect, find_glyph, is_button_enabled, sample_region_color_stats, GlyphMatch,
-    GlyphTemplate, RedDotDetection,
+    detect_red_dot_in_rect, find_glyph, find_glyph_all, is_button_enabled,
+    sample_region_color_stats, GlyphMatch, GlyphTemplate, RedDotDetection,
 };
 use ephemeris_plugin_sdk::{
     ApprovedStep, EphemerisPlugin, ExecutionPlan, HostGuardedContext, HostReadContext,
@@ -18,6 +18,7 @@ use ephemeris_plugin_sdk::{
     PluginRuntimeConfig, RoiOverlayBox, StepOutcome, LOGICAL_HEIGHT, LOGICAL_WIDTH,
 };
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 pub const GAME_ID: &str = "game-mementomori";
@@ -1088,6 +1089,12 @@ pub fn mm_scene_template(
     key: &str,
     search: LogicalRect,
 ) -> Option<GlyphMatch> {
+    let (template, min_score) = scene_template(key)?;
+    find_glyph(rgba, width, height, &template, search, min_score)
+}
+
+/// The decoded template of scene label `key` and the score a match must reach.
+fn scene_template(key: &str) -> Option<(GlyphTemplate, f32)> {
     let (bytes, min_score): (&[u8], f32) = match key {
         "packs_title" => (include_bytes!("../assets/mm_scene/packs_title.png"), 0.70),
         "vip_entry" => (include_bytes!("../assets/mm_scene/vip_entry.png"), 0.70),
@@ -1124,6 +1131,19 @@ pub fn mm_scene_template(
             include_bytes!("../assets/mm_scene/lobby_world_reward_label.png"),
             0.65,
         ),
+        // 「精選組合」 under the paid-packs entry: 0.91-1.00 on the 47 lobby frames in mm_debug (three
+        // layouts, 2026-12), at most 0.35 on the other 89 harvest frames.
+        "lobby_packs_label" => (
+            include_bytes!("../assets/mm_scene/lobby_packs_label.png"),
+            0.70,
+        ),
+        // 「簽到獎勵」 under the monthly sign-in icon: 0.96-1.00 on those lobby frames, at most 0.62
+        // elsewhere. The second line of 「活動 / 簽到獎勵」 scores 0.96-0.99 as well, so
+        // `monthly_signin_label` drops matches inside that label.
+        "lobby_monthly_label" => (
+            include_bytes!("../assets/mm_scene/lobby_monthly_label.png"),
+            0.80,
+        ),
         _ => return None,
     };
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
@@ -1143,7 +1163,7 @@ pub fn mm_scene_template(
         _ => return None,
     };
     let template = GlyphTemplate::from_rgba(&pixels, info.width, info.height)?;
-    find_glyph(rgba, width, height, &template, search, min_score)
+    Some((template, min_score))
 }
 
 /// Whether a tap-anywhere overlay covers the screen: the 「獲得道具」 reward overlay, or a battle
@@ -1183,28 +1203,209 @@ pub fn event_signin_claimable_card(rgba: &[u8], width: u32, height: u32) -> Opti
     .map(|m| LogicalPoint::new(m.center.x - 22.0, m.center.y + 50.0))
 }
 
-/// The lobby icon behind `anchor_key`, located by its label. Events add and remove icons in the
-/// left column, so a fixed rect lands on whatever took the slot that day.
+/// Where the lobby's left-column labels are searched. It reaches below the fourth row: in the
+/// layout before rc.65 「活動 / 簽到獎勵」 is centred at y 722, so its label ends near y 760.
+const LOBBY_LABEL_SEARCH: LogicalRect = LogicalRect::new(0.0, 150.0, 620.0, 620.0);
+
+/// Half the size of the two-line 「活動 / 簽到獎勵」 label (126x74).
+const EVENT_LABEL_HALF: (f32, f32) = (63.0, 37.0);
+
+/// Lobby anchors whose icon is found by its label. Events add and remove icons in the left
+/// column, so on a lobby frame the label decides where these icons are, not the profile rect.
+pub const LOBBY_LABEL_ANCHORS: &[&str] = &[
+    "lobby_packs_entry",
+    "lobby_monthly_signin",
+    "lobby_event_signin",
+    "lobby_world_reward",
+];
+
+/// A lobby icon located by its label.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LobbyIcon {
+    /// Where to tap: the icon above the label.
+    pub tap: LogicalPoint,
+    /// The icon with its label. The red dot sits at its top right (rc.65: about 55 px right of
+    /// and 85 px above the label centre).
+    pub rect: LogicalRect,
+}
+
+impl LobbyIcon {
+    /// The icon whose label is centred at `label`. Labels of one row share their centre line
+    /// whether they have one line or two, and the icons stand 135 px wide above them.
+    fn above_label(anchor_key: &str, label: LogicalPoint) -> Self {
+        let height = if anchor_key == "lobby_event_signin" {
+            145.0
+        } else {
+            135.0
+        };
+        Self {
+            tap: LogicalPoint::new(label.x, label.y - 50.0),
+            rect: LogicalRect::new(label.x - 62.0, label.y - 106.0, 135.0, height),
+        }
+    }
+}
+
+/// The 「簽到獎勵」 label of the monthly sign-in icon. `event` is the 「活動 / 簽到獎勵」 label when
+/// the frame shows one: its second line reads the same, so a match inside it is not this icon.
+fn monthly_signin_label(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    event: Option<GlyphMatch>,
+) -> Option<GlyphMatch> {
+    let (template, min_score) = scene_template("lobby_monthly_label")?;
+    find_glyph_all(
+        rgba,
+        width,
+        height,
+        &template,
+        LOBBY_LABEL_SEARCH,
+        min_score,
+        0.0,
+    )
+    .into_iter()
+    .find(|m| {
+        !event.is_some_and(|e| {
+            (m.center.x - e.center.x).abs() <= EVENT_LABEL_HALF.0
+                && (m.center.y - e.center.y).abs() <= EVENT_LABEL_HALF.1
+        })
+    })
+}
+
+fn lobby_event_label(rgba: &[u8], width: u32, height: u32) -> Option<GlyphMatch> {
+    mm_scene_template(
+        rgba,
+        width,
+        height,
+        "lobby_event_signin_label",
+        LOBBY_LABEL_SEARCH,
+    )
+}
+
+/// The lobby icon behind `anchor_key` (one of [`LOBBY_LABEL_ANCHORS`]), located by its label.
+pub fn locate_lobby_icon_at(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    anchor_key: &str,
+) -> Option<LobbyIcon> {
+    let label = match anchor_key {
+        "lobby_packs_entry" => {
+            mm_scene_template(rgba, width, height, "lobby_packs_label", LOBBY_LABEL_SEARCH)
+        }
+        "lobby_monthly_signin" => {
+            monthly_signin_label(rgba, width, height, lobby_event_label(rgba, width, height))
+        }
+        "lobby_event_signin" => lobby_event_label(rgba, width, height),
+        "lobby_world_reward" => mm_scene_template(
+            rgba,
+            width,
+            height,
+            "lobby_world_reward_label",
+            LOBBY_LABEL_SEARCH,
+        ),
+        _ => None,
+    }?;
+    Some(LobbyIcon::above_label(anchor_key, label.center))
+}
+
+/// Where to tap the lobby icon behind `anchor_key`, located by its label. Events add and remove
+/// icons in the left column, so a fixed rect lands on whatever took the slot that day.
 pub fn locate_lobby_icon(
     rgba: &[u8],
     width: u32,
     height: u32,
     anchor_key: &str,
 ) -> Option<LogicalPoint> {
-    let template = match anchor_key {
-        "lobby_event_signin" => "lobby_event_signin_label",
-        "lobby_world_reward" => "lobby_world_reward_label",
-        _ => return None,
-    };
-    mm_scene_template(
-        rgba,
-        width,
-        height,
-        template,
-        LogicalRect::new(0.0, 150.0, 620.0, 570.0),
-    )
-    // The label runs under the icon; tap the icon.
-    .map(|m| LogicalPoint::new(m.center.x, m.center.y - 50.0))
+    locate_lobby_icon_at(rgba, width, height, anchor_key).map(|icon| icon.tap)
+}
+
+/// Every [`LOBBY_LABEL_ANCHORS`] icon whose label this frame shows.
+pub fn locate_lobby_icons(rgba: &[u8], width: u32, height: u32) -> Vec<(&'static str, LobbyIcon)> {
+    let event = lobby_event_label(rgba, width, height);
+    let labels = [
+        (
+            "lobby_packs_entry",
+            mm_scene_template(rgba, width, height, "lobby_packs_label", LOBBY_LABEL_SEARCH),
+        ),
+        (
+            "lobby_monthly_signin",
+            monthly_signin_label(rgba, width, height, event),
+        ),
+        ("lobby_event_signin", event),
+        (
+            "lobby_world_reward",
+            mm_scene_template(
+                rgba,
+                width,
+                height,
+                "lobby_world_reward_label",
+                LOBBY_LABEL_SEARCH,
+            ),
+        ),
+    ];
+    labels
+        .into_iter()
+        .filter_map(|(key, label)| label.map(|m| (key, LobbyIcon::above_label(key, m.center))))
+        .collect()
+}
+
+/// `profile` with its [`LOBBY_LABEL_ANCHORS`] moved to the icons whose labels `located` lists.
+/// With `drop_missing`, an anchor whose label is absent is removed as well, so its stale slot is
+/// neither drawn nor probed for a red dot. A frame on which no label was found keeps the profile
+/// as it is: that is not a lobby whose layout was read (a transition, or a synthetic frame).
+fn relocate_lobby_profile<'p>(
+    profile: &'p MmAnchorProfile,
+    located: &[(&'static str, LobbyIcon)],
+    drop_missing: bool,
+) -> Cow<'p, MmAnchorProfile> {
+    if located.is_empty() {
+        return Cow::Borrowed(profile);
+    }
+    let mut moved = profile.clone();
+    for key in LOBBY_LABEL_ANCHORS {
+        match located.iter().find(|(k, _)| k == key) {
+            Some((_, icon)) => {
+                moved.anchors.insert((*key).to_owned(), icon.rect);
+            }
+            None if drop_missing => {
+                moved.anchors.remove(*key);
+            }
+            None => {}
+        }
+    }
+    Cow::Owned(moved)
+}
+
+/// `profile` with the lobby icons moved to where this frame's labels put them; icons whose label
+/// the frame does not show are dropped (see [`relocate_lobby_profile`]). Use it on a lobby frame
+/// only: other pages have no labels and keep the profile as it is.
+pub fn relocate_lobby_anchors<'p>(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    profile: &'p MmAnchorProfile,
+) -> Cow<'p, MmAnchorProfile> {
+    relocate_lobby_profile(profile, &locate_lobby_icons(rgba, width, height), true)
+}
+
+/// The rect of anchor `key` on this frame: for a [`LOBBY_LABEL_ANCHORS`] icon, where its label
+/// puts it (`None` when the frame shows other lobby labels but not this one); otherwise, and on a
+/// frame without lobby labels, the profile rect.
+pub fn anchor_rect_on_frame(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    profile: &MmAnchorProfile,
+    key: &str,
+) -> Option<LogicalRect> {
+    if !LOBBY_LABEL_ANCHORS.contains(&key) {
+        return profile.anchors.get(key).copied();
+    }
+    relocate_lobby_anchors(rgba, width, height, profile)
+        .anchors
+        .get(key)
+        .copied()
 }
 
 /// One red-dot candidate found by [`scan_for_red_dot_candidates`]: the badge's centroid plus the
@@ -1234,7 +1435,8 @@ pub const RED_DOT_EXPLORE_SKIP_KEYS: &[&str] = &[
 /// the top-right utility column; hubs are entered through the bottom bar, whose own badges are
 /// covered by dedicated stages or scanned per page later.
 const RED_DOT_SCAN_AREAS: &[LogicalRect] = &[
-    // Lobby left icon column (same window `locate_lobby_icon` searches).
+    // Lobby left icon column. Badges sit at the icons' top right (fourth row: y 637), above the
+    // labels `LOBBY_LABEL_SEARCH` reaches down to.
     LogicalRect::new(0.0, 150.0, 620.0, 570.0),
     // Lobby top-right utility column (任務 / 好友 / 禮物箱 live here when not in the left grid).
     LogicalRect::new(1350.0, 700.0, 570.0, 220.0),
@@ -1256,6 +1458,10 @@ pub fn scan_for_red_dot_candidates(
     if rgba.len() < expected_len {
         return Vec::new();
     }
+    // Classify against the icons where this frame's labels put them. An icon whose label is not
+    // found keeps its profile slot here: a badge there stays a known (skipped) entry rather than
+    // an unknown one to explore.
+    let profile = relocate_lobby_profile(profile, &locate_lobby_icons(rgba, width, height), false);
     // Tiles overlap by half: a badge (about 20px) that straddles a tile edge is still wholly
     // inside some tile, so its red-pixel ratio is not split below the detector's floor.
     let tile = 90.0f32;
@@ -1273,13 +1479,19 @@ pub fn scan_for_red_dot_candidates(
                         dot.peak_x.unwrap_or(x + tile / 2.0),
                         dot.peak_y.unwrap_or(y + tile / 2.0),
                     );
-                    let anchor_key = ANCHOR_CATALOG.iter().find_map(|meta| {
-                        profile
-                            .anchors
-                            .get(meta.key)
-                            .filter(|r| r.contains(LogicalPoint::new(cx, cy)))
-                            .map(|_| meta.key)
-                    });
+                    // Only the lobby's own anchors: the catalog also holds every other page's
+                    // controls, and the first of those covering the spot (the shop's diamond tab
+                    // spans the fourth row) would name a lobby icon after a button not on screen.
+                    let anchor_key = ANCHOR_CATALOG
+                        .iter()
+                        .filter(|meta| anchor_visible_on_screen(meta.key, MmScreenState::Lobby))
+                        .find_map(|meta| {
+                            profile
+                                .anchors
+                                .get(meta.key)
+                                .filter(|r| r.contains(LogicalPoint::new(cx, cy)))
+                                .map(|_| meta.key)
+                        });
                     hits.push(RedDotCandidate {
                         point: LogicalPoint::new(cx, cy),
                         anchor_key,
@@ -1893,11 +2105,37 @@ fn is_event_signin_popup(rgba: &[u8], width: u32, height: u32) -> bool {
 /// Performs read-only visual inspection on a canonical `1920x1080` (or proportional 16:9) RGBA frame:
 /// detects bottom navigation bar presence, modal dimming, warm-glow active hub & sub-screen state,
 /// red notification badges across all anchors, and produces colored debug overlays.
+///
+/// The lobby icons the events move ([`LOBBY_LABEL_ANCHORS`]) are probed at their profile slots;
+/// use [`inspect_mm_frame_with_lobby_labels`] where those icons are read or shown.
 pub fn inspect_mm_frame(
     rgba: &[u8],
     width: u32,
     height: u32,
     profile: &MmAnchorProfile,
+) -> MmFrameDiagnostic {
+    inspect_mm_frame_impl(rgba, width, height, profile, false)
+}
+
+/// [`inspect_mm_frame`] that, on a lobby frame, probes and draws the lobby icons the events move
+/// where their labels are ([`relocate_lobby_anchors`]); an icon the lobby does not show today
+/// gets no box and no red dot. It costs five label searches per lobby frame, so it belongs where
+/// those icons matter (overlay previews, the packs-entry badge), not in every settle loop.
+pub fn inspect_mm_frame_with_lobby_labels(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    profile: &MmAnchorProfile,
+) -> MmFrameDiagnostic {
+    inspect_mm_frame_impl(rgba, width, height, profile, true)
+}
+
+fn inspect_mm_frame_impl(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    profile: &MmAnchorProfile,
+    read_lobby_labels: bool,
 ) -> MmFrameDiagnostic {
     // Check bottom navigation strip (x 80..1840, y 975..1075) texture & visibility
     let nav_strip = sample_region_color_stats(
@@ -2091,6 +2329,14 @@ pub fn inspect_mm_frame(
         }
         _ => MmScreenState::Unknown,
     };
+
+    // On the lobby, the icons the events move around are probed and drawn where their labels are.
+    let profile = if read_lobby_labels && screen_state == MmScreenState::Lobby {
+        relocate_lobby_anchors(rgba, width, height, profile)
+    } else {
+        Cow::Borrowed(profile)
+    };
+    let profile = profile.as_ref();
 
     let mut anchor_probes = Vec::new();
     let mut active_red_dot_keys = Vec::new();
@@ -2442,6 +2688,143 @@ mod tests {
                 "{other}"
             );
         }
+        // The event label's second line reads 「簽到獎勵」 too; it is not the monthly icon.
+        let event_only = guild_frame(&[(
+            include_bytes!("../assets/mm_scene/lobby_event_signin_label.png"),
+            336,
+            244,
+        )]);
+        assert_eq!(
+            locate_lobby_icon(&event_only, 1920, 1080, "lobby_monthly_signin"),
+            None
+        );
+    }
+
+    const RC65_LOBBY_LEFT: &[u8] = include_bytes!("../tests/fixtures/lobby/rc65_left_column.png");
+    const PRE_RC65_LOBBY_LOWER: &[u8] =
+        include_bytes!("../tests/fixtures/lobby/pre_rc65_left_column_lower.png");
+
+    fn assert_near(p: LogicalPoint, x: f32, y: f32, what: &str) {
+        assert!(
+            (p.x - x).abs() <= 3.0 && (p.y - y).abs() <= 3.0,
+            "{what}: {p:?}, expected ({x}, {y})"
+        );
+    }
+
+    #[test]
+    fn rc65_lobby_icons_are_found_by_their_labels() {
+        // rc.65 (x 130..480, y 160..480 of the lobby): 活動簽到獎勵 had taken 世界獎勵's slot,
+        // 世界獎勵 was gone, and 簽到獎勵 sat below 精選組合.
+        let frame = guild_frame(&[(RC65_LOBBY_LEFT, 130, 160)]);
+        let at = |key| locate_lobby_icon_at(&frame, 1920, 1080, key);
+        let packs = at("lobby_packs_entry").expect("packs");
+        assert_near(packs.tap, 202.0, 231.0, "packs");
+        assert_near(
+            LogicalPoint::new(packs.rect.x, packs.rect.y),
+            140.0,
+            175.0,
+            "packs rect",
+        );
+        // 0.97 for the event label's second line as well; the monthly icon is the other match.
+        assert_near(
+            at("lobby_monthly_signin").expect("monthly").tap,
+            202.0,
+            377.0,
+            "monthly",
+        );
+        assert_near(
+            at("lobby_event_signin").expect("event").tap,
+            399.0,
+            231.0,
+            "event",
+        );
+        assert_eq!(at("lobby_world_reward"), None);
+        // The packs badge (the VIP flow's gate) is read on the located icon.
+        assert!(detect_red_dot_in_rect(&frame, 1920, 1080, packs.rect).present);
+    }
+
+    #[test]
+    fn the_fourth_row_event_label_is_found_and_monthly_skips_its_second_line() {
+        // Before rc.65 (x 130..280, y 320..770): 活動簽到獎勵 in the fourth row, label centred at
+        // y 722, below the window searched until then. Its second line scores 0.99 against the
+        // monthly 「簽到獎勵」.
+        let frame = guild_frame(&[(PRE_RC65_LOBBY_LOWER, 130, 320)]);
+        let event = locate_lobby_icon_at(&frame, 1920, 1080, "lobby_event_signin").expect("event");
+        assert_near(event.tap, 204.0, 672.0, "event");
+        let monthly =
+            locate_lobby_icon_at(&frame, 1920, 1080, "lobby_monthly_signin").expect("monthly");
+        assert_near(monthly.tap, 202.0, 377.0, "monthly");
+        // Both badges are on the located icons; the profile slots miss them.
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        for (key, icon) in [
+            ("lobby_event_signin", event),
+            ("lobby_monthly_signin", monthly),
+        ] {
+            assert!(
+                detect_red_dot_in_rect(&frame, 1920, 1080, icon.rect).present,
+                "{key}"
+            );
+            assert!(
+                !detect_red_dot_in_rect(&frame, 1920, 1080, profile.anchors[key]).present,
+                "{key} slot"
+            );
+        }
+        // So the explorer sees them as the stages' own entries, not unknown ones.
+        let keys: Vec<_> = scan_for_red_dot_candidates(&frame, 1920, 1080, &profile)
+            .into_iter()
+            .map(|c| c.anchor_key)
+            .collect();
+        assert!(keys.contains(&Some("lobby_event_signin")), "{keys:?}");
+        assert!(keys.contains(&Some("lobby_monthly_signin")), "{keys:?}");
+    }
+
+    #[test]
+    fn lobby_anchors_follow_their_labels_and_absent_ones_are_dropped() {
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        let frame = guild_frame(&[(RC65_LOBBY_LEFT, 130, 160)]);
+        let moved = relocate_lobby_anchors(&frame, 1920, 1080, &profile);
+        let event = locate_lobby_icon_at(&frame, 1920, 1080, "lobby_event_signin").expect("event");
+        assert_eq!(moved.anchors["lobby_event_signin"], event.rect);
+        assert!(!moved.anchors.contains_key("lobby_world_reward"));
+        assert_eq!(
+            moved.anchors["lobby_gift_box"],
+            profile.anchors["lobby_gift_box"]
+        );
+        assert_eq!(
+            anchor_rect_on_frame(&frame, 1920, 1080, &profile, "lobby_world_reward"),
+            None
+        );
+        // A frame without lobby labels (a transition, a synthetic frame) keeps every slot.
+        let blank = guild_frame(&[]);
+        assert!(matches!(
+            relocate_lobby_anchors(&blank, 1920, 1080, &profile),
+            Cow::Borrowed(_)
+        ));
+        assert_eq!(
+            anchor_rect_on_frame(&blank, 1920, 1080, &profile, "lobby_world_reward"),
+            profile.anchors.get("lobby_world_reward").copied()
+        );
+    }
+
+    #[test]
+    fn the_slot_an_event_icon_left_is_an_unknown_entry() {
+        // rc.65: the event icon moved to the top row; the icon now in its old fourth-row slot
+        // (活動) is a different entry for the explorer to check.
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        let mut frame = guild_frame(&[(
+            include_bytes!("../assets/mm_scene/lobby_event_signin_label.png"),
+            336,
+            244,
+        )]);
+        paint_red_dot(&mut frame, 240, 640);
+        let candidates = scan_for_red_dot_candidates(&frame, 1920, 1080, &profile);
+        assert_eq!(candidates.len(), 1, "{candidates:?}");
+        assert_eq!(candidates[0].anchor_key, None);
+        // Without the label the profile slot still owns that spot.
+        let mut slot_only = guild_frame(&[]);
+        paint_red_dot(&mut slot_only, 240, 640);
+        let candidates = scan_for_red_dot_candidates(&slot_only, 1920, 1080, &profile);
+        assert_eq!(candidates[0].anchor_key, Some("lobby_event_signin"));
     }
 
     /// Paints a crimson notification badge (saturating the cluster size) centred at `(cx, cy)`.
@@ -2622,10 +3005,10 @@ mod tests {
         assert!(diag.overlays.iter().all(|o| !o.label.contains("關卡彈窗")));
     }
 
-    #[test]
-    fn inspect_mm_frame_detects_lobby_red_dots_and_modal_dimming() {
+    /// A dark frame that `inspect_mm_frame` reads as the lobby: a textured bottom nav bar with the
+    /// lobby slot lit.
+    fn painted_lobby_frame(profile: &MmAnchorProfile) -> Vec<u8> {
         let (w, h) = (1920u32, 1080u32);
-        let profile = MmAnchorProfile::default_global_zh_tw();
         let mut frame = vec![0u8; (w as usize) * (h as usize) * 4];
         for px in frame.as_chunks_mut::<4>().0.iter_mut() {
             *px = [48, 52, 64, 255];
@@ -2647,6 +3030,48 @@ mod tests {
                 frame[idx..idx + 4].copy_from_slice(&[235, 200, 120, 255]);
             }
         }
+        frame
+    }
+
+    #[test]
+    fn the_lobby_preview_draws_moved_icons_where_their_labels_are() {
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        let mut frame = painted_lobby_frame(&profile);
+        paste_fixture(&mut frame, RC65_LOBBY_LEFT, 130, 160);
+        let event = locate_lobby_icon_at(&frame, 1920, 1080, "lobby_event_signin").expect("event");
+
+        let mut diag = inspect_mm_frame_with_lobby_labels(&frame, 1920, 1080, &profile);
+        assert_eq!(diag.screen_state, MmScreenState::Lobby);
+        let rect_of = |diag: &MmFrameDiagnostic, key: &str| {
+            diag.anchor_probes
+                .iter()
+                .find(|p| p.key == key)
+                .map(|p| p.rect)
+        };
+        assert_eq!(rect_of(&diag, "lobby_event_signin"), Some(event.rect));
+        // 世界獎勵 is not on today's lobby: no box, no red dot for it.
+        assert_eq!(rect_of(&diag, "lobby_world_reward"), None);
+        assert!(diag
+            .active_red_dot_keys
+            .contains(&"lobby_packs_entry".to_owned()));
+        // The preview keeps one box per probe plus the zones.
+        diag.retain_current_screen(&profile);
+        assert_eq!(rect_of(&diag, "lobby_event_signin"), Some(event.rect));
+        assert_eq!(diag.overlays.len(), diag.anchor_probes.len() + 4);
+
+        // The plain inspection, used by the settle loops, keeps the profile slots.
+        let plain = inspect_mm_frame(&frame, 1920, 1080, &profile);
+        assert_eq!(
+            rect_of(&plain, "lobby_event_signin"),
+            profile.anchors.get("lobby_event_signin").copied()
+        );
+    }
+
+    #[test]
+    fn inspect_mm_frame_detects_lobby_red_dots_and_modal_dimming() {
+        let (w, h) = (1920u32, 1080u32);
+        let profile = MmAnchorProfile::default_global_zh_tw();
+        let mut frame = painted_lobby_frame(&profile);
         // Paint a vivid red dot inside `lobby_gift_box`
         let gift = profile.anchors["lobby_gift_box"];
         for y in (gift.y as u32 + 8)..(gift.y as u32 + 24) {

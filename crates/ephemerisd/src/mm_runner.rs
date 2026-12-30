@@ -35,11 +35,12 @@ use core_vision::{
 };
 use ephemeris_plugin_sdk::{LogicalPoint, LogicalRect, SessionId, LOGICAL_HEIGHT, LOGICAL_WIDTH};
 use game_mementomori::{
-    event_signin_claimable_card, guild_page, inspect_mm_frame, is_gold_button_active,
-    is_login_bonus_claim_active, locate_lobby_icon, mission_chest_claimable,
-    navigation_zone_permit, point_in_vip_purchase_zone, raid_sweep_button_lit,
-    reward_overlay_shown, scan_for_red_dot_candidates, scene_zone_permit, GuildPage,
-    MmAnchorProfile, MmFrameDiagnostic, MmScreenState, GAME_ID, RED_DOT_EXPLORE_SKIP_KEYS,
+    anchor_rect_on_frame, event_signin_claimable_card, guild_page, inspect_mm_frame,
+    inspect_mm_frame_with_lobby_labels, is_gold_button_active, is_login_bonus_claim_active,
+    locate_lobby_icon, mission_chest_claimable, navigation_zone_permit, point_in_vip_purchase_zone,
+    raid_sweep_button_lit, reward_overlay_shown, scan_for_red_dot_candidates, scene_zone_permit,
+    GuildPage, MmAnchorProfile, MmFrameDiagnostic, MmScreenState, GAME_ID, LOBBY_LABEL_ANCHORS,
+    RED_DOT_EXPLORE_SKIP_KEYS,
 };
 use mm_daily_routine::{
     plan_daily_harvest, MmDailyConfig, MmDailyTaskId, MmTapAction, PLUGIN_ID,
@@ -719,7 +720,7 @@ fn vip_step_gate(
         // No verified frame (verify disabled path) — fall through and let the normal guards run.
         return VipGate::Proceed;
     };
-    let diag = inspect_mm_frame(&frame.data, frame.width, frame.height, profile);
+    let diag = inspect_mm_frame_with_lobby_labels(&frame.data, frame.width, frame.height, profile);
     let badge = |key: &str| diag.active_red_dot_keys.iter().any(|k| k == key);
     match anchor_key {
         // Returning to the lobby: always safe (idempotent nav).
@@ -2344,7 +2345,8 @@ pub async fn inspect_mm_device_or_image(
     let phys_h = raw_frame.height;
     let cal = ViewportCalibrator::calibrate_frame(&raw_frame)?;
     let norm = ViewportCalibrator::normalize_frame_to_1080p(&raw_frame, &cal.transform)?;
-    let mut diag = inspect_mm_frame(&norm.data, norm.width, norm.height, &profile);
+    let mut diag =
+        inspect_mm_frame_with_lobby_labels(&norm.data, norm.width, norm.height, &profile);
     diag.retain_current_screen(&profile);
 
     let debug_dir = data_root.join("mm_debug");
@@ -2507,7 +2509,7 @@ where
     let initial_raw = driver.capture_rgba_frame().await?;
     let cal = ViewportCalibrator::calibrate_frame(&initial_raw)?;
     let initial_norm = ViewportCalibrator::normalize_frame_to_1080p(&initial_raw, &cal.transform)?;
-    let initial_diag = inspect_mm_frame(
+    let initial_diag = inspect_mm_frame_with_lobby_labels(
         &initial_norm.data,
         initial_norm.width,
         initial_norm.height,
@@ -2657,8 +2659,17 @@ where
             pct,
         );
 
+        // A lobby icon the events move is read where its label is (`None` when today's lobby does
+        // not show it), not at its profile slot.
         let red_dot_seen = stage.red_dot_anchor_key.as_deref().and_then(|key| {
-            profile.anchors.get(key).map(|&rect| {
+            anchor_rect_on_frame(
+                &working_norm.data,
+                working_norm.width,
+                working_norm.height,
+                &profile,
+                key,
+            )
+            .map(|rect| {
                 detect_red_dot_in_rect(
                     &working_norm.data,
                     working_norm.width,
@@ -2719,7 +2730,7 @@ where
         // VIP is a gated mini-flow: a missing entry badge is a normal skip; after entry each
         // prerequisite is checked on the settled frame before the next tap.
         if stage.task_id == MmDailyTaskId::VipDailyGiftClaim {
-            let entry = inspect_mm_frame(
+            let entry = inspect_mm_frame_with_lobby_labels(
                 &working_norm.data,
                 working_norm.width,
                 working_norm.height,
@@ -3388,16 +3399,12 @@ where
                 }
             } else if let Some(frame_now) = tap_ref_norm
                 .as_ref()
-                .filter(|_| {
-                    matches!(
-                        action.anchor_key.as_str(),
-                        "lobby_event_signin" | "lobby_world_reward"
-                    )
-                })
+                .filter(|_| LOBBY_LABEL_ANCHORS.contains(&action.anchor_key.as_str()))
                 .cloned()
             {
                 // Lobby icons whose slot moves during events are tapped where their label is
-                // found, never at the remembered slot (rc.63: that slot held 佳節簽到 instead).
+                // found, never at the remembered slot (rc.63: that slot held 佳節簽到 instead;
+                // rc.65: 活動簽到獎勵 had taken 世界獎勵's slot and 簽到獎勵 sat below 精選組合).
                 let (found, frame) = wait_for_lobby_icon(
                     driver,
                     &action.anchor_key,
