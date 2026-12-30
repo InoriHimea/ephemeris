@@ -43,6 +43,11 @@ pub enum MmDailyTaskId {
     StageSweep,
     BattleLeagueFree,
     DailyMissionsClaim,
+    /// Red-dot exploration (rc.65+, user-requested): enter every entry whose badge is lit —
+    /// known or unknown — look for a free 「領取」/「掃蕩」 button and claim it, close on a
+    /// diamond price, and come back to the lobby. Executed by a dynamic block in the runner
+    /// (never by planned fixed-coordinate actions): one placeholder action stands for it.
+    RedDotExplore,
 }
 
 impl MmDailyTaskId {
@@ -62,6 +67,9 @@ impl MmDailyTaskId {
         Self::TimeCaveSkip,
         Self::StageSweep,
         Self::BattleLeagueFree,
+        // Exploration after every dedicated stage (it skips their entries) and before the
+        // missions claim, so whatever it claims still counts toward today's mission progress.
+        Self::RedDotExplore,
         Self::DailyMissionsClaim,
     ];
 
@@ -82,6 +90,7 @@ impl MmDailyTaskId {
             Self::StageSweep => "stage_sweep",
             Self::BattleLeagueFree => "battle_league_free",
             Self::DailyMissionsClaim => "daily_missions_claim",
+            Self::RedDotExplore => "red_dot_explore",
         }
     }
 
@@ -102,6 +111,7 @@ impl MmDailyTaskId {
             Self::StageSweep => "冒險・主線關卡掃蕩",
             Self::BattleLeagueFree => "試煉・競技場免費挑戰",
             Self::DailyMissionsClaim => "任務・每日獎勵一鍵領取",
+            Self::RedDotExplore => "紅點探索・逐入口檢查",
         }
     }
 
@@ -122,6 +132,7 @@ impl MmDailyTaskId {
             "stage_sweep" => Some(Self::StageSweep),
             "battle_league_free" | "arena" | "battle_league" => Some(Self::BattleLeagueFree),
             "daily_missions_claim" | "missions" => Some(Self::DailyMissionsClaim),
+            "red_dot_explore" | "explore" | "red_dot" => Some(Self::RedDotExplore),
             _ => None,
         }
     }
@@ -244,10 +255,15 @@ fn anchor_tolerates_no_change(anchor_key: &str) -> bool {
             | "missions_chest_2"
             | "missions_chest_3"
             | "missions_chest_4"
+            | "missions_chest_5"
     ) || anchor_key.starts_with("nav_")
 }
 
 /// Guild raid bosses visited per run (the event boss plus the regular one).
+/// Anchor key of the single placeholder action of [`MmDailyTaskId::RedDotExplore`]. It is not in
+/// the anchor profile on purpose: the runner intercepts it by this key and never taps its target.
+pub const RED_DOT_EXPLORE_PLACEHOLDER: &str = "red_dot_explore_placeholder";
+
 const MM_GUILD_RAID_BOSSES: usize = 2;
 /// Free sweep attempts per raid boss per day.
 const MM_GUILD_RAID_ATTEMPTS: usize = 2;
@@ -1221,13 +1237,15 @@ pub fn plan_daily_harvest(
                             false,
                         )?;
                     }
-                    // One tap on a claimable chest claims all reached chests; the others only
-                    // open a read-only 「確認獎勵」 popup, so all four are tried and dismissed.
+                    // One tap on a claimable chest claims all reached chests. The runner taps a
+                    // chest only while it carries its claim badge (reached and unopened) and then
+                    // skips its dismiss; unreached or opened chests are left alone (rc.65 item 8).
                     for chest in [
                         "missions_chest_1",
                         "missions_chest_2",
                         "missions_chest_3",
                         "missions_chest_4",
+                        "missions_chest_5",
                     ] {
                         push_action(
                             &mut actions,
@@ -1260,6 +1278,30 @@ pub fn plan_daily_harvest(
                 )?;
                 safety_notes.push(
                     "任務頁只有逐行「領取」，沒有「全部領取」；掃描金色「領取」逐行領，已領取/未達成是暗色不會被點；每日與每週兩個頁簽都處理".into(),
+                );
+            }
+            // The whole stage is a dynamic runner block (one placeholder, never a fixed script):
+            // entries are chosen from what the frame's red-dot scan returns, buttons are located
+            // by template on the page the entry opened, and every tap goes through the guarded
+            // point path with the forbidden zones still enforced. The placeholder target is the
+            // lobby centre — the runner block never taps it.
+            MmDailyTaskId::RedDotExplore => {
+                red_dot_anchor_key = None;
+                // Not `push_action`: the placeholder has no anchor of its own and must never
+                // be resolved to a coordinate. The runner intercepts it by key.
+                actions.push(MmTapAction {
+                    label_zh_tw: "紅點探索（由執行器動態處理，此步不會真的點擊）".into(),
+                    anchor_key: RED_DOT_EXPLORE_PLACEHOLDER.into(),
+                    target: LogicalPoint::new(LOGICAL_WIDTH / 2.0, LOGICAL_HEIGHT / 2.0),
+                    settle_ms: delay,
+                    diamond_guard_roi_key: None,
+                    skip_if_button_disabled: false,
+                    // Never tapped, so the flag is moot; it follows the planner-wide rule that
+                    // only dismiss-style anchors tolerate an unchanged screen.
+                    tolerate_no_change: anchor_tolerates_no_change(RED_DOT_EXPLORE_PLACEHOLDER),
+                });
+                safety_notes.push(
+                    "紅點探索：逐個點開亮紅點的入口（含未知入口，絕不點任何固定座標）；頁面內只點模板定位的「領取/掃蕩」，按鈕帶鑽石圖標即點 X/取消關閉；精選組合入口（付費商店）與禮物箱/好友/任務/簽到/世界獎勵等已有專屬階段的入口不在探索範圍；每入口限 6 次點擊、總計 8 個入口；探索的失敗一律記為完成備註，不觸發連續失敗中止".into(),
                 );
             }
         }
@@ -1375,11 +1417,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_plan_generates_all_15_stages_with_missions_last_and_diamond_guards() {
+    fn default_plan_generates_all_16_stages_with_missions_last_and_diamond_guards() {
         let cfg = MmDailyConfig::default();
         let profile = MmAnchorProfile::default_global_zh_tw();
         let stages = plan_daily_harvest(&cfg, &profile).expect("default plan valid");
-        assert_eq!(stages.len(), 15);
+        assert_eq!(stages.len(), 16);
         assert_eq!(
             stages.first().unwrap().task_id,
             MmDailyTaskId::AutoBattleClaim
@@ -1763,7 +1805,7 @@ mod tests {
             .iter()
             .filter(|k| k.starts_with("missions_chest_"))
             .count();
-        assert_eq!(chests, 8, "{keys:?}");
+        assert_eq!(chests, 10, "{keys:?}");
         // The weekly tab is opened after the daily rows and chests, before the weekly ones.
         let tab = keys
             .iter()
@@ -1842,6 +1884,7 @@ mod tests {
                     | "missions_chest_2"
                     | "missions_chest_3"
                     | "missions_chest_4"
+                    | "missions_chest_5"
             ) || a.anchor_key.starts_with("nav_");
             assert_eq!(a.tolerate_no_change, expect_tolerant, "{}", a.anchor_key);
         }

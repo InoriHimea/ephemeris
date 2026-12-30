@@ -47,7 +47,7 @@ pub use scroll::{
     viewport_diff_ratio, CellRowSignature, ScrollDeduplicator, ROW_OVERLAP_MIN_SIMILARITY,
     SCROLL_END_HOLD_MS, STATIC_FRAME_MAX_DIFF_RATIO,
 };
-pub use template::{find_glyph, GlyphMatch, GlyphTemplate};
+pub use template::{find_glyph, find_glyph_all, GlyphMatch, GlyphTemplate};
 pub use ui_primitives::{
     detect_diamond_icon_in_rect, detect_red_dot_in_rect, is_button_enabled,
     sample_region_color_stats, ButtonEnabledProbe, DiamondIconGuardResult, RedDotDetection,
